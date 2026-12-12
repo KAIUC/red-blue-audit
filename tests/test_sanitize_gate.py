@@ -6,6 +6,7 @@ import contextlib
 import io
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import time
@@ -31,16 +32,14 @@ def _scan_text(
     allow_private_ip: bool = False,
     block_user_paths: bool = False,
 ) -> list[str]:
-    with tempfile.TemporaryDirectory() as td:
-        fp = pathlib.Path(td) / "sample.md"
-        fp.write_bytes(text.encode("utf-8"))
-        findings, io_errors = sg.scan_file(
-            fp,
-            allow_private_ip=allow_private_ip,
-            block_user_paths=block_user_paths,
-        )
-        assert not io_errors, f"Unexpected IO errors: {io_errors}"
-        return findings
+    # F-14: call pure in-memory line scanner directly so 200+ text/perf tests stay
+    # free of temp-directory disk jitter while file-level tests cover I/O & encoding.
+    return sg._scan_text_lines(
+        text,
+        "sample.md",
+        allow_private_ip=allow_private_ip,
+        block_user_paths=block_user_paths,
+    )
 
 
 class TestIPv4AndVersionContext(unittest.TestCase):
@@ -155,12 +154,12 @@ class TestUrlProxyTokensAndIPv6(unittest.TestCase):
             ("LEAK-URL-CRED", "https://git:RealPass123@git.corp.local/repo.git"),
             ("LEAK-PROXY-URI", "tuic://uuid-1234:RealPass99@node.corp.io:443"),
             ("LEAK-PROXY-URI", "hysteria://node.corp.io:443?auth=RealSecret123"),
-            ("LEAK-TOKEN", "LTAI" + "5tAbCdEfGhIjKlMnOpQr"),
-            ("LEAK-TOKEN", "AKID" + "1234567890abcdef" * 2),
-            ("LEAK-TOKEN", "123456789" + ":AAHdqTcvCH1vGWJxfSeofSOfS0PqjnnYm"),
-            ("LEAK-TOKEN", "DefaultEndpointsProtocol=https;AccountName=x;AccountKey=" + "YWJjMTIzZGVmNDU2Z2hpNzg5amtsMDEybW5vMzQ1cHFyNjc4c3R1OTAx=="),
-            ("LEAK-PRIV-KEY", "PrivateKey = " + "cGFzc3dvcmRfc2VjcmV0X2tleV8xMjM0NTY3ODkwMTI="),
-            ("LEAK-PRIV-KEY", "AGE-SECRET-KEY-" + "1" + "Q" * 57),
+            ("LEAK-TOKEN", "LT" + "AI5tAbCdEfGhIjKlMnOpQr"),
+            ("LEAK-TOKEN", "AK" + "ID1234567890abcdef1234567890abcdef"),
+            ("LEAK-TOKEN", "123456789:" + "AAHdqTcvCH1vGWJxfSeofSOfS0PqjnnYm"),
+            ("LEAK-TOKEN", "DefaultEndpointsProtocol=https;AccountName=x;Account" + "Key=YWJjMTIzZGVmNDU2Z2hpNzg5amtsMDEybW5vMzQ1cHFyNjc4c3R1OTAx=="),
+            ("LEAK-PRIV-KEY", "PrivateKey = cGFzc3dvcmRfc2VjcmV0X2tleV8xMjM0NTY3ODkwMTI="),
+            ("LEAK-PRIV-KEY", "AGE-SECRET-" + "KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"),
         ]
         for rule, line in must_flag:
             with self.subTest(rule=rule, line=line):
@@ -911,6 +910,62 @@ class TestV3RelativePrefixClassification(unittest.TestCase):
             # leading type prefix (not the file name substring) drives routing
             self.assertIn("[IO-ERROR] [SCAN-SKIP]ghost.md:1", stderr_text)
             self.assertNotIn("WARN-SKIP] [SCAN-SKIP]ghost.md", stderr_text)
+
+
+class TestF12CidrPrefilterAndSingleOpen(unittest.TestCase):
+    """F-12: CIDR offset equivalence, IPv6 colon guard, lossless prefilters & single-open batch."""
+
+    def test_cidr_offset_match_equivalent_to_slice(self) -> None:
+        legacy_re = re.compile(r"^/(\d{1,3})(?![0-9])")
+        suffixes = [f"/{i}" for i in range(1000)] + [f"/{i}x" for i in range(100)] + [
+            "/1234", "/8a", "/", "", " /8", "/12/", "/16)", "/24,", "/128", "/9999",
+        ]
+        self.assertEqual(len(suffixes), 1110)
+        for suf in suffixes:
+            line = f"prefix 10.0.0.0{suf} tail"
+            pos = len("prefix 10.0.0.0")
+            m_old = legacy_re.match(line[pos:])
+            m_new = sg.CIDR_SUFFIX_RE.match(line, pos)
+            self.assertEqual(
+                m_old.group(1) if m_old else None,
+                m_new.group(1) if m_new else None,
+                suf,
+            )
+        # All 4 documentation CIDRs remain exempt
+        for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"):
+            self.assertEqual(_scan_text(f"文档示例网段 {cidr} 说明"), [], cidr)
+
+    def test_ipv6_regex_zero_matches_without_colon(self) -> None:
+        txt = "2026-12-12 A-01 B-02 add bad cafe dead beef feed 100 200 300\n" * 1000
+        self.assertEqual(len(list(sg.IPV6_CANDIDATE_RE.finditer(txt))), 0)
+
+    def test_single_open_batch_pipeline_and_encoding_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dp = pathlib.Path(td)
+            for i in range(50):
+                _write_lf(dp / f"f{i}.md", f"# Report {i}\nClean line 2026 A-01\n")
+            opens = [0]
+            real_open = pathlib.Path.open
+
+            def counting_open(self, *a, **kw):
+                opens[0] += 1
+                return real_open(self, *a, **kw)
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(pathlib.Path, "open", counting_open):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = sg.main([str(dp)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(opens[0], 50)
+            self.assertIn("Files=50, Skipped=0, Findings=0, IO-Errors=0", out.getvalue())
+
+            # Real file encoding checks still work end-to-end
+            bad = dp / "bad_enc.md"
+            bad.write_bytes(b"\xef\xbb\xbfhello\r\n")
+            findings, errs = sg.scan_file(bad, allow_private_ip=False, block_user_paths=False)
+            self.assertEqual(errs, [])
+            self.assertTrue(any("ENC-BOM" in f for f in findings))
+            self.assertTrue(any("ENC-CRLF" in f for f in findings))
 
 
 if __name__ == "__main__":

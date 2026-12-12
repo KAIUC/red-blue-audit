@@ -156,15 +156,32 @@ class TestExchangeStatusAndLedger(unittest.TestCase):
             self.assertTrue(s1["b_analysis"]["has_blind_proof"])
             self.assertEqual(s1["recommendation"], "PROCEED_TO_R2_CROSS_EXAM")
 
-            # R2 consensus with half-width parens and file:line evidence inside agree
-            (ex / "r2-agent-a.md").write_text("A-01 A-02 B-01 B2\n", encoding="utf-8")
+            # F-02/F-09: structured A pending manifest + identity anchor + complete 4-col B sign-off table
+            anc_r2 = f"[ID-ANCHOR] task=demo | stage=design | round=R2 | digest={st.compute_anchor_digest('demo', 'design', 2)}"
+            (ex / "r2-agent-a.md").write_text(
+                f"{anc_r2}\n"
+                "| ID | 严重度 | 状态 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 高 | PENDING_B |\n"
+                "| A-02 | 中 | FROZEN |\n"
+                "| B-01 | 高 | FROZEN |\n"
+                "| B2 | 中 | PENDING_B |\n",
+                encoding="utf-8",
+            )
             (ex / "r2-agent-b.md").write_text(
-                "\n全面达成一致 (零剩余纷争)\n- A-01: 同意/认账（已核验 foo.py:12）\n",
+                f"{anc_r2}\n"
+                "全面达成一致 (零剩余纷争)\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意/认账 | 已核验 foo.py:12 链路 | 采纳 |\n"
+                "| B2 | 同意 | 已核验 bar.py:34 边界 | 采纳 |\n",
                 encoding="utf-8",
             )
             s2 = st.inspect_exchange_status(ex)
             self.assertEqual(s2["k"], 2)
             self.assertEqual(s2["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN")
+            self.assertEqual(s2["decision"], "READY_FOR_FINAL")
+            self.assertTrue(s2["b_analysis"]["structured_signoff"]["ok"])
 
             # Ledger check passes when all IDs covered
             led_ok = st.check_ledger(ex)
@@ -1133,11 +1150,14 @@ class TestBaselineValidationAndGitHardening(unittest.TestCase):
 
             proj2 = pathlib.Path(td) / "proj2"
             proj2.mkdir()
-            for i in range(st.MAX_BASELINE_FILES + 5):
-                _write_lf(proj2 / f"f{i:05d}.txt", "x\n")
-            base2 = st.compute_baseline(proj2)
-            self.assertTrue(base2["truncated"])
-            self.assertEqual(base2["file_count"], st.MAX_BASELINE_FILES)
+            # F-14: patch MAX_BASELINE_FILES to avoid creating 2,005 real files on every test run
+            with mock.patch.object(st, "MAX_BASELINE_FILES", 25):
+                for i in range(30):
+                    _write_lf(proj2 / f"f{i:05d}.txt", "x\n")
+                base2 = st.compute_baseline(proj2)
+                self.assertTrue(base2["truncated"])
+                self.assertFalse(base2["usable_for_diff"])
+                self.assertEqual(base2["file_count"], 25)
 
 
 class TestResolveRootGuards(unittest.TestCase):
@@ -1696,6 +1716,1075 @@ class TestV3HugeRoundMemoryFlat(unittest.TestCase):
             # not O(k)). Generous 4x relative bound + absolute floor for jitter.
             self.assertLess(peak_big, max(peak_small * 4, 500_000),
                             f"small={peak_small} big={peak_big}")
+
+
+class TestF02StructuredSignOffAndSoftDisputes(unittest.TestCase):
+    """F-02: structured sign-off coverage, evidence gate, soft objections & retraction."""
+
+    def _setup_r2(self, ex: pathlib.Path, b_body: str) -> dict:
+        anc = f"[ID-ANCHOR] task=f02-demo | stage=design | round=R2 | digest={st.compute_anchor_digest('f02-demo', 'design', 2)}"
+        _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`f02-demo`\n")
+        _write_lf(ex / "r1-agent-a.md", "A-01 high\nA-02 med\n")
+        _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01 med\n")
+        _write_lf(
+            ex / "r2-agent-a.md",
+            f"{anc}\nA-01 高 PENDING_B\nA-02 中 DISPUTED\nB-01 中 FROZEN\n",
+        )
+        _write_lf(ex / "r2-agent-b.md", f"{anc}\n{b_body}")
+        return st.inspect_exchange_status(ex)
+
+    def test_seven_signoff_scenarios(self) -> None:
+        cases = [
+            (
+                "missing_pending_a02",
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:12 链路实证 | 采纳 |\n",
+                "BRANCH_A_CONTINUE_NEXT_ROUND",
+                "missing_pending_ids",
+            ),
+            (
+                "bare_e1_without_observation",
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | E1 | 采纳 |\n"
+                "| A-02 | 认账 | 已核实 | 采纳 |\n",
+                "BRANCH_A_CONTINUE_NEXT_ROUND",
+                "missing_evidence_ids",
+            ),
+            (
+                "generic_empty_body",
+                "全面达成一致（零剩余纷争）\n见以上汇总\n",
+                "BRANCH_A_CONTINUE_NEXT_ROUND",
+                "missing_pending_ids",
+            ),
+            (
+                "soft_dispute_phrases",
+                "全面达成一致（零剩余纷争）\n"
+                "- A-01：部分同意，建议改为方案Y，保留意见（src.py:12）\n"
+                "- A-02：暂缓，尚待核实（src.py:45）\n",
+                "BRANCH_A_CONTINUE_NEXT_ROUND",
+                None,
+            ),
+            (
+                "unknown_stance_enum",
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 勉强接受 | src.py:12 | 采纳 |\n"
+                "| A-02 | 同意 | src.py:45 | 采纳 |\n",
+                "BRANCH_A_CONTINUE_NEXT_ROUND",
+                "invalid_stance_ids",
+            ),
+            (
+                "complete_valid_signoff",
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:12 核验确认 | 采纳 |\n"
+                "| A-02 | 认账 | test_demo.py:36 复现确认 | 采纳 |\n",
+                "BRANCH_B_READY_FOR_FINAL_PLAN",
+                None,
+            ),
+            (
+                "retracted_prior_rebuttal_closes",
+                "全面达成一致（零剩余纷争）\n"
+                "已同意并撤回此前的「源码反驳」。\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:12 核验确认 | 采纳 |\n"
+                "| A-02 | 认账 | test_demo.py:36 复现确认 | 采纳 |\n",
+                "BRANCH_B_READY_FOR_FINAL_PLAN",
+                None,
+            ),
+        ]
+        for label, body, expected_rec, check_field in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    ex.mkdir()
+                    res = self._setup_r2(ex, body)
+                    self.assertEqual(res["recommendation"], expected_rec, (label, res))
+                    if check_field:
+                        self.assertTrue(res["b_analysis"]["structured_signoff"][check_field], (label, res))
+
+
+class TestF03FinalPlanDispositionConsistency(unittest.TestCase):
+    """F-03: B unfreeze right + final-plan disposition consistency vs latest bilateral sign-off."""
+
+    def test_unfreeze_pulls_back_to_dispute(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            anc = f"[ID-ANCHOR] task=f03-demo | stage=design | round=R2 | digest={st.compute_anchor_digest('f03-demo', 'design', 2)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`f03-demo`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc}\nA-01 高 FROZEN\nB-01 高 PENDING_B\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{anc}\n"
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 解冻 | src.py:99 合并方案丢失约束 | 采纳 |\n"
+                "| B-01 | 同意 | src.py:20 核验一致 | 采纳 |\n",
+            )
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["b_analysis"]["structured_signoff"]["unfreeze_ids"], ["A-1"])
+            self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
+
+    def test_final_plan_reversal_and_conflict_blocked_override_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", "A-01 高 PENDING_B\nB-01 高 PENDING_B\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:10 | 采纳 |\n"
+                "| B-01 | 同意 | src.py:20 | 采纳 |\n",
+            )
+            # 1) Unilateral reversal of B-01 (ADOPT -> REJECT) without user decision -> blocked
+            _write_lf(
+                ex / "final-plan.md",
+                "| 历史 ID | 讨论状态 | 实际处置 | 双签依据 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | FROZEN | 采纳 | r2 |\n"
+                "| B-01 | FROZEN | 驳回 | r2 |\n",
+            )
+            led1 = st.check_ledger(ex)
+            self.assertFalse(led1["ok"])
+            self.assertEqual(led1["status"], "DISPOSITION_MISMATCH")
+            self.assertEqual(len(led1["disposition_mismatches"]), 1)
+
+            # 2) Same ID listed with conflicting dispositions -> blocked
+            _write_lf(
+                ex / "final-plan.md",
+                "| 历史 ID | 讨论状态 | 实际处置 | 双签依据 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | FROZEN | 采纳 | r2 |\n"
+                "| B-01 | FROZEN | 采纳 | r2 |\n"
+                "| B-01 | FROZEN | 驳回 | r2 |\n",
+            )
+            led2 = st.check_ledger(ex)
+            self.assertFalse(led2["ok"])
+            self.assertEqual(led2["conflicting_dispositions"], ["B-1"])
+
+            # 3) Explicit ASCII approval token justifies override -> allowed
+            _write_lf(
+                ex / "final-plan.md",
+                "| 历史 ID | 讨论状态 | 实际处置 | 双签依据 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | FROZEN | 采纳 | r2 |\n"
+                "| B-01 | FROZEN | 驳回 | [USER-APPROVED] 用户拍板取消该项 |\n",
+            )
+            led3 = st.check_ledger(ex)
+            self.assertTrue(led3["ok"], led3)
+            self.assertEqual(led3["status"], "OK")
+
+
+class TestF04GitChangedFilesManifest(unittest.TestCase):
+    """F-04: structured changed_files across committed changes, worktree edits & missing commits."""
+
+    def test_committed_worktree_and_missing_commit_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "repo"
+            repo.mkdir()
+            for cmd in (
+                ["git", "-C", str(repo), "init", "-q"],
+                ["git", "-C", str(repo), "config", "user.email", "t@example.org"],
+                ["git", "-C", str(repo), "config", "user.name", "Tester"],
+            ):
+                subprocess.run(cmd, capture_output=True, check=True)
+            _write_lf(repo / "keep.txt", "v1\n")
+            _write_lf(repo / "dirty.txt", "d1\n")
+            subprocess.run(["git", "-C", str(repo), "add", "."], capture_output=True, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c1"], capture_output=True, check=True)
+            # Dirty file modified before baseline
+            _write_lf(repo / "dirty.txt", "d2\n")
+            saved = st.compute_baseline(repo)
+
+            # 1) HEAD unchanged: existing dirty file modified again + new untracked file
+            _write_lf(repo / "dirty.txt", "d3\n")
+            _write_lf(repo / "added.txt", "new\n")
+            cur1 = st.compute_baseline(repo)
+            cf1, comp1, _w1 = st.compute_changed_files(saved, cur1, target=repo)
+            self.assertTrue(comp1)
+            paths1 = {c["path"]: c["status"] for c in cf1}
+            self.assertEqual(paths1.get("dirty.txt"), "modified")
+            self.assertEqual(paths1.get("added.txt"), "added")
+
+            # 2) HEAD changed & clean worktree: commit diff still recovers changed files
+            _write_lf(repo / "keep.txt", "v2\n")
+            subprocess.run(["git", "-C", str(repo), "add", "."], capture_output=True, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "c2"], capture_output=True, check=True)
+            cur2 = st.compute_baseline(repo)
+            self.assertEqual(cur2["status_porcelain"], [])
+            cf2, comp2, _w2 = st.compute_changed_files(saved, cur2, target=repo)
+            self.assertTrue(comp2)
+            paths2 = {c["path"] for c in cf2}
+            self.assertIn("keep.txt", paths2)
+            self.assertIn("added.txt", paths2)
+
+            # 3) Unreachable old commit -> diff_complete=False (never masquerade as zero changes)
+            fake_saved = dict(saved, head_full="0" * 40, head="0000000")
+            _cf3, comp3, warns3 = st.compute_changed_files(fake_saved, cur2, target=repo)
+            self.assertFalse(comp3)
+            self.assertTrue(warns3)
+
+
+class TestF05F09UnifiedDecisionsAndAnchor(unittest.TestCase):
+    """F-05 & F-09: R1 zero-finding fast-close, NOT_READY ledger, R3 breaker, verify dir & anchor."""
+
+    def test_r1_zero_findings_and_ledger_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "本轮独立审查 0 项问题。\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：零发现。\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_FAST_CLOSE_ELIGIBLE")
+            self.assertEqual(s["recommendation"], "R1_FAST_CLOSE_ELIGIBLE")
+            led = st.check_ledger(ex)
+            self.assertFalse(led["ok"])
+            self.assertEqual(led["status"], "NOT_READY")
+
+    def test_r3_circuit_breaker_and_verify_states(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            # R3 still disputed -> USER_DECIDE circuit breaker
+            ex = td_p / "design"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`r3-demo`\n")
+            for r in (1, 2, 3):
+                anc_r = f"[ID-ANCHOR] task=r3-demo | stage=design | round=R{r} | digest={st.compute_anchor_digest('r3-demo', 'design', r)}"
+                prefix = f"{anc_r}\n" if r >= 2 else ""
+                _write_lf(ex / f"r{r}-agent-a.md", f"{prefix}A-01 高 DISPUTED\n")
+                _write_lf(ex / f"r{r}-agent-b.md", f"{prefix}盲审自证\n仍有 1 项实质纷争\n- A-01: 源码反驳\n")
+            s3 = st.inspect_exchange_status(ex)
+            self.assertEqual(s3["decision"], "USER_DECIDE")
+            self.assertEqual(s3["recommendation"], "USER_DECIDE")
+
+            # verify-v1 bilateral pass -> VERIFY_PASS
+            v1 = td_p / "verify-v1"
+            v1.mkdir()
+            _write_lf(v1 / "00-task.md", "# 改后复验轮次 verify-v1\n")
+            _write_lf(v1 / "r1-agent-a.md", "改后复验通过（0 阻断）\n")
+            _write_lf(v1 / "r1-agent-b.md", "盲审自证\n改后复验通过（0 阻断）\n")
+            sv = st.inspect_exchange_status(v1)
+            self.assertEqual(sv["decision"], "VERIFY_PASS")
+            self.assertEqual(sv["recommendation"], "VERIFY_PASS")
+
+            # verify-v1 with P0 -> VERIFY_BLOCKED
+            _write_lf(v1 / "r1-agent-b.md", "盲审自证\n改后复验不通过（发现 1 项 P0 阻断）\nB-01 高\n")
+            sv2 = st.inspect_exchange_status(v1)
+            self.assertEqual(sv2["decision"], "VERIFY_BLOCKED")
+
+    def test_anchor_binding_and_expected_round_overwrite_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            dig_a = st.compute_anchor_digest("proj-a", "design", 2, "abc123", "A-01")
+            dig_b = st.compute_anchor_digest("proj-b", "design", 2, "abc123", "A-01")
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(
+                ex / "r2-agent-a.md",
+                f"[ID-ANCHOR] task=proj-a | stage=design | round=R2 | digest={dig_a}\nA-01 高 PENDING_B\n",
+            )
+            # Wrong task anchor pasted -> anomaly blocks sign-off
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"[ID-ANCHOR] task=proj-b | stage=design | round=R2 | digest={dig_b}\n"
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:12 | 采纳 |\n",
+            )
+            s_bad = st.inspect_exchange_status(ex, expected_round=2)
+            self.assertFalse(s_bad["b_analysis"]["anchor_check"]["matched"])
+            self.assertEqual(s_bad["recommendation"], "RESOLVE_ANOMALIES_FIRST")
+
+            # Matching anchor + existing r3-agent-a.md -> expected_round=2 detects next_a_exists=True (F-09)
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"[ID-ANCHOR] task=proj-a | stage=design | round=R2 | digest={dig_a}\n"
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:12 | 采纳 |\n",
+            )
+            _write_lf(ex / "r3-agent-a.md", "A-01\n")
+            s_guard = st.inspect_exchange_status(ex, expected_round=2)
+            self.assertTrue(s_guard["overwrite_guards"]["next_a_exists"])
+            self.assertEqual(s_guard["overwrite_guards"]["base_round"], 2)
+
+
+class TestF06F10F13F14BootstrapUsableAndCache(unittest.TestCase):
+    """F-06/F-10/F-13/F-14: init-info, usable_for_diff, Plan Y git proc budget & read cache."""
+
+    def test_init_info_and_usable_for_diff_warn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = pathlib.Path(td) / "proj"
+            proj.mkdir()
+            with mock.patch.object(st, "MAX_BASELINE_FILES", 5):
+                for i in range(6):
+                    _write_lf(proj / f"f{i}.txt", "ok\n")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main(["init-info", "--target", str(proj), "--project", "demo", "--task", "opt"])
+                self.assertEqual(rc, 0)
+                data = json.loads(out.getvalue())
+                self.assertFalse(data["baseline"]["usable_for_diff"])
+                self.assertFalse(data["baseline_summary"]["usable_for_diff"])
+                self.assertIn("NOT usable for diff-baseline", err.getvalue())
+
+    def test_plan_y_git_subprocess_count_and_check_round_single_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            repo = td_p / "repo"
+            repo.mkdir()
+            for cmd in (
+                ["git", "-C", str(repo), "init", "-q"],
+                ["git", "-C", str(repo), "config", "user.email", "t@example.org"],
+                ["git", "-C", str(repo), "config", "user.name", "T"],
+            ):
+                subprocess.run(cmd, capture_output=True, check=True)
+            _write_lf(repo / "a.txt", "hello\n")
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], capture_output=True, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], capture_output=True, check=True)
+
+            calls: list[list[str]] = []
+            real_run = st.subprocess.run
+
+            def spy_run(cmd, *a, **kw):
+                calls.append(list(cmd))
+                return real_run(cmd, *a, **kw)
+
+            with mock.patch.object(st.subprocess, "run", spy_run):
+                base = st.compute_baseline(repo)
+            self.assertEqual(base["mode"], "git")
+            self.assertTrue(base["usable_for_diff"])
+            self.assertEqual(len(base["head_full"]), 40)
+            self.assertEqual(base["head"], base["head_full"][:7])
+            self.assertNotEqual(base["head_full"], base["branch"])
+            # Plan Y: <=3 git subprocesses (probe + status v1 + single merged rev-parse)
+            self.assertLessEqual(len(calls), 3, calls)
+            self.assertTrue(all("--porcelain=v2" not in c for c in calls))
+
+            # check-round shares one file cache -> each report read at most once
+            ex = td_p / "ex"
+            ex.mkdir()
+            anc2 = f"[ID-ANCHOR] task=cr-demo | stage=design | round=R2 | digest={st.compute_anchor_digest('cr-demo', 'design', 2)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`cr-demo`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc2}\nA-01 高 PENDING_B\nB-01 高 FROZEN\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{anc2}\n"
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | a.txt:1 确认 | 采纳 |\n",
+            )
+            reads: dict[str, int] = {}
+            real_read_text = pathlib.Path.read_text
+
+            def counting_read(self, *a, **kw):
+                reads[self.name] = reads.get(self.name, 0) + 1
+                return real_read_text(self, *a, **kw)
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(pathlib.Path, "read_text", counting_read):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main(["check-round", str(ex)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["status"]["decision"], "READY_FOR_FINAL")
+            self.assertTrue(payload["ledger"]["ok"])
+            for fname in ("r1-agent-a.md", "r1-agent-b.md", "r2-agent-a.md", "r2-agent-b.md"):
+                self.assertEqual(reads.get(fname, 0), 1, (fname, reads))
+
+
+class TestVerifyV1FormalTemplateContracts(unittest.TestCase):
+    """B-01..B-06 end-to-end contract tests using REAL formal headers from references/templates-debate.md."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tpl_path = pathlib.Path(__file__).resolve().parent.parent / "references" / "templates-debate.md"
+        tpl = tpl_path.read_text(encoding="utf-8")
+        # Extract the exact formal sign-off header & final-plan header from the live template
+        signoff_hdr = next(ln.strip() for ln in tpl.splitlines() if "表态枚举(" in ln and "最终处置建议(" in ln)
+        final_hdr = next(ln.strip() for ln in tpl.splitlines() if "讨论状态(FROZEN)" in ln and "实际处置(" in ln)
+        task_slug_line = next(ln.strip() for ln in tpl.splitlines() if "任务标识（Slug）" in ln and "<TASK_SLUG>" in ln)
+        cls.FORMAL_SIGNOFF_HDR = signoff_hdr.strip("` ")
+        cls.FORMAL_FINAL_HDR = final_hdr.strip("` ")
+        cls.FORMAL_TASK_SLUG_LINE = task_slug_line
+
+    def test_b01_formal_signoff_header_and_defer_disposition_converge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            anc2 = f"[ID-ANCHOR] task=tpl | stage=design | round=R2 | digest={st.compute_anchor_digest('tpl', 'design', 2)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`tpl`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc2}\nA-01 高 PENDING_B\nB-01 中 PENDING_B\n")
+            # Formal header contains '暂缓' AND B-01 legitimately agrees on disposition '暂缓'
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{anc2}\n"
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | scripts/audit_state.py:12 核验成立 | 采纳 |\n"
+                "| B-01 | 认账 | [E1-OBS] 内存复现 3 次均返回 ok=True，暂不开启回调 | 暂缓 |\n",
+            )
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["anomalies"], [])
+            self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [])
+            self.assertEqual(s["decision"], "READY_FOR_FINAL")
+            self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN")
+
+    def test_b02_missing_table_missing_disp_and_explicit_evidence_token_gate(self) -> None:
+        anc2 = f"[ID-ANCHOR] task=b02 | stage=design | round=R2 | digest={st.compute_anchor_digest('b02', 'design', 2)}"
+        bad_bodies = [
+            ("prose_bypass", "全面达成一致（零剩余纷争）\nA-01 勉强接受，依据 src.py:12\n"),
+            (
+                "missing_disp_col",
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:12 |\n",
+            ),
+            (
+                "plain_chinese_boilerplate",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | 已核验确认无误 | 采纳 |\n",
+            ),
+            (
+                "plain_chinese_untested",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | 暂未测试 | 采纳 |\n",
+            ),
+            (
+                "plain_chinese_not_actually_tested",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | 未实际测试 | 采纳 |\n",
+            ),
+            (
+                "plain_chinese_plan_with_digits",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | 计划之后再测试 3 次 | 采纳 |\n",
+            ),
+            (
+                "plain_chinese_without_token_or_loc",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | 实测 3 次均返回 ok=True | 采纳 |\n",
+            ),
+            (
+                "e1_obs_token_empty",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | [E1-OBS] | 采纳 |\n",
+            ),
+            (
+                "e1_obs_token_too_short",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | [E1-OBS] ok=1 | 采纳 |\n",
+            ),
+            (
+                "e1_obs_token_punctuation_only",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | [E1-OBS] -------- | 采纳 |\n",
+            ),
+            (
+                "e1_obs_token_single_digit_and_dots",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | [E1-OBS] 1..... | 采纳 |\n",
+            ),
+            (
+                "e1_obs_token_not_at_start",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | 补充说明 [E1-OBS] 内存复现返回 ok=True | 采纳 |\n",
+            ),
+            (
+                "multi_disp_in_signoff_cell",
+                "全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | src.py:12 核验成立 | 采纳/驳回 |\n",
+            ),
+        ]
+        for label, body in bad_bodies:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    ex.mkdir()
+                    _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`b02`\n")
+                    _write_lf(ex / "r1-agent-a.md", "A-01\n")
+                    _write_lf(ex / "r1-agent-b.md", "盲审自证\n")
+                    _write_lf(ex / "r2-agent-a.md", f"{anc2}\nA-01 高 PENDING_B\n")
+                    _write_lf(ex / "r2-agent-b.md", f"{anc2}\n{body}")
+                    s = st.inspect_exchange_status(ex)
+                    self.assertNotEqual(s["decision"], "READY_FOR_FINAL", (label, s))
+                    self.assertFalse(s["b_analysis"]["structured_signoff"]["ok"], (label, s))
+        # Positive guards: concrete code/symbol locations OR explicit '[E1-OBS]' + >=6 non-ws substantive chars
+        for good_ev in (
+            "scripts/audit_state.py:12 核验成立",
+            "L12-L20 链路核实",
+            "第12行边界条件",
+            "check_ledger() 逻辑确认",
+            "[E1-OBS] 实测退出码 0，耗时 15ms",
+            "[E1-OBS] 内存复现 3 次均返回 ok=True",
+            "[E1-OBS] ok=123",
+            "**[E1-OBS]** 测试未通过，退出码 1",
+        ):
+            self.assertTrue(st._is_valid_evidence_cell(good_ev), good_ev)
+        # Formal template headers MUST NOT contain explicit tokens
+        for tok in ("USER-APPROVED", "RE-SIGNED", "USER-REVOKED", "E1-OBS"):
+            self.assertNotIn(tok, self.FORMAL_SIGNOFF_HDR)
+            self.assertNotIn(tok, self.FORMAL_FINAL_HDR)
+
+    def test_b03_formal_final_plan_explicit_tokens_and_revocation_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            anc2 = f"[ID-ANCHOR] task=b03 | stage=design | round=R2 | digest={st.compute_anchor_digest('b03', 'design', 2)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`b03`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc2}\nA-01 高 PENDING_B\nB-01 高 PENDING_B\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{anc2}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | src.py:10 | 采纳 |\n"
+                "| B-01 | 同意 | src.py:20 | 采纳 |\n",
+            )
+            # 1) Plain natural-language Chinese without explicit ASCII token MUST fail (both table and revision section)
+            for plain_cn in (
+                "r2 签收",
+                "用户裁决驳回",
+                "已获用户裁决取消",
+                "用户裁决：审批中",
+                "待用户裁决",
+                "未获用户裁决",
+                "已撤回用户裁决",
+            ):
+                with self.subTest(plain_cn=plain_cn):
+                    _write_lf(
+                        ex / "final-plan.md",
+                        f"{self.FORMAL_FINAL_HDR}\n"
+                        "| :--- | :--- | :---: | :---: | :--- |\n"
+                        "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                        f"| B-01 | F-02 | FROZEN | 驳回 | {plain_cn} |\n\n"
+                        "## 用户终审修订\n\n"
+                        f"- B-01：{plain_cn}\n",
+                    )
+                    led_cn = st.check_ledger(ex)
+                    self.assertFalse(led_cn["ok"], (plain_cn, led_cn))
+                    self.assertEqual(led_cn["status"], "DISPOSITION_MISMATCH", (plain_cn, led_cn))
+                    self.assertEqual([m["id"] for m in led_cn["disposition_mismatches"]], ["B-1"])
+
+            # 2) Only A-01 carries [USER-APPROVED] -> B-01 reversal STILL blocked; token in non-basis column MUST NOT grant
+            _write_lf(
+                ex / "final-plan.md",
+                f"{self.FORMAL_FINAL_HDR}\n"
+                "| :--- | :--- | :---: | :---: | :--- |\n"
+                "| A-01 | F-01 | FROZEN | 驳回 | [USER-APPROVED] 取消 A-01 |\n"
+                "| B-01 | F-02 [USER-APPROVED] | FROZEN | 驳回 | r2 签收 |\n",
+            )
+            led2 = st.check_ledger(ex)
+            self.assertFalse(led2["ok"], led2)
+            self.assertEqual([m["id"] for m in led2["disposition_mismatches"]], ["B-1"])
+
+            # 3) Single cell '采纳/驳回' -> conflicting disposition blocked
+            _write_lf(
+                ex / "final-plan.md",
+                f"{self.FORMAL_FINAL_HDR}\n"
+                "| :--- | :--- | :---: | :---: | :--- |\n"
+                "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                "| B-01 | F-02 | FROZEN | 采纳/驳回 | r2 签收 |\n",
+            )
+            led3 = st.check_ledger(ex)
+            self.assertFalse(led3["ok"], led3)
+            self.assertEqual(led3["conflicting_dispositions"], ["B-1"])
+
+            # 4) B-01 only mentioned in prose but missing from disposition table -> blocked
+            _write_lf(
+                ex / "final-plan.md",
+                f"{self.FORMAL_FINAL_HDR}\n"
+                "| :--- | :--- | :---: | :---: | :--- |\n"
+                "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n\n"
+                "正文中顺带提及 B-01 [USER-APPROVED] 但未在核对表给处置。\n",
+            )
+            led4 = st.check_ledger(ex)
+            self.assertFalse(led4["ok"], led4)
+            self.assertIn("B-1", led4["missing_disposition_ids"])
+
+            # 5) Exact [USER-APPROVED] or [RE-SIGNED] in basis column OR in '## 用户终审修订' pointing to B-01 -> passes
+            for tok in ("[USER-APPROVED]", "[RE-SIGNED]"):
+                with self.subTest(table_token=tok):
+                    _write_lf(
+                        ex / "final-plan.md",
+                        f"{self.FORMAL_FINAL_HDR}\n"
+                        "| :--- | :--- | :---: | :---: | :--- |\n"
+                        "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                        f"| B-01 | F-02 | FROZEN | 驳回 | {tok} 用户拍板取消 |\n",
+                    )
+                    self.assertTrue(st.check_ledger(ex)["ok"])
+
+                with self.subTest(section_token=tok):
+                    _write_lf(
+                        ex / "final-plan.md",
+                        f"{self.FORMAL_FINAL_HDR}\n"
+                        "| :--- | :--- | :---: | :---: | :--- |\n"
+                        "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                        "| B-01 | F-02 | FROZEN | 驳回 | 见末尾修订 |\n\n"
+                        "## 用户终审修订\n\n"
+                        f"- B-01：{tok} 用户拍板取消\n",
+                    )
+                    self.assertTrue(st.check_ledger(ex)["ok"])
+
+            # 6) Token outside exact '## 用户终审修订', indented child grant, or unrecognized '备注' column MUST NOT grant (verify-v9 B-01)
+            out_of_scope_cases = [
+                (
+                    "plain_heading",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 普通说明\n\n- B-01：[USER-APPROVED]\n",
+                ),
+                (
+                    "wrong_heading_user_decision",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 用户裁决\n\n- B-01：[USER-APPROVED]\n",
+                ),
+                (
+                    "wrong_heading_user_decide",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 用户拍板\n\n- B-01：[USER-APPROVED]\n",
+                ),
+                (
+                    "wrong_heading_pending_items",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 待用户裁决事项\n\n- B-01：[USER-APPROVED]\n",
+                ),
+                (
+                    "indented_child_cannot_grant",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：背景说明\n"
+                    "  - 补注：[USER-APPROVED]\n",
+                ),
+                (
+                    "indented_child_repeating_id_cannot_grant",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：记录\n"
+                    "  - B-01：[USER-APPROVED]\n",
+                ),
+                (
+                    "signer_col_must_not_hijack_basis_col",
+                    "| 历史 ID | 签收人 | 讨论状态(FROZEN) | 实际处置(采纳/驳回/暂缓/待拍板) | 双签或用户裁决依据 |\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | 张三 [USER-APPROVED] | FROZEN | 驳回 | r2 签收 |\n",
+                ),
+                (
+                    "unrecognized_remark_col_no_fallback",
+                    "| 历史 ID | 归属终审编号 | 讨论状态(FROZEN) | 实际处置(采纳/驳回/暂缓/待拍板) | 备注 |\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n",
+                ),
+            ]
+            for label, plan_md in out_of_scope_cases:
+                with self.subTest(out_of_scope=label):
+                    _write_lf(ex / "final-plan.md", plan_md)
+                    led_out = st.check_ledger(ex)
+                    self.assertFalse(led_out["ok"], (label, led_out))
+                    self.assertEqual([m["id"] for m in led_out["disposition_mismatches"]], ["B-1"])
+
+            # 6b) Paired check: when '签收人' precedes real '双签或用户裁决依据', token in real basis col STILL grants
+            _write_lf(
+                ex / "final-plan.md",
+                "| 历史 ID | 签收人 | 讨论状态(FROZEN) | 实际处置(采纳/驳回/暂缓/待拍板) | 双签或用户裁决依据 |\n"
+                "| :--- | :--- | :---: | :---: | :--- |\n"
+                "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                "| B-01 | 张三 | FROZEN | 驳回 | [USER-APPROVED] 取消 |\n",
+            )
+            self.assertTrue(st.check_ledger(ex)["ok"])
+
+            # 7) [USER-REVOKED] anywhere on item row or revision entry (incl. 2-col tables & '|' lines) ALWAYS overrides
+            revoke_cases = [
+                (
+                    "same_cell_coexist",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] [USER-REVOKED] |\n",
+                ),
+                (
+                    "same_row_other_col_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 [USER-REVOKED] | FROZEN | 驳回 | [USER-APPROVED] |\n",
+                ),
+                (
+                    "table_approve_then_section_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：[USER-REVOKED] 撤回先前裁决\n",
+                ),
+                (
+                    "section_2col_table_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                    "## 用户终审修订\n\n"
+                    "| 编号 | 令牌 |\n"
+                    "| --- | --- |\n"
+                    "| B-01 | [USER-REVOKED] |\n",
+                ),
+                (
+                    "section_pipe_bullet_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01 | [USER-REVOKED]\n",
+                ),
+                (
+                    "indented_pipe_child_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：状态更新\n"
+                    "  - 撤回 | [USER-REVOKED]\n",
+                ),
+                (
+                    "loose_list_blank_line_indented_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | r2 签收 |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：[USER-APPROVED]\n\n"
+                    "  - 撤回 | [USER-REVOKED]\n",
+                ),
+                (
+                    "non_revision_section_colon_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                    "## 普通说明\n\n"
+                    "- B-01：[USER-REVOKED]\n",
+                ),
+                (
+                    "non_revision_section_pipe_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                    "## 变更记录\n\n"
+                    "- B-01 | [USER-REVOKED]\n",
+                ),
+                (
+                    "section_revoke_then_later_approve_still_blocked",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | 见末尾修订 |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：[USER-REVOKED]\n"
+                    "- B-01：[USER-APPROVED]\n",
+                ),
+                (
+                    "indented_child_revoke",
+                    f"{self.FORMAL_FINAL_HDR}\n"
+                    "| :--- | :--- | :---: | :---: | :--- |\n"
+                    "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                    "| B-01 | F-02 | FROZEN | 驳回 | 见末尾修订 |\n\n"
+                    "## 用户终审修订\n\n"
+                    "- B-01：[RE-SIGNED]\n"
+                    "  - 撤回：[USER-REVOKED]\n",
+                ),
+            ]
+            for label, plan_md in revoke_cases:
+                with self.subTest(revoke_case=label):
+                    _write_lf(ex / "final-plan.md", plan_md)
+                    led_r = st.check_ledger(ex)
+                    self.assertFalse(led_r["ok"], (label, led_r))
+                    self.assertEqual(led_r["status"], "DISPOSITION_MISMATCH", (label, led_r))
+                    self.assertEqual([m["id"] for m in led_r["disposition_mismatches"]], ["B-1"])
+                    fp_parsed = st.parse_final_plan_dispositions(plan_md)
+                    self.assertIn("B-1", fp_parsed["revoked_ids"])
+                    self.assertNotIn("B-1", fp_parsed["override_ids"])
+
+            # 8) Multi-ID line in '## 用户终审修订': A-01 approved, B-01 revoked -> A-01 passes, only B-01 blocked
+            _write_lf(
+                ex / "final-plan.md",
+                f"{self.FORMAL_FINAL_HDR}\n"
+                "| :--- | :--- | :---: | :---: | :--- |\n"
+                "| A-01 | F-01 | FROZEN | 驳回 | 见末尾修订 |\n"
+                "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                "## 用户终审修订\n\n"
+                "- A-01：[USER-APPROVED]；B-01：[USER-REVOKED]\n",
+            )
+            led_mix = st.check_ledger(ex)
+            self.assertFalse(led_mix["ok"], led_mix)
+            self.assertEqual([m["id"] for m in led_mix["disposition_mismatches"]], ["B-1"])
+
+            # 9) Revoking unrelated A-01 does NOT revoke B-01's [USER-APPROVED]
+            _write_lf(
+                ex / "final-plan.md",
+                f"{self.FORMAL_FINAL_HDR}\n"
+                "| :--- | :--- | :---: | :---: | :--- |\n"
+                "| A-01 | F-01 | FROZEN | 采纳 | r2 签收 |\n"
+                "| B-01 | F-02 | FROZEN | 驳回 | [USER-APPROVED] |\n\n"
+                "## 用户终审修订\n\n"
+                "- A-01：[USER-REVOKED]\n",
+            )
+            self.assertTrue(st.check_ledger(ex)["ok"])
+
+    def test_b04_b05_verify_verdicts_historical_refs_and_r2_fix_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v1 = pathlib.Path(td) / "verify-v1"
+            v1.mkdir()
+            _write_lf(v1 / "00-task.md", "# 改后复验轮次 verify-v1\n- **任务标识（Slug）**：`v-demo`\n")
+
+            # B-04①: PASS report mentioning historical rejected items & non-P0 resolved section stays VERIFY_PASS
+            _write_lf(v1 / "r1-agent-a.md", "改后复验通过（0 阻断）\n核销确认 B-13、A-10 均未误启用。\n")
+            _write_lf(
+                v1 / "r1-agent-b.md",
+                "盲审自证\n改后复验通过（0 阻断）\n"
+                "已核实 B-13、A-10 保持暂缓。\n"
+                "## 三、已核销通过\n"
+                "1. B-13 保持暂缓未启用\n"
+                "2. B-13保持暂缓\n"
+                "### B-01 已核销（原 P0 已修复）\n",
+            )
+            s1 = st.inspect_exchange_status(v1)
+            self.assertEqual(s1["decision"], "VERIFY_PASS")
+            self.assertEqual(s1["b_analysis"]["verify_b"]["p0_ids"], [])
+
+            # B-04③ (verify-v2/v3 B-03): PASS header contradicted by explicit P0 heading (ASCII/CJK) or ordered list -> VERIFY_BLOCKED
+            for case_name, b_conflict in (
+                (
+                    "p0_heading_not_swallowed",
+                    "盲审自证\n改后复验通过（0 阻断）\n## B-01（P0）启动崩溃\nE1 实测启动退出码 1。\n",
+                ),
+                (
+                    "p0_fullwidth_paren_prefix",
+                    "盲审自证\n改后复验通过（0 阻断）\n## （P0）B-01 启动崩溃\nE1 实测启动退出码 1。\n",
+                ),
+                (
+                    "p0_ordered_list",
+                    "盲审自证\n改后复验通过（0 阻断）\n## 二、已证实 P0 阻断清单\n1. B-01 启动崩溃\n",
+                ),
+                (
+                    "p0_ordered_list_cjk_no_space",
+                    "盲审自证\n改后复验通过（0 阻断）\n## 二、已证实 P0 阻断清单\n1. B-01启动崩溃\n",
+                ),
+                (
+                    "p0_chinese_enumeration_no_space",
+                    "盲审自证\n改后复验通过（0 阻断）\n## 二、已证实 P0 阻断清单\n1、B-01 启动崩溃\n",
+                ),
+                (
+                    "p0_heading_with_non_p0_keyword",
+                    "盲审自证\n改后复验通过（0 阻断）\n## B-01（P0）脱敏门禁漏报\nE1 实测退出码 0。\n",
+                ),
+            ):
+                with self.subTest(case=case_name):
+                    _write_lf(v1 / "r1-agent-b.md", b_conflict)
+                    sc = st.inspect_exchange_status(v1)
+                    self.assertEqual(sc["decision"], "VERIFY_BLOCKED", (case_name, sc))
+                    self.assertIn("B-1", sc["b_analysis"]["verify_b"]["p0_ids"], (case_name, sc))
+
+            # B-04②: PENDING report mentioning A-10 & quoting executor claim "改后复验通过" stays VERIFY_PENDING
+            _write_lf(
+                v1 / "r1-agent-b.md",
+                "盲审自证\n"
+                "改后复验待核实\n"
+                "执行端声称「改后复验通过」，但缺少 A-10 与原生 Git 实测记录。\n",
+            )
+            s2 = st.inspect_exchange_status(v1)
+            self.assertEqual(s2["decision"], "VERIFY_PENDING")
+
+            # B-05: R1 finds P0 -> VERIFY_BLOCKED; R2 agrees on fix plan -> VERIFY_FIX_PLAN_READY (NEVER VERIFY_PASS!)
+            _write_lf(v1 / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n## A-01 漏改\n")
+            _write_lf(v1 / "r1-agent-b.md", "盲审自证\n改后复验不通过（发现 1 项 P0 阻断）\n## B-01 崩溃\n")
+            s3 = st.inspect_exchange_status(v1)
+            self.assertEqual(s3["decision"], "VERIFY_BLOCKED")
+
+            anc_v2 = f"[ID-ANCHOR] task=v-demo | stage=verify-v1 | round=R2 | digest={st.compute_anchor_digest('v-demo', 'verify-v1', 2)}"
+            _write_lf(v1 / "r2-agent-a.md", f"{anc_v2}\nA-01 高 PENDING_B\nB-01 高 PENDING_B\n")
+            _write_lf(
+                v1 / "r2-agent-b.md",
+                f"{anc_v2}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | scripts/audit_state.py:100 确认需补修 | 采纳 |\n"
+                "| B-01 | 同意 | scripts/audit_state.py:200 确认需补修 | 采纳 |\n",
+            )
+            s4 = st.inspect_exchange_status(v1)
+            self.assertEqual(s4["anomalies"], [])
+            self.assertEqual(s4["decision"], "VERIFY_FIX_PLAN_READY")
+            self.assertNotEqual(s4["decision"], "VERIFY_PASS")
+            self.assertFalse(s4["b_analysis"]["verify_passed"])
+
+    def test_b06_anchor_context_binding_stage_round_and_missing_checks(self) -> None:
+        # 1) R2 both carry R3 anchor -> blocked
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            bad_round_anc = f"[ID-ANCHOR] task=t1 | stage=design | round=R3 | digest={st.compute_anchor_digest('t1', 'design', 3)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`t1`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\n")
+            _write_lf(ex / "r2-agent-a.md", f"{bad_round_anc}\nA-01 高 PENDING_B\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{bad_round_anc}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | src.py:10 | 采纳 |\n",
+            )
+            s = st.inspect_exchange_status(ex)
+            self.assertFalse(s["b_analysis"]["anchor_check"]["matched"])
+            self.assertEqual(s["decision"], "RESOLVE_ANOMALIES_FIRST")
+
+        # 2) verify-v1 dir both carry stage=design -> blocked
+        with tempfile.TemporaryDirectory() as td:
+            v1 = pathlib.Path(td) / "verify-v1"
+            v1.mkdir()
+            wrong_stage = f"[ID-ANCHOR] task=t1 | stage=design | round=R2 | digest={st.compute_anchor_digest('t1', 'design', 2)}"
+            _write_lf(v1 / "00-task.md", "# verify-v1\n- **任务标识（Slug）**：`t1`\n")
+            _write_lf(v1 / "r1-agent-a.md", "改后复验不通过\n## A-01\n")
+            _write_lf(v1 / "r1-agent-b.md", "盲审自证\n改后复验不通过\n")
+            _write_lf(v1 / "r2-agent-a.md", f"{wrong_stage}\nA-01 高 PENDING_B\n")
+            _write_lf(
+                v1 / "r2-agent-b.md",
+                f"{wrong_stage}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | src.py:10 | 采纳 |\n",
+            )
+            s = st.inspect_exchange_status(v1)
+            self.assertFalse(s["b_analysis"]["anchor_check"]["matched"])
+            self.assertEqual(s["decision"], "RESOLVE_ANOMALIES_FIRST")
+
+        # 3) New-protocol R2 both missing anchor -> blocked; A missing anchor while B carries one -> blocked
+        for case, a_prefix, b_prefix in (
+            ("both_missing", "", ""),
+            ("a_missing_b_foreign", "", "[ID-ANCHOR] task=other | stage=design | round=R2 | digest=deadbeef\n"),
+        ):
+            with self.subTest(case=case):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    ex.mkdir()
+                    _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`t1`\n")
+                    _write_lf(ex / "r1-agent-a.md", "A-01\n")
+                    _write_lf(ex / "r1-agent-b.md", "盲审自证\n")
+                    _write_lf(ex / "r2-agent-a.md", f"{a_prefix}A-01 高 PENDING_B\n")
+                    _write_lf(
+                        ex / "r2-agent-b.md",
+                        f"{b_prefix}全面达成一致（零剩余纷争）\n"
+                        f"{self.FORMAL_SIGNOFF_HDR}\n| :--- | :---: | :--- | :---: |\n"
+                        "| A-01 | 同意 | src.py:10 | 采纳 |\n",
+                    )
+                    s = st.inspect_exchange_status(ex)
+                    self.assertFalse(s["b_analysis"]["anchor_check"]["matched"], (case, s))
+                    self.assertEqual(s["decision"], "RESOLVE_ANOMALIES_FIRST", (case, s))
+
+        # 4) Formal bold task slug field from live template binds trusted_task & rejects paired wrong task (verify-v2 B-04)
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            live_task_line = self.FORMAL_TASK_SLUG_LINE.replace("<TASK_SLUG>", "right")
+            _write_lf(ex / "00-task.md", f"# 00-task\n{live_task_line}\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\n")
+            wrong_task_anc = f"[ID-ANCHOR] task=wrong | stage=design | round=R2 | digest={st.compute_anchor_digest('wrong', 'design', 2)}"
+            _write_lf(ex / "r2-agent-a.md", f"{wrong_task_anc}\nA-01 高 PENDING_B\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{wrong_task_anc}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | src.py:10 | 采纳 |\n",
+            )
+            s_wrong = st.inspect_exchange_status(ex, expected_round=2)
+            self.assertEqual(s_wrong["b_analysis"]["anchor_check"]["trusted_task"], "right", s_wrong)
+            self.assertFalse(s_wrong["b_analysis"]["anchor_check"]["matched"], s_wrong)
+            self.assertEqual(s_wrong["decision"], "RESOLVE_ANOMALIES_FIRST", s_wrong)
+
+            right_task_anc = f"[ID-ANCHOR] task=right | stage=design | round=R2 | digest={st.compute_anchor_digest('right', 'design', 2)}"
+            _write_lf(ex / "r2-agent-a.md", f"{right_task_anc}\nA-01 高 PENDING_B\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{right_task_anc}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | src.py:10 | 采纳 |\n",
+            )
+            s_right = st.inspect_exchange_status(ex, expected_round=2)
+            self.assertEqual(s_right["b_analysis"]["anchor_check"]["trusted_task"], "right", s_right)
+            self.assertTrue(s_right["b_analysis"]["anchor_check"]["matched"], s_right)
+            self.assertEqual(s_right["decision"], "READY_FOR_FINAL", s_right)
 
 
 if __name__ == "__main__":

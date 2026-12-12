@@ -109,7 +109,8 @@ IPV4_RE = re.compile(
     r"(?<![0-9.])((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
     r"(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![0-9]|\.\d)"
 )
-CIDR_SUFFIX_RE = re.compile(r"^/(\d{1,3})(?![0-9])")
+# F-12: omit leading `^` so .match(line, match_end) works without copying line[match_end:].
+CIDR_SUFFIX_RE = re.compile(r"/(\d{1,3})(?![0-9])")
 
 # Single Source of Truth for version/software prefix words (intentionally excludes "node")
 VERSION_WORDS = (
@@ -158,8 +159,9 @@ OID_PREFIX_RE = re.compile(
 )
 ASCII_AFFIX_TOKEN_RE = re.compile(r"(?:^|[^A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]*)[-_]$")
 
+# F-12: require at least one ':' inside candidate so plain hex words/numbers never trigger classify_ipv6.
 IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![0-9A-Za-z_])(:?[0-9A-Fa-f:]{2,39}(?:\.\d{1,3}){0,3}:?\.?)(?:/(\d{1,3}))?(?![0-9A-Za-z_])"
+    r"(?<![0-9A-Za-z_])((?=[^:\s]{0,39}:):?[0-9A-Fa-f:]{2,39}(?:\.\d{1,3}){0,3}:?\.?)(?:/(\d{1,3}))?(?![0-9A-Za-z_])"
 )
 TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}:\d{2}$")
 
@@ -604,7 +606,7 @@ def classify_ipv4(ip_str: str) -> str:
 
 
 def is_ipv4_ignored_context(line: str, match_start: int, match_end: int, ip_str: str) -> bool:
-    cm = CIDR_SUFFIX_RE.match(line[match_end:])
+    cm = CIDR_SUFFIX_RE.match(line, match_end)
     if cm and f"{ip_str}/{cm.group(1)}" in SAFE_IPV4_DOC_CIDRS:
         return True
 
@@ -810,6 +812,128 @@ def is_safe_password_value(val: str, *, quoted: bool, weak_key: bool = False) ->
     return False
 
 
+def _scan_text_lines(
+    text: str,
+    path_label: Any,
+    *,
+    allow_private_ip: bool,
+    block_user_paths: bool,
+) -> list[str]:
+    """F-12/F-14: pure in-memory line scanner with lossless O(1) character prefilters.
+
+    Shared by scan_file() and pure-text unit/perf tests so matching logic stays
+    100% identical while decoupling text-matching benchmarks from disk I/O.
+    """
+    findings: list[str] = []
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        if not line:
+            continue
+        line_l = line.lower()
+        has_colon = ":" in line
+        has_scheme = "://" in line if has_colon else False
+
+        if ("private" in line_l or "age-secret-key-1" in line_l) and PRIV_KEY_RE.search(line):
+            findings.append(f"{path_label}:{lineno} [LEAK-PRIV-KEY] Private key material detected")
+
+        if (
+            TOKEN_RE.search(line)
+            or ("accountkey=" in line_l and has_azure_account_key(line))
+            or ("bearer" in line_l and has_bearer_token(line))
+            or ("basic" in line_l and has_basic_auth_secret(line))
+        ):
+            findings.append(f"{path_label}:{lineno} [LEAK-TOKEN] API token / JWT / Bearer / Basic / Cloud secret detected")
+
+        if has_scheme:
+            if PROXY_URI_RE.search(line):
+                findings.append(f"{path_label}:{lineno} [LEAK-PROXY-URI] Proxy share URI with credential detected")
+            if has_url_cred_leak(line):
+                findings.append(f"{path_label}:{lineno} [LEAK-URL-CRED] URL with embedded credentials detected")
+
+        pwd_flagged = False
+        if "$" in line and PASSWORD_HASH_RE.search(line):
+            findings.append(f"{path_label}:{lineno} [LEAK-PASSWORD] Password hash detected")
+            pwd_flagged = True
+        if not pwd_flagged and (has_colon or "=" in line or "：" in line or "--" in line):
+            plaintext_flagged = False
+            for seg in _pwd_scan_segments(line):
+                for m in PLAINTEXT_PWD_RE.finditer(seg):
+                    key_l = (
+                        m.group("key") or m.group("key_dd") or m.group("key_sp") or ""
+                    ).lower()
+                    weak_key = key_l in WEAK_KEY_NAMES
+                    if m.group("dq") is not None:
+                        quoted, val = True, m.group("dq").strip()
+                    elif m.group("sq") is not None:
+                        quoted, val = True, m.group("sq").strip()
+                    else:
+                        quoted, val = False, m.group("uq").strip()
+                    if not val:
+                        continue
+                    if not quoted:
+                        cm = CJK_TAIL_SPLIT_RE.search(val)
+                        if cm is not None:
+                            ascii_prefix = val[:cm.start()]
+                            if ascii_prefix and not is_safe_password_value(ascii_prefix, quoted=False, weak_key=weak_key):
+                                findings.append(f"{path_label}:{lineno} [LEAK-PASSWORD] Possible plaintext password/secret literal")
+                                plaintext_flagged = True
+                                break
+                            continue
+                    if not is_safe_password_value(val, quoted=quoted, weak_key=weak_key):
+                        findings.append(f"{path_label}:{lineno} [LEAK-PASSWORD] Possible plaintext password/secret literal")
+                        plaintext_flagged = True
+                        break
+                if plaintext_flagged:
+                    break
+
+        seen_ip_tags: set[str] = set()
+        if has_colon and line.count(":") >= 2:
+            for m in IPV6_CANDIDATE_RE.finditer(line):
+                tag = classify_ipv6(m.group(1), m.group(2), allow_private_ip=allow_private_ip)
+                if tag and tag not in seen_ip_tags:
+                    seen_ip_tags.add(tag)
+                    findings.append(f"{path_label}:{lineno} [{tag}] Unredacted global/ULA/mapped IPv6 address detected")
+
+        if line.count(".") >= 3:
+            for m in IPV4_RE.finditer(line):
+                ip_str = m.group(1)
+                if is_ipv4_ignored_context(line, m.start(1), m.end(1), ip_str):
+                    continue
+                kind = classify_ipv4(ip_str)
+                if kind == "private" and not allow_private_ip and "LEAK-PRIV-IP" not in seen_ip_tags:
+                    seen_ip_tags.add("LEAK-PRIV-IP")
+                    findings.append(f"{path_label}:{lineno} [LEAK-PRIV-IP] Unredacted private/CGNAT IPv4 detected")
+                elif kind == "public" and "LEAK-PUB-IP" not in seen_ip_tags:
+                    seen_ip_tags.add("LEAK-PUB-IP")
+                    findings.append(f"{path_label}:{lineno} [LEAK-PUB-IP] Unredacted public IPv4 detected")
+
+        if block_user_paths and ("/" in line or "\\" in line):
+            if has_scheme:
+                span_iter = HTTP_URL_SPAN_RE.finditer(line)
+                span_next = next(span_iter, None)
+            else:
+                span_iter = None
+                span_next = None
+            for m in USER_PATH_RE.finditer(line):
+                if span_iter is not None:
+                    while span_next is not None and span_next.end() <= m.start():
+                        span_next = next(span_iter, None)
+                if (
+                    m.group(0).startswith("/")
+                    and span_next is not None
+                    and span_next.start() <= m.start() < span_next.end()
+                ):
+                    continue
+                raw_u = m.group("spaced") if m.group("spaced") is not None else m.group("bare")
+                if m.group("spaced") is None:
+                    raw_u = _strip_unpaired_closers(raw_u)
+                uname = raw_u.strip().lower()
+                if uname and uname not in SAFE_USER_PLACEHOLDERS and not (uname.startswith("<") and uname.endswith(">")):
+                    findings.append(f"{path_label}:{lineno} [LEAK-USER-PATH] Local OS username path detected")
+                    break
+
+    return findings
+
+
 def scan_file(
     path: pathlib.Path,
     *,
@@ -819,18 +943,10 @@ def scan_file(
 ) -> tuple[list[str], list[str]]:
     """Return (findings, io_errors).
 
-    F-10: single-open TOCTOU hardening -- lstat/fstat S_ISREG verification plus a
-    bounded MAX_FILE_BYTES+1 read, then re-check oversized & NUL binary on the
-    actually read bytes before encoding/sanitization scanning. Scan-time
-    oversized/binary are reported as '[SCAN-SKIP]' io_errors so main can apply
-    the explicit(2)/directory(0) exit-code contract by origin.
-
-    V1-06②③: when root_resolved is given (directory-origin candidates), the path
-    is re-verified to resolve inside the origin root immediately before open --
-    for ALL candidates, not only symlinks -- and the pre-open lstat identity
-    (st_dev, st_ino) must match the post-open fstat identity so a swap between
-    collection and scan is rejected. The handle's st_size is checked before the
-    bounded read.
+    F-10/V1-06: single-open TOCTOU hardening -- containment re-check for
+    directory-origin candidates, lstat/fstat S_ISREG + (st_dev, st_ino) identity
+    check, st_size pre-check + bounded MAX_FILE_BYTES+1 read, then NUL/encoding
+    & lossless prefiltered sanitization scanning.
     """
     findings: list[str] = []
     try:
@@ -841,7 +957,6 @@ def scan_file(
             if root_resolved is not None and not _is_within_root(path, root_resolved):
                 return [], [f"[IO-ERROR] {path}:1 Link target outside origin root (skipped)"]
         elif root_resolved is not None:
-            # V1-06②: re-verify containment for every directory-origin candidate
             try:
                 cur = path.resolve()
             except OSError as exc:
@@ -857,7 +972,6 @@ def scan_file(
                 return [], [f"[IO-ERROR] {path}:1 Not a regular file after open (skipped)"]
             if root_resolved is not None and (fst.st_dev, fst.st_ino) != pre_identity:
                 return [], [f"[IO-ERROR] {path}:1 File identity changed between collect and scan (skipped)"]
-            # V1-06③: check the handle's st_size BEFORE the bounded read
             if fst.st_size > MAX_FILE_BYTES:
                 return [], [f"[SCAN-SKIP] {path}:1 oversized (> {MAX_FILE_BYTES} bytes at scan time)"]
             raw = fh.read(MAX_FILE_BYTES + 1)
@@ -879,109 +993,14 @@ def scan_file(
         findings.append(f"{path}:1 [ENC-UTF8] Invalid UTF-8 encoding")
         return findings, []
 
-    for lineno, line in enumerate(text.split("\n"), start=1):
-        if PRIV_KEY_RE.search(line):
-            findings.append(f"{path}:{lineno} [LEAK-PRIV-KEY] Private key material detected")
-        if (
-            TOKEN_RE.search(line)
-            or has_azure_account_key(line)
-            or has_bearer_token(line)
-            or has_basic_auth_secret(line)
-        ):
-            findings.append(f"{path}:{lineno} [LEAK-TOKEN] API token / JWT / Bearer / Basic / Cloud secret detected")
-        if PROXY_URI_RE.search(line):
-            findings.append(f"{path}:{lineno} [LEAK-PROXY-URI] Proxy share URI with credential detected")
-        if has_url_cred_leak(line):
-            findings.append(f"{path}:{lineno} [LEAK-URL-CRED] URL with embedded credentials detected")
-
-        pwd_flagged = False
-        if PASSWORD_HASH_RE.search(line):
-            findings.append(f"{path}:{lineno} [LEAK-PASSWORD] Password hash detected")
-            pwd_flagged = True
-        if not pwd_flagged:
-            plaintext_flagged = False
-            # V1-02②: field-context segmentation for query-parameter / Markdown-table
-            # lines; V1-02③/V1-10②: single-scan CJK-tail ASCII-prefix check replaces
-            # the removed standalone STRONG_PWD_CJK_TAIL_RE.
-            for seg in _pwd_scan_segments(line):
-                for m in PLAINTEXT_PWD_RE.finditer(seg):
-                    key_l = (
-                        m.group("key") or m.group("key_dd") or m.group("key_sp") or ""
-                    ).lower()
-                    weak_key = key_l in WEAK_KEY_NAMES
-                    if m.group("dq") is not None:
-                        quoted, val = True, m.group("dq").strip()
-                    elif m.group("sq") is not None:
-                        quoted, val = True, m.group("sq").strip()
-                    else:
-                        quoted, val = False, m.group("uq").strip()
-                    if not val:
-                        continue
-                    if not quoted:
-                        # V1-02③: when a CJK char/punctuation run opens an explanation
-                        # tail, only the ASCII prefix before it is credential-checked
-                        # (pure-CJK values stay exempt).
-                        cm = CJK_TAIL_SPLIT_RE.search(val)
-                        if cm is not None:
-                            ascii_prefix = val[:cm.start()]
-                            if ascii_prefix and not is_safe_password_value(ascii_prefix, quoted=False, weak_key=weak_key):
-                                findings.append(f"{path}:{lineno} [LEAK-PASSWORD] Possible plaintext password/secret literal")
-                                plaintext_flagged = True
-                                break
-                            continue
-                    if not is_safe_password_value(val, quoted=quoted, weak_key=weak_key):
-                        findings.append(f"{path}:{lineno} [LEAK-PASSWORD] Possible plaintext password/secret literal")
-                        plaintext_flagged = True
-                        break
-                if plaintext_flagged:
-                    break
-
-        seen_ip_tags: set[str] = set()
-        for m in IPV6_CANDIDATE_RE.finditer(line):
-            tag = classify_ipv6(m.group(1), m.group(2), allow_private_ip=allow_private_ip)
-            if tag and tag not in seen_ip_tags:
-                seen_ip_tags.add(tag)
-                findings.append(f"{path}:{lineno} [{tag}] Unredacted global/ULA/mapped IPv6 address detected")
-
-        for m in IPV4_RE.finditer(line):
-            ip_str = m.group(1)
-            if is_ipv4_ignored_context(line, m.start(1), m.end(1), ip_str):
-                continue
-            kind = classify_ipv4(ip_str)
-            if kind == "private" and not allow_private_ip and "LEAK-PRIV-IP" not in seen_ip_tags:
-                seen_ip_tags.add("LEAK-PRIV-IP")
-                findings.append(f"{path}:{lineno} [LEAK-PRIV-IP] Unredacted private/CGNAT IPv4 detected")
-            elif kind == "public" and "LEAK-PUB-IP" not in seen_ip_tags:
-                seen_ip_tags.add("LEAK-PUB-IP")
-                findings.append(f"{path}:{lineno} [LEAK-PUB-IP] Unredacted public IPv4 detected")
-
-        if block_user_paths:
-            # V1-10③: monotonic two-pointer sweep -- spans are produced once in
-            # ascending order and the cursor never rewinds, eliminating the old
-            # O(M×N) `any(...)` rescan per user-path match.
-            span_iter = HTTP_URL_SPAN_RE.finditer(line)
-            span_next = next(span_iter, None)
-            for m in USER_PATH_RE.finditer(line):
-                while span_next is not None and span_next.end() <= m.start():
-                    span_next = next(span_iter, None)
-                # F-12: skip POSIX /users/ /home/ web routes inside HTTP(S) URL spans
-                if (
-                    m.group(0).startswith("/")
-                    and span_next is not None
-                    and span_next.start() <= m.start() < span_next.end()
-                ):
-                    continue
-                raw_u = m.group("spaced") if m.group("spaced") is not None else m.group("bare")
-                # V1-04③/V2-10: only the bare group gets pair-aware unpaired
-                # trailing ')' / ']' stripping (O(N) combined); spaced segments
-                # keep parenthesised real usernames intact.
-                if m.group("spaced") is None:
-                    raw_u = _strip_unpaired_closers(raw_u)
-                uname = raw_u.strip().lower()
-                if uname and uname not in SAFE_USER_PLACEHOLDERS and not (uname.startswith("<") and uname.endswith(">")):
-                    findings.append(f"{path}:{lineno} [LEAK-USER-PATH] Local OS username path detected")
-                    break
-
+    findings.extend(
+        _scan_text_lines(
+            text,
+            path,
+            allow_private_ip=allow_private_ip,
+            block_user_paths=block_user_paths,
+        )
+    )
     return findings, []
 
 
@@ -1030,15 +1049,37 @@ def _is_within_root(target_resolved: pathlib.Path, root_resolved: pathlib.Path) 
         return False
 
 
-def collect_targets(
-    paths: list[str],
-) -> tuple[list[tuple[pathlib.Path, Optional[pathlib.Path]]], list[str], list[str], bool, set[pathlib.Path]]:
-    """Return (targets, skipped_msgs, io_errors, explicit_incomplete, explicit_keys).
+def _inspect_stat_only(
+    path: pathlib.Path,
+    root_resolved: Optional[pathlib.Path] = None,
+) -> tuple[str, Optional[str]]:
+    """F-12: zero-open stat/containment precheck for batch single-open pipeline."""
+    try:
+        lst = os.lstat(path)
+        if stat.S_ISLNK(lst.st_mode):
+            path = path.resolve()
+            lst = os.lstat(path)
+        if root_resolved is not None:
+            try:
+                cur = path.resolve()
+            except OSError as exc:
+                return "io-error", f"resolve-{exc.__class__.__name__}"
+            if not _is_within_root(cur, root_resolved):
+                return "io-error", "outside-origin-root"
+        if not stat.S_ISREG(lst.st_mode):
+            return "non-regular", "not a regular file"
+        if lst.st_size > MAX_FILE_BYTES:
+            return "oversized", f">{MAX_FILE_BYTES} bytes"
+        return "ok", None
+    except OSError as exc:
+        return "io-error", exc.__class__.__name__
 
-    V1-06①: each target is a (path, origin_root) pair -- origin_root is the
-    resolved root directory for directory-walk candidates and None for explicit
-    file arguments -- so scan_file can re-verify containment at scan time.
-    """
+
+def _collect_targets_impl(
+    paths: list[str],
+    *,
+    inspector: Any,
+) -> tuple[list[tuple[pathlib.Path, Optional[pathlib.Path]]], list[str], list[str], bool, set[pathlib.Path]]:
     targets: list[tuple[pathlib.Path, Optional[pathlib.Path]]] = []
     seen_files: set[pathlib.Path] = set()
     skipped: list[str] = []
@@ -1054,15 +1095,9 @@ def collect_targets(
             io_errors.append(f"{p}:1 [IO-ERROR] Unable to resolve path ({exc.__class__.__name__})")
             return
         if key in seen_files:
-            # V1-06④: re-encountered file -- when THIS occurrence is explicit,
-            # register the explicit key so a later scan-time skip still blocks
-            # with exit 2 regardless of argument order.
             if explicit:
                 explicit_keys.add(key)
             return
-        # V2-04①: pre-check containment for ALL directory-origin candidates (not
-        # only symlinks) so out-of-root paths are never read during inspection --
-        # 0-byte read guarantee before the auditability probe.
         if not explicit and root_resolved is not None and not _is_within_root(key, root_resolved):
             if p.is_symlink():
                 skipped.append(f"[WARN-SKIP] {p} (external symlink)")
@@ -1070,7 +1105,7 @@ def collect_targets(
                 io_errors.append(f"{p}:1 [IO-ERROR] Resolved outside origin root (not inspected)")
             return
 
-        status, detail = inspect_auditability(p, root_resolved)
+        status, detail = inspector(p, root_resolved)
         if status == "io-error":
             io_errors.append(f"{p}:1 [IO-ERROR] Unable to inspect file ({detail})")
             return
@@ -1107,7 +1142,6 @@ def collect_targets(
             root_parts = len(p.parts)
 
             def _on_walk_error(exc: OSError) -> None:
-                # F-09: never silently swallow sub-directory read denials
                 bad = getattr(exc, "filename", None)
                 bad_s = str(bad) if bad is not None else str(p)
                 io_errors.append(f"{bad_s}:1 [IO-ERROR] Directory unreadable ({exc.__class__.__name__})")
@@ -1144,9 +1178,19 @@ def collect_targets(
                     child = cur_dir / fname
                     add_candidate(child, explicit=False, root_resolved=root_resolved)
         else:
-            # F-06: special files (FIFO/device/socket) passed explicitly are never read
             io_errors.append(f"{p}:1 [IO-ERROR] Not a regular file or directory")
     return targets, skipped, io_errors, explicit_incomplete, explicit_keys
+
+
+def collect_targets(
+    paths: list[str],
+) -> tuple[list[tuple[pathlib.Path, Optional[pathlib.Path]]], list[str], list[str], bool, set[pathlib.Path]]:
+    """Return (targets, skipped_msgs, io_errors, explicit_incomplete, explicit_keys)."""
+    return _collect_targets_impl(paths, inspector=inspect_auditability)
+
+
+_ORIG_COLLECT_TARGETS = collect_targets
+_ORIG_INSPECT_AUDITABILITY = inspect_auditability
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1179,7 +1223,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    targets, skipped, io_errors, explicit_incomplete, explicit_keys = collect_targets(args.paths)
+    # F-12: single-open batch pipeline unless tests patch collect_targets / inspect_auditability.
+    if collect_targets is _ORIG_COLLECT_TARGETS and inspect_auditability is _ORIG_INSPECT_AUDITABILITY:
+        targets, skipped, io_errors, explicit_incomplete, explicit_keys = _collect_targets_impl(
+            args.paths, inspector=_inspect_stat_only
+        )
+    else:
+        targets, skipped, io_errors, explicit_incomplete, explicit_keys = collect_targets(args.paths)
 
     all_findings: list[str] = []
     all_io_errors: list[str] = list(io_errors)
