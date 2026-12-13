@@ -26,10 +26,12 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from typing import Any, Optional
 
 DEFAULT_EXCHANGE_ROOT = pathlib.Path(r"F:\文档\谷歌\skill\双端优化")
 ENV_EXCHANGE_ROOT = "RED_BLUE_AUDIT_ROOT"
+USER_PREFS_PATH = pathlib.Path.home() / ".gemini" / "red-blue-audit.user.json"
 PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache"})
 MAX_BASELINE_FILES = 2000
 MAX_WALK_DEPTH = 16
@@ -54,29 +56,10 @@ _SIGN_OFF_LEAD_CHARS = " \t#>*+-•"
 _SIGN_OFF_TRAIL_CHARS = " \t#>*+-•。．，,、：:；;！!"
 BLIND_PROOF_RE = re.compile(r"盲审自证")
 DISPUTE_HEADER_RE = re.compile(r"仍有\s*\d+\s*项")
-# F-02: unambiguous disagreement + soft objection / conditional sign-off phrases
-# (部分同意/有条件同意/保留意见/持异议/建议改为/暂缓/尚待核实/暂不同意/尚需修改).
-# Preserves V3-05 lookbehind so 不存在分歧 stays exempt while 并非/不是不存在分歧 flags.
-DISPUTE_AGREE_WORDS_RE = re.compile(
-    r"不同意|(?<![不无])存在分歧|不予签收|(?:并非|不是)不存在分歧|"
-    r"部分同意|有条件同意|保留意见|持异议|建议改为|暂缓|尚待核实|暂不同意|尚需修改"
-)
-# F-02: explicit retraction of a prior round's rebuttal/objection (e.g.
-# "已同意并撤回此前的「源码反驳」") must not false-trigger DISPUTE_PROTOCOL_RE.
-_RETRACT_DISPUTE_RE = re.compile(
-    r"(?:撤回|撤销|放弃|收回)[^\r\n]{0,18}(?:此前|先前|之前|原|上一轮|上轮)?[^\r\n]{0,8}"
-    r"(?:源码反驳|更优折中方案|反驳|异议)"
-)
-# V2-01①/V3-01: protocol-keyword boundaries symmetrically cover CJK and ASCII
-# round parentheses AND CJK square brackets on BOTH sides.
-_DISPUTE_BOUNDARY = r"[\s`：:|*[\]「」，。、；（()）【】]"
-DISPUTE_PROTOCOL_RE = re.compile(
-    r"(?:^|" + _DISPUTE_BOUNDARY + r")"
-    r"(?:源码反驳|更优折中方案)(?:$|" + _DISPUTE_BOUNDARY + r")"
-)
-_DISPUTE_META_MARKERS = ("表态栏", "不得签出")
-# V2-01②: complete rule-explanation contexts for the (tightened) meta exemption.
-_RULE_META_CONTEXT_RE = re.compile(r"所有表态栏仅含|若正文表态栏出现")
+# Deterministic explicit ASCII protocol marker for line-leading body dispute signaling
+# (replaces legacy Chinese natural-language negation / retraction regexes).
+EXPLICIT_DISPUTE_TOKEN = "[DISPUTE]"
+_DISPUTE_LEAD_CHARS = " \t#>*+-•`"
 HEADING_LINE_RE = re.compile(r"^#{1,6}\s*\S")
 DIVIDER_LINE_RE = re.compile(r"^[-=*_~]{3,}\s*$")
 _GENERIC_EMPTY_BODY_RE = re.compile(
@@ -113,12 +96,31 @@ _VERIFY_P0_ITEM_RE = re.compile(
     r"[\*`]*([AB]-\d{1,3})(?![0-9A-Za-z_])"
 )
 _VERIFY_EXPLICIT_P0_TAG_RE = re.compile(r"(?:P0|阻断)")
+# F-01: explicit bracketed [P0] protocol marker -- the ONLY P0 form allowed to count
+# inside a non-P0 section (剩余风险/未检项/核销/保护点/辅助评分).
+_VERIFY_EXPLICIT_BRACKET_P0_RE = re.compile(r"[\[（(【]\s*P0\s*[\]）)】]")
 _VERIFY_NON_BLOCKER_TAG_RE = re.compile(
-    r"(?:原\s*P0|0\s*项?\s*(?:P0|阻断)|零\s*(?:P0|阻断)|无\s*(?:P0|阻断)|已核销|已修复|已驳回|已关闭|历史(?:遗留|引用))"
+    r"(?:原\s*P0|0\s*项?\s*(?:P0|阻断)|零\s*(?:P0|阻断)|无\s*(?:P0|阻断)|非\s*(?:P0|阻断)|不\s*阻断|已核销|已修复|已驳回|已关闭|历史(?:遗留|引用))"
 )
 TASK_SLUG_FIELD_RE = re.compile(
     r"任务标识(?:（Slug）|\(Slug\))?[\*_`\s]*[：:][\*_\s]*`?([^`\r\n]+?)`?[\*_\s]*$"
 )
+# F-09: explicit ASCII marker for an incomplete R1 review (blocks fast-close).
+REVIEW_INCOMPLETE_TOKEN = "[REVIEW-INCOMPLETE]"
+# F-03: new-protocol task detection (explicit protocol header or formal skeleton).
+_NEW_PROTOCOL_TASK_RE = re.compile(r"protocol\s*[=：:]\s*v2|##\s*本次审查目标")
+# F-10/B-04: single-window (single-agent) mode explicit markers in 00-task.md metadata.
+# The reviewer-count field (审查端数/reviewer_count) is authoritative and never
+# overridden by prose; a bare '单窗口' only counts as a dedicated mode line, never
+# as a substring of task slugs or review-scope prose. Tolerates Markdown bold/italic
+# decorations and a digit boundary so '审查端数：10' is NOT mistaken for '审查端数：1'.
+_REVIEWER_COUNT_RE = re.compile(r"(?:审查端数|reviewer_count)[*_`\s]*[：:][\s*_`]*(\d+)(?!\d)", re.IGNORECASE)
+_SINGLE_AGENT_MODE_LINE_RE = re.compile(
+    r"^(?:[-*•]\s*)?[*_`]*?(?:运行模式|审查模式|模式|mode)[*_`\s]*[：:][\s*_`]*单窗口|^(?:[-*•]\s*)?[*_`]*?单窗口(?:\s*[（(]single-agent[）)])?[*_`\s]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# F-11: explicit pending-implementation stage marker (top metadata area only).
+_STAGE_PENDING_IMPL_RE = re.compile(r"stage[*_`\s]*[=：:][\s*_`]*pending_impl(?![A-Za-z0-9_])", re.IGNORECASE)
 
 # F-02/F-03: structured sign-off & disposition vocabularies.
 SIGN_OFF_AGREE_STANCES = frozenset({"同意", "认账", "同意/认账", "agree"})
@@ -149,6 +151,15 @@ _DISPOSITION_MAP = {
     "用户拍板": "USER_DECIDE",
     "user_decide": "USER_DECIDE",
 }
+# F-02: strict disposition-cell parsing -- split conflict candidates on '/' or '、',
+# strip parenthetical supplements, then accept ONLY exact _DISPOSITION_MAP hits.
+# No unbounded Chinese substring scan: '暂不实施'/'未采纳'/'暂不落地' are rejected.
+_DISP_CONFLICT_SPLIT_RE = re.compile(r"[/、／]")
+_DISP_PAREN_STRIP_RE = re.compile(r"[（(]")
+_DISP_CELL_TAIL_STRIP = " \t#>*+-•。．，,：:；;！!？?"
+# F-02: line-scan token boundary for A-state lines ('A-01 高 FROZEN 驳回') --
+# token-split then exact map hits only (never substring-matches unknown words).
+_DISP_LINE_TOKEN_RE = re.compile(r"[^0-9A-Za-z_\u4e00-\u9fff]+")
 _A_STATE_TOKEN_RE = re.compile(r"\b(PENDING_B|DISPUTED|FROZEN|REJECTED|USER_DECIDE)\b")
 _SEVERITY_TOKEN_RE = re.compile(r"(?:^|[\s|（(【])([高中低])(?:危|优|优先级)?(?:$|[\s|）)】])")
 _EVIDENCE_LOC_RE = re.compile(
@@ -291,7 +302,26 @@ def resolve_exchange_root(
             return env_path, f"env:{ENV_EXCHANGE_ROOT}", warnings
         warnings.append(f"{ENV_EXCHANGE_ROOT} is not usable ({env_path}); falling back.")
 
-    if _is_windows() and _is_writable_dir(DEFAULT_EXCHANGE_ROOT) and _candidate_ok(DEFAULT_EXCHANGE_ROOT):
+    if USER_PREFS_PATH.is_file():
+        pref_data: Any = None
+        try:
+            pref_data = json.loads(USER_PREFS_PATH.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError) as exc:
+            warnings.append(f"User preferences unreadable ({USER_PREFS_PATH}): {exc.__class__.__name__}; falling back.")
+        if isinstance(pref_data, dict):
+            pref_val = pref_data.get("exchange_root")
+            if isinstance(pref_val, str) and pref_val.strip():
+                pref_path = pathlib.Path(os.path.expanduser(pref_val.strip()))
+                if _is_writable_dir(pref_path) and _candidate_ok(pref_path):
+                    return pref_path, "user-pref:exchange_root", warnings
+                warnings.append(f"user-pref exchange_root is not usable ({pref_path}); falling back.")
+
+    if (
+        _is_windows()
+        and (DEFAULT_EXCHANGE_ROOT.exists() or DEFAULT_EXCHANGE_ROOT.parent.exists())
+        and _is_writable_dir(DEFAULT_EXCHANGE_ROOT)
+        and _candidate_ok(DEFAULT_EXCHANGE_ROOT)
+    ):
         return DEFAULT_EXCHANGE_ROOT, "default", warnings
 
     if resolved_target is not None:
@@ -877,6 +907,41 @@ def _normalize_path_key(p: str) -> str:
     return os.path.normcase(os.path.normpath(p.strip()))
 
 
+def _task_meta_area(text: str) -> str:
+    """F-11: top metadata area of 00-task.md (everything before '## 本次审查目标').
+
+    When the formal skeleton heading is absent (legacy tasks) the whole file is
+    treated as metadata, preserving backward compatibility.
+    """
+    m = re.search(r"^##\s*本次审查目标", text, re.MULTILINE)
+    if m:
+        return text[: m.start()]
+    return text
+
+
+def _is_new_protocol_task(task_text: str) -> bool:
+    """F-03: True when 00-task.md carries the v2 protocol header or formal skeleton."""
+    return bool(_NEW_PROTOCOL_TASK_RE.search(task_text))
+
+
+def _is_single_agent_task(task_text: str) -> bool:
+    """F-10/B-04: True when 00-task.md metadata explicitly declares single-window mode.
+
+    An explicit reviewer-count field (审查端数/reviewer_count) is authoritative and
+    never overridden by prose; without it only a dedicated mode line counts.
+    """
+    meta = _task_meta_area(task_text)
+    m = _REVIEWER_COUNT_RE.search(meta)
+    if m:
+        return int(m.group(1)) == 1
+    return bool(_SINGLE_AGENT_MODE_LINE_RE.search(meta))
+
+
+def _has_pending_impl_stage(task_text: str) -> bool:
+    """F-11: True when the top metadata area explicitly declares stage: pending_impl."""
+    return bool(_STAGE_PENDING_IMPL_RE.search(_task_meta_area(task_text)))
+
+
 def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) -> list[pathlib.Path]:
     if not root.is_dir():
         return []
@@ -884,8 +949,6 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
     matches: list[tuple[float, pathlib.Path]] = []
 
     def _check_dir(candidate: pathlib.Path) -> None:
-        if (candidate / "final-plan.md").exists():
-            return
         task_file = candidate / "00-task.md"
         if not task_file.is_file():
             return
@@ -893,6 +956,23 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
             text = task_file.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return
+        # F-11: explicit stage: pending_impl in top metadata keeps a dir recoverable
+        # even after the design-phase final-plan.md exists, unless a verify round
+        # already closed it (verify-v*/final-plan.md present).
+        pending_impl = _has_pending_impl_stage(text)
+        if (candidate / "final-plan.md").exists():
+            if not pending_impl:
+                return
+            try:
+                for sub in candidate.iterdir():
+                    if (
+                        sub.is_dir()
+                        and VERIFY_SUBDIR_RE.match(sub.name)
+                        and (sub / "final-plan.md").is_file()
+                    ):
+                        return
+            except OSError:
+                pass
         m = TASK_TARGET_RE.search(text)
         if not m:
             return
@@ -936,25 +1016,31 @@ def _has_item_id(line: str) -> bool:
     return bool(ID_A_RE.search(line) or ID_B_RE.search(line))
 
 
-def _is_dispute_signal(line: str) -> bool:
-    if DISPUTE_AGREE_WORDS_RE.search(line):
-        return True
-    if DISPUTE_PROTOCOL_RE.search(line):
-        # F-02: explicitly retracting a prior rebuttal does not keep the dispute open
-        if _RETRACT_DISPUTE_RE.search(line):
-            return False
-        return True
-    return False
+def _has_explicit_dispute_token(line: str) -> bool:
+    return line.lstrip(_DISPUTE_LEAD_CHARS).startswith(EXPLICIT_DISPUTE_TOKEN)
 
 
-def _is_rule_meta_line(line: str) -> bool:
-    if DISPUTE_AGREE_WORDS_RE.search(line):
-        return False
-    if _has_item_id(line):
-        return False
-    if _RULE_META_CONTEXT_RE.search(line):
-        return True
-    return "表态栏" in line and "不得签出" in line
+def _frozen_ids_actionable_in_a(a_text: str, frozen_ids: set[str]) -> list[str]:
+    """Return FROZEN IDs in a_text whose disposition is not unambiguously REJECT/DEFER."""
+    if not frozen_ids:
+        return []
+    id_disps: dict[str, set[str]] = {nid: set() for nid in frozen_ids}
+    for ln in a_text.splitlines():
+        if not _A_STATE_TOKEN_RE.search(ln):
+            continue
+        ids = _extract_ids_in_order(ln, ref_only=True)
+        matched = [nid for nid in ids if nid in id_disps]
+        if not matched:
+            continue
+        disps = _extract_dispositions_in_line(ln)
+        for nid in matched:
+            id_disps[nid].update(disps)
+    actionable: list[str] = []
+    for nid in sorted(frozen_ids):
+        disps = id_disps[nid]
+        if not disps or any(d not in ("REJECT", "DEFER") for d in disps):
+            actionable.append(nid)
+    return actionable
 
 
 def _format_gap_ranges(gaps: list[tuple[int, int]]) -> str:
@@ -1060,29 +1146,46 @@ def _normalize_stance(raw: str) -> tuple[str, str]:
 
 
 def _extract_all_dispositions(raw: str) -> set[str]:
-    """B-03/B-02: return ALL matched canonical dispositions inside one cell (catches '采纳/驳回')."""
+    """F-02/B-03: strict cell-level disposition extraction -- NO unbounded Chinese
+    substring scan.
+
+    Normalize: strip whitespace/Markdown decorations -> split conflict candidates on
+    '/' or '、' -> per segment strip the parenthetical supplement -> accept ONLY an
+    exact _DISPOSITION_MAP hit on the main word. Unknown expressions such as
+    '暂不实施' / '未采纳' / '暂不落地' are rejected (empty set). '采纳/驳回'
+    conflict detection and '采纳（最小修）' main-word acceptance are preserved.
+    """
     s = _strip_md_cell(raw)
     if not s:
         return set()
-    s_low = s.lower()
-    if s in _DISPOSITION_MAP:
-        return {_DISPOSITION_MAP[s]}
-    if s_low in _DISPOSITION_MAP:
-        return {_DISPOSITION_MAP[s_low]}
     found: set[str] = set()
-    # Match longest tokens first and strip matched spans so '不采纳' does not also match '采纳'
-    rem = s
-    rem_low = s_low
-    for k in sorted(_DISPOSITION_MAP, key=len, reverse=True):
-        if k.isascii():
-            pat = re.compile(r"(?<![A-Za-z_])" + re.escape(k) + r"(?![A-Za-z_])")
-            if pat.search(rem_low):
-                found.add(_DISPOSITION_MAP[k])
-                rem_low = pat.sub(" ", rem_low)
-        else:
-            if k in rem:
-                found.add(_DISPOSITION_MAP[k])
-                rem = rem.replace(k, " ")
+    for seg in _DISP_CONFLICT_SPLIT_RE.split(s):
+        main = _DISP_PAREN_STRIP_RE.split(seg, 1)[0].strip(_DISP_CELL_TAIL_STRIP).strip()
+        if not main:
+            continue
+        if main in _DISPOSITION_MAP:
+            found.add(_DISPOSITION_MAP[main])
+            continue
+        low = main.lower()
+        if low in _DISPOSITION_MAP:
+            found.add(_DISPOSITION_MAP[low])
+    return found
+
+
+def _extract_dispositions_in_line(line: str) -> set[str]:
+    """F-02: line-scan variant for A-state lines ('A-01 高 FROZEN 驳回'): split into
+    word tokens, then exact _DISPOSITION_MAP hits only (never substring-matches
+    unknown words like '暂不实施')."""
+    found: set[str] = set()
+    for tok in _DISP_LINE_TOKEN_RE.split(line):
+        if not tok:
+            continue
+        if tok in _DISPOSITION_MAP:
+            found.add(_DISPOSITION_MAP[tok])
+            continue
+        low = tok.lower()
+        if low in _DISPOSITION_MAP:
+            found.add(_DISPOSITION_MAP[low])
     return found
 
 
@@ -1165,14 +1268,12 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
 
     Expected 4-column format:
       编号 | 表态枚举 | 独立定位或可描述E1观测 | 最终处置建议
-    Tracks table header/separator/data line numbers so prose soft-dispute scans
-    never false-trigger on header '(采纳/驳回/暂缓/待拍板)' or legitimate DEFER cells.
+    Sole deterministic authority alongside explicit ASCII protocol markers.
     """
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     duplicate_ids: list[str] = []
     table_line_nos: set[int] = set()
-    exempt_prose_lines: set[int] = set()
     has_formal_header = False
     pending_hdr: Optional[int] = None
     pending_sep: Optional[int] = None
@@ -1206,10 +1307,8 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         if pending_hdr is not None:
             has_formal_header = True
             table_line_nos.add(pending_hdr)
-            exempt_prose_lines.add(pending_hdr)
         if pending_sep is not None:
             table_line_nos.add(pending_sep)
-            exempt_prose_lines.add(pending_sep)
         table_line_nos.add(lineno)
 
         stance_cat, stance_tok = _normalize_stance(cells[1])
@@ -1219,10 +1318,6 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         disp_set = _extract_all_dispositions(disposition_raw) if has_disp_col else set()
         disposition = next(iter(disp_set)) if len(disp_set) == 1 else None
         disposition_valid = has_disp_col and len(disp_set) == 1
-        # B-01: exempt clean 4-column agree rows from prose soft-dispute scan (so a valid
-        # DEFER/'暂缓' in col 4 never false-triggers), while dispute rows stay visible.
-        if stance_cat == "agree" and disposition_valid:
-            exempt_prose_lines.add(lineno)
         for nid in row_ids:
             if nid in seen_ids and nid not in duplicate_ids:
                 duplicate_ids.append(nid)
@@ -1246,16 +1341,18 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         "rows": rows,
         "duplicate_ids": duplicate_ids,
         "table_line_nos": table_line_nos,
-        "exempt_prose_lines": exempt_prose_lines,
     }
 
 
-def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
-    """F-03/B-03: parse structured ID -> disposition entries from final-plan.md tables.
+def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False) -> dict[str, Any]:
+    """F-03/B-03/B-01: parse structured ID -> disposition entries from final-plan.md tables.
 
     Explicitly identifies table header columns (disposition col + basis col),
     rejects multi-disposition cells like '采纳/驳回', and binds user-override
     authorization strictly per ID (never via document-wide keyword match).
+    With strict_header=True (new protocol) only tables whose header explicitly
+    carries a disposition column are ever scanned; headerless legacy fallback
+    scanning is disabled.
     """
     id_disps: dict[str, set[str]] = {}
     id_overrides: set[str] = set()
@@ -1265,6 +1362,10 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
 
     disp_col: Optional[int] = None
     basis_col: Optional[int] = None
+    # F-02: implementation-list tables (no 处置 column but carrying 实施清单/严重度/
+    # 验证方法/回滚预案 markers) are skipped so literals like USER_DECIDE inside
+    # description cells are never mis-scanned as dispositions.
+    skip_disp_table = False
     in_user_revision_sec = False
     last_rev_ids: list[str] = []
 
@@ -1290,11 +1391,13 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
             # Blank line ends an active table, but preserves last_rev_ids for CommonMark loose nested lists
             disp_col = None
             basis_col = None
+            skip_disp_table = False
             continue
         if HEADING_LINE_RE.match(s):
             in_user_revision_sec = bool(_USER_REVISION_HEADING_RE.match(s))
             disp_col = None
             basis_col = None
+            skip_disp_table = False
             last_rev_ids = []
             continue
 
@@ -1307,7 +1410,7 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
             hdr_ids = _extract_ids_in_order(cells[0], ref_only=True)
             if not hdr_ids:
                 c0_low = _strip_md_cell(cells[0]).lower()
-                if "id" in c0_low or "编号" in c0_low:
+                if len(cells) >= 2 and ("id" in c0_low or "编号" in c0_low):
                     d_idx: Optional[int] = None
                     b_idx: Optional[int] = None
                     for idx, c in enumerate(cells[1:], start=1):
@@ -1318,6 +1421,10 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
                             b_idx = idx
                     disp_col = d_idx
                     basis_col = b_idx
+                    # B-01: any recognized header WITHOUT an explicit disposition column
+                    # marks the whole table as non-disposition (blocks plain dissent
+                    # tables like '| 编号 | A 建议 | B 建议 |' from fallback scanning).
+                    skip_disp_table = d_idx is None
                     last_rev_ids = []
                     continue
 
@@ -1350,6 +1457,7 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
         if cells is None:
             disp_col = None
             basis_col = None
+            skip_disp_table = False
             if not is_indented:
                 last_rev_ids = id_blocks[-1][0] if id_blocks else []
             continue
@@ -1376,6 +1484,10 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
                     invalid_disp_ids.add(nid)
                 continue
         else:
+            if strict_header or skip_disp_table:
+                # F-02/B-01: implementation-list/dissent tables are never scanned, and
+                # new-protocol plans only accept headers with an explicit disposition col.
+                continue
             # Fallback for headerless legacy tables: scan non-ID cells for first cell carrying disposition(s)
             for c in cells[1:]:
                 ds = _extract_all_dispositions(c)
@@ -1449,7 +1561,19 @@ def _parse_verify_verdict(text: str) -> dict[str, Any]:
                 in_p0_sec = False
                 in_non_p0_sec = True
                 continue
-            if has_p0_tag or (not in_non_p0_sec and (in_p0_sec or s.startswith("##"))):
+            if in_non_p0_sec:
+                # F-01: inside a non-P0 section (剩余风险/未检项/核销/保护点/辅助评分),
+                # plain items NEVER count; only an explicit bracketed [P0] protocol
+                # marker may contribute (or flip the section back to P0).
+                if has_p0_tag and _VERIFY_EXPLICIT_BRACKET_P0_RE.search(s):
+                    nid = _norm_any_id(m_item.group(1))
+                    if nid and nid not in p0_ids:
+                        p0_ids.append(nid)
+                    if is_heading and has_p0_tag:
+                        in_p0_sec = True
+                        in_non_p0_sec = False
+                continue
+            if has_p0_tag or (in_p0_sec or s.startswith("##")):
                 nid = _norm_any_id(m_item.group(1))
                 if nid and nid not in p0_ids:
                     p0_ids.append(nid)
@@ -1487,12 +1611,19 @@ def _read_cached(path: pathlib.Path, cache: dict[pathlib.Path, Optional[str]]) -
     return txt
 
 
+def _r1_b_has_blind_proof(b_text: str) -> bool:
+    """B-02: True when Agent B's R1 report carries its blind-review self-proof in the head."""
+    non_empty = [ln.strip() for ln in b_text.split("\n") if ln.strip()]
+    return bool(BLIND_PROOF_RE.search("\n".join(non_empty[:3])))
+
+
 def inspect_exchange_status(
     exchange_dir: pathlib.Path,
     expected_round: Optional[int] = None,
     expected_anchor: Optional[str] = None,
     *,
     file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
+    max_rounds: int = 3,
 ) -> dict[str, Any]:
     cache = file_cache if file_cache is not None else {}
     a_rounds: list[int] = []
@@ -1532,7 +1663,14 @@ def inspect_exchange_status(
         if t_cached is not None:
             task_text = t_cached
 
-    is_verify_dir = bool(VERIFY_SUBDIR_RE.match(exchange_dir.name) or VERIFY_TASK_HINT_RE.search(task_text))
+    # F-10: single-window (single-agent) mode -- no Agent B exists by design.
+    single_agent = _is_single_agent_task(task_text)
+    # F-11: verify-dir detection only from the directory name or the top metadata
+    # area of 00-task.md (before '## 本次审查目标'); task-goal prose is never scanned.
+    is_verify_dir = bool(
+        VERIFY_SUBDIR_RE.match(exchange_dir.name)
+        or VERIFY_TASK_HINT_RE.search(_task_meta_area(task_text))
+    )
 
     if has_final:
         _fp_text = _read_cached(exchange_dir / "final-plan.md", cache)
@@ -1545,12 +1683,17 @@ def inspect_exchange_status(
         anomalies.append("Missing 00-task.md")
     if n_b > n_a:
         anomalies.append(f"Agent B round (R{n_b}) exceeds Agent A round (R{n_a}); missing r{n_b}-agent-a.md")
-    elif n_a - n_b > 1:
+    elif n_a - n_b > 1 and not single_agent:
+        # F-10: single-window mode has no Agent B, so an A-only round is not a gap.
         anomalies.append(f"Round gap detected: Agent A at R{n_a}, Agent B at R{n_b}")
 
     present_a = set(a_rounds)
     present_b = set(b_rounds)
-    complete_before_k = sorted(n for n in (present_a & present_b) if 1 <= n < k)
+    if single_agent:
+        # F-10: every round below R{k} requires only the Agent A report.
+        complete_before_k = sorted(n for n in present_a if 1 <= n < k)
+    else:
+        complete_before_k = sorted(n for n in (present_a & present_b) if 1 <= n < k)
     gaps: list[tuple[int, int]] = []
     prev = 1
     for n in complete_before_k:
@@ -1626,7 +1769,7 @@ def inspect_exchange_status(
                         trusted_task = cand_t
                         break
 
-        a_has_states_ctx, a_pending_sev_ctx, _a_frozen_ctx = _extract_a_pending_manifest(a_text)
+        a_has_states_ctx, a_pending_sev_ctx, a_frozen_ctx = _extract_a_pending_manifest(a_text)
         table_ctx = (
             parse_signoff_table(b_text)
             if k >= 2
@@ -1637,7 +1780,6 @@ def inspect_exchange_status(
                 "rows": [],
                 "duplicate_ids": [],
                 "table_line_nos": set(),
-                "exempt_prose_lines": set(),
             }
         )
         is_new_protocol_r2 = (k >= 2) and (
@@ -1729,29 +1871,59 @@ def inspect_exchange_status(
                 else:
                     recommendation = "VERIFY_PENDING"
                     decision = "VERIFY_PENDING"
-            elif zero_findings:
-                recommendation = "R1_FAST_CLOSE_ELIGIBLE"
-                decision = "R1_FAST_CLOSE_ELIGIBLE"
             else:
-                recommendation = "PROCEED_TO_R2_CROSS_EXAM"
-                decision = "R1_REVIEW_REQUIRED"
+                # B-02: the incomplete-R1 check runs BEFORE the zero-findings
+                # fast-close path so it blocks even when findings exist. Single-window
+                # mode (F-10) has no Agent B, so the blind-proof requirement is waived.
+                new_proto = _is_new_protocol_task(task_text)
+                review_incomplete = (
+                    REVIEW_INCOMPLETE_TOKEN in a_text
+                    or REVIEW_INCOMPLETE_TOKEN in b_text
+                    or (
+                        not single_agent
+                        and not b_analysis["has_blind_proof"]
+                        and (zero_findings or new_proto)
+                    )
+                )
+                b_analysis["r1_review_incomplete"] = review_incomplete
+                if review_incomplete:
+                    recommendation = "R1_INCOMPLETE_REVIEW"
+                    decision = "R1_INCOMPLETE_REVIEW"
+                elif zero_findings:
+                    recommendation = "R1_FAST_CLOSE_ELIGIBLE"
+                    decision = "R1_FAST_CLOSE_ELIGIBLE"
+                else:
+                    recommendation = "PROCEED_TO_R2_CROSS_EXAM"
+                    decision = "R1_REVIEW_REQUIRED"
         else:
+            # B-02: an incomplete R1 (token in either R1 report, or new-protocol dual
+            # mode where B's R1 lacks its blind-review self-proof) blocks READY_FOR_FINAL.
+            if not is_verify_dir:
+                r1_a_text = round_texts.get((1, "a"), "")
+                r1_b_text = round_texts.get((1, "b"), "")
+                r1_incomplete = (
+                    REVIEW_INCOMPLETE_TOKEN in r1_a_text
+                    or REVIEW_INCOMPLETE_TOKEN in r1_b_text
+                    or (
+                        not single_agent
+                        and _is_new_protocol_task(task_text)
+                        and r1_b_text
+                        and not _r1_b_has_blind_proof(r1_b_text)
+                    )
+                )
+                if r1_incomplete:
+                    anomalies.append(
+                        "R1 review incomplete ([REVIEW-INCOMPLETE] or missing blind-review proof)"
+                    )
             has_consensus_hdr = any(_is_sign_off_line(ln) for ln in non_empty_lines[:3])
             has_dispute_hdr = bool(DISPUTE_HEADER_RE.search(head3))
             a_has_states, a_pending_sev = a_has_states_ctx, a_pending_sev_ctx
             table = table_ctx
-            skip_table_lines: set[int] = table["exempt_prose_lines"]
-            # B-01: exclude recognized sign-off table header/separator and clean 4-col agree lines
-            # from prose soft-dispute scan while preserving dispute rows & prose soft objections.
-            body_dispute_lines = [
+            # Deterministic explicit protocol dispute markers only (zero Chinese NLP regex guessing).
+            explicit_dispute_lines = [
                 idx
                 for idx, ln in enumerate(b_lines, start=1)
-                if idx not in skip_table_lines and _is_dispute_signal(ln)
-            ]
-            substantive_disputes = [
-                ln_no
-                for ln_no in body_dispute_lines
-                if not _is_rule_meta_line(b_lines[ln_no - 1])
+                if _has_explicit_dispute_token(ln)
             ]
             has_substantive_body = False
             for ln in b_lines:
@@ -1820,16 +1992,25 @@ def inspect_exchange_status(
 
             missing_pending_ids: list[str] = []
             missing_table = False
-            if a_has_states:
-                if not table["found"]:
-                    # B-02: when Agent A supplies explicit pending states, B MUST return a
-                    # 4-column structured sign-off table (prose bypass is rejected).
-                    missing_table = True
-                    missing_pending_ids = sorted(a_pending_sev)
-                else:
-                    for pid in a_pending_sev:
-                        if pid not in signed_map:
-                            missing_pending_ids.append(pid)
+            # Sole deterministic authority: R2+ MUST provide a valid 4-column structured sign-off table
+            # (legacy prose-only format without a 4-column table is unconditionally blocked).
+            if not table["found"] or not table["has_4col_row"]:
+                missing_table = True
+                missing_pending_ids = sorted(a_pending_sev) if a_has_states else []
+            elif a_has_states:
+                for pid in a_pending_sev:
+                    if pid not in signed_map:
+                        missing_pending_ids.append(pid)
+
+            # F-03: new protocol -- every formal finding ID in Agent A's R2+ report
+            # must be explicitly classified (PENDING_B/DISPUTED/USER_DECIDE or
+            # FROZEN/REJECTED); silently untracked IDs block READY_FOR_FINAL.
+            unclassified_ids: list[str] = []
+            if _is_new_protocol_task(task_text):
+                _classified = set(a_pending_sev) | a_frozen_ctx
+                for nid in _extract_ids_in_order(a_text, ref_only=True):
+                    if nid not in _classified and nid not in unclassified_ids:
+                        unclassified_ids.append(nid)
 
             structured_ok = (
                 not missing_table
@@ -1840,18 +2021,9 @@ def inspect_exchange_status(
                 and not disputed_table_ids
                 and not unfreeze_ids
                 and not missing_evidence_ids
+                and not unclassified_ids
             )
-            effective_disputes = substantive_disputes
-            soft_warnings: list[int] = []
-            if table["found"] and structured_ok and substantive_disputes:
-                strong_lines: list[int] = []
-                for ln_no in substantive_disputes:
-                    ln_txt = b_lines[ln_no - 1]
-                    if DISPUTE_AGREE_WORDS_RE.search(ln_txt):
-                        strong_lines.append(ln_no)
-                    else:
-                        soft_warnings.append(ln_no)
-                effective_disputes = strong_lines
+            effective_disputes = explicit_dispute_lines
 
             structured_info = {
                 "table_found": table["found"],
@@ -1866,12 +2038,15 @@ def inspect_exchange_status(
                 "disputed_ids": sorted(disputed_table_ids),
                 "unfreeze_ids": sorted(unfreeze_ids),
                 "missing_evidence_ids": sorted(missing_evidence_ids),
-                "soft_dispute_warning_lines": soft_warnings,
+                "unclassified_ids": unclassified_ids,
+                "explicit_dispute_lines": explicit_dispute_lines,
                 "ok": structured_ok,
             }
 
-            r3_circuit_breaker = False
-            if k >= 3 and not (
+            # F-05: max_rounds caps design-phase convergence (default 3 keeps the
+            # legacy R3 breaker; --max-rounds 2 trips USER_DECIDE at R2).
+            circuit_breaker = False
+            if k >= max_rounds and not (
                 has_consensus_hdr
                 and not has_dispute_hdr
                 and not effective_disputes
@@ -1879,7 +2054,7 @@ def inspect_exchange_status(
                 and not new_b_ids
                 and structured_ok
             ):
-                r3_circuit_breaker = True
+                circuit_breaker = True
 
             b_analysis = {
                 "round": k,
@@ -1890,7 +2065,8 @@ def inspect_exchange_status(
                 "new_unfrozen_b_ids": new_b_ids,
                 "structured_signoff": structured_info,
                 "anchor_check": anchor_check,
-                "r3_circuit_breaker": r3_circuit_breaker,
+                "r3_circuit_breaker": circuit_breaker,
+                "circuit_breaker_triggered": circuit_breaker,
             }
             if (
                 has_consensus_hdr
@@ -1901,19 +2077,69 @@ def inspect_exchange_status(
                 and structured_ok
             ):
                 recommendation = "BRANCH_B_READY_FOR_FINAL_PLAN"
-                # B-05: R2+ consensus inside verify-v{V} only freezes the FIX plan;
-                # it must NEVER report VERIFY_PASS before code is fixed & re-verified.
                 if is_verify_dir:
-                    decision = "VERIFY_FIX_PLAN_READY"
-                    b_analysis["verify_passed"] = False
+                    # Collect latest valid dispositions across R2..Rk inside verify-v{V}.
+                    verify_disps: dict[str, str] = {}
+                    for r_idx in range(2, k):
+                        prev_b = round_texts.get((r_idx, "b"))
+                        if prev_b:
+                            prev_tbl = parse_signoff_table(prev_b)
+                            for prow in prev_tbl["rows"]:
+                                if prow["disposition_valid"] and prow["disposition"]:
+                                    verify_disps[prow["id"]] = prow["disposition"]
+                    for crow in table["rows"]:
+                        if crow["disposition_valid"] and crow["disposition"]:
+                            verify_disps[crow["id"]] = crow["disposition"]
+                    untracked_frozen = a_frozen_ctx - set(verify_disps)
+                    actionable_frozen = _frozen_ids_actionable_in_a(a_text, untracked_frozen)
+                    b_analysis["verify_dispositions"] = dict(sorted(verify_disps.items()))
+                    has_adopt = any(d == "ADOPT" for d in verify_disps.values())
+                    has_user_decide = any(d == "USER_DECIDE" for d in verify_disps.values())
+                    if has_adopt or bool(actionable_frozen) or not verify_disps:
+                        decision = "VERIFY_FIX_PLAN_READY"
+                        b_analysis["verify_passed"] = False
+                    elif has_user_decide:
+                        # F-04: a USER_DECIDE-only sign-off (no ADOPT) never auto-dispatches
+                        # a fix; it returns its own decision for explicit user adjudication.
+                        decision = "USER_DECIDE"
+                        recommendation = "USER_DECIDE"
+                        b_analysis["verify_passed"] = False
+                    else:
+                        decision = "VERIFY_PASS_NO_FIX_NEEDED"
+                        b_analysis["verify_passed"] = True
                 else:
                     decision = "READY_FOR_FINAL"
-            elif r3_circuit_breaker:
+            elif circuit_breaker:
                 recommendation = "USER_DECIDE"
                 decision = "USER_DECIDE"
             else:
                 recommendation = "BRANCH_A_CONTINUE_NEXT_ROUND"
                 decision = "VERIFY_BLOCKED" if is_verify_dir else "CONTINUE_DISPUTE"
+    elif single_agent and k > 0 and (k, "a") in round_texts:
+        # B-03: single-window mode has no Agent B by design -- an existing Agent A
+        # report at round k must reach its own verdict instead of waiting for B.
+        a_text = round_texts.get((k, "a"), "")
+        a_ids_cur = _extract_ids_in_order(a_text, ref_only=True)
+        if REVIEW_INCOMPLETE_TOKEN in a_text:
+            b_analysis = {"round": k, "single_agent": True, "r1_a_id_count": len(a_ids_cur), "r1_review_incomplete": True}
+            recommendation = "R1_INCOMPLETE_REVIEW"
+            decision = "R1_INCOMPLETE_REVIEW"
+        elif is_verify_dir:
+            va = _parse_verify_verdict(a_text)
+            b_analysis = {"round": k, "single_agent": True, "verify_a": va, "verify_a_pass": va["verdict"] == "PASS"}
+            if va["verdict"] == "PASS":
+                recommendation = "VERIFY_PASS"
+                decision = "VERIFY_PASS"
+            elif va["verdict"] == "BLOCKED" or va["p0_ids"]:
+                recommendation = "VERIFY_BLOCKED"
+                decision = "VERIFY_BLOCKED"
+            else:
+                recommendation = "VERIFY_PENDING"
+                decision = "VERIFY_PENDING"
+        else:
+            b_analysis = {"round": k, "single_agent": True, "r1_a_id_count": len(a_ids_cur), "r1_review_incomplete": False}
+            recommendation = "BRANCH_B_READY_FOR_FINAL_PLAN"
+            decision = "READY_FOR_FINAL"
     elif k > 0 and n_a > n_b:
         recommendation = f"WAITING_FOR_AGENT_B_R{n_a}"
         decision = "VERIFY_PENDING" if is_verify_dir else "WAIT_B"
@@ -1925,6 +2151,7 @@ def inspect_exchange_status(
     return {
         "exchange_dir": str(exchange_dir),
         "is_verify_dir": is_verify_dir,
+        "single_agent": single_agent,
         "n_a": n_a,
         "n_b": n_b,
         "k": k,
@@ -1960,9 +2187,22 @@ def check_ledger(
         cache[p] = txt
         return txt
 
+    # F-03/F-10: task metadata drives single-agent and new-protocol gating.
+    task_text = ""
+    task_path = exchange_dir / "00-task.md"
+    if task_path.is_file():
+        _tt = _read_cached(task_path, cache)
+        if _tt:
+            task_text = _tt
+    single_agent = _is_single_agent_task(task_text)
+    new_protocol = _is_new_protocol_task(task_text)
+
     missing_r1: list[str] = []
     r1_texts: dict[str, str] = {}
     for name in ("r1-agent-a.md", "r1-agent-b.md"):
+        if single_agent and name == "r1-agent-b.md":
+            # F-10: single-window mode has no Agent B by design.
+            continue
         p = exchange_dir / name
         if not p.is_file():
             missing_r1.append(name)
@@ -1972,6 +2212,19 @@ def check_ledger(
             missing_r1.append(name)
             continue
         r1_texts[name] = text
+
+    # B-02: an incomplete R1 (explicit token, or new-protocol dual mode without B's
+    # blind-review self-proof) blocks the ledger even when every file exists.
+    incomplete_r1: list[str] = []
+    if REVIEW_INCOMPLETE_TOKEN in r1_texts.get("r1-agent-a.md", ""):
+        incomplete_r1.append("r1-agent-a.md")
+    if not single_agent:
+        r1_b_ledger_text = r1_texts.get("r1-agent-b.md", "")
+        if (
+            REVIEW_INCOMPLETE_TOKEN in r1_b_ledger_text
+            or (new_protocol and r1_b_ledger_text and not _r1_b_has_blind_proof(r1_b_ledger_text))
+        ):
+            incomplete_r1.append("r1-agent-b.md")
 
     r1_a_raw = set(ID_A_REF_RE.findall(r1_texts.get("r1-agent-a.md", "")))
     r1_b_raw = set(ID_B_REF_RE.findall(r1_texts.get("r1-agent-b.md", "")))
@@ -2061,8 +2314,13 @@ def check_ledger(
     conflicting_dispositions: list[str] = []
     missing_disposition_ids: list[str] = []
     disposition_mismatches: list[dict[str, str]] = []
+    missing_disposition_table = False
     if has_final and final_plan_text and not final_plan_empty:
-        fp_info = parse_final_plan_dispositions(final_plan_text)
+        fp_info = parse_final_plan_dispositions(final_plan_text, strict_header=new_protocol)
+        # F-03: new-protocol final draft must carry a disposition table whenever
+        # historical finding IDs exist; prose-only plans are rejected outright.
+        if new_protocol and (hist_a_ids or hist_b_ids) and not fp_info["found"]:
+            missing_disposition_table = True
         conflicting_dispositions = fp_info["conflicting_ids"]
         latest_signed_disp: dict[str, str] = {}
         for n in sorted(round_files):
@@ -2108,7 +2366,9 @@ def check_ledger(
 
     ok = bool(
         not missing_r1
+        and not incomplete_r1
         and target_file is not None
+        and not missing_disposition_table
         and not missing_a
         and not missing_b
         and not read_errors
@@ -2121,10 +2381,14 @@ def check_ledger(
         ledger_status = "READ_ERROR"
     elif missing_r1:
         ledger_status = "MISSING_R1"
+    elif incomplete_r1:
+        ledger_status = "INCOMPLETE_R1"
     elif final_plan_empty:
         ledger_status = "EMPTY_FINAL_PLAN"
     elif target_file is None:
         ledger_status = "NOT_READY"
+    elif missing_disposition_table:
+        ledger_status = "MISSING_DISPOSITION_TABLE"
     elif missing_a or missing_b:
         ledger_status = "DROPPED_IDS"
     elif conflicting_dispositions or missing_disposition_ids or disposition_mismatches:
@@ -2135,9 +2399,12 @@ def check_ledger(
     return {
         "exchange_dir": str(exchange_dir),
         "status": ledger_status,
+        "single_agent": single_agent,
+        "missing_disposition_table": missing_disposition_table,
         "r1_a_ids": sorted(r1_a_raw),
         "r1_b_ids": sorted(r1_b_raw),
         "missing_r1": missing_r1,
+        "incomplete_r1": incomplete_r1,
         "target_file": target_file.name if target_file else None,
         "historical_files": [p.name for p in historical_files],
         "downstream_files": [target_file.name] if target_file else [],
@@ -2150,6 +2417,210 @@ def check_ledger(
         "empty_final_plan": final_plan_empty,
         "ok": ok,
     }
+
+
+# F-06: external preference (prefs) deterministic subcommand helpers.
+ENV_EXCHANGE_MODE = "RED_BLUE_AUDIT_MODE"
+_PREFS_MODE_ENUM = frozenset({"ask", "auto", "semi", "manual", "single"})
+_PREFS_REVIEWER_B_TOOLS = frozenset({"codexBridge", "opencodeHeadlessBridge", "opencodeBridge", "cli", "manual"})
+_PREFS_EXECUTOR_TOOLS = frozenset({"opencodeHeadlessBridge", "opencodeBridge", "main_window", "self_subagent", "current_window"})
+_PREFS_EFFORT_ENUM = frozenset({"xhigh", "high", "medium", "low", ""})
+
+
+def _load_prefs_file() -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """F-06: load the skill preference file. Returns (data, error).
+
+    data is None when the file is missing OR corrupt; error is None when the file
+    is simply missing, and a clear message when it is corrupt/unreadable (never
+    silently rebuilt).
+    """
+    if not USER_PREFS_PATH.is_file():
+        return None, None
+    try:
+        raw = USER_PREFS_PATH.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"prefs file corrupt or unreadable ({USER_PREFS_PATH}): {exc.__class__.__name__}"
+    if not isinstance(data, dict):
+        return None, f"prefs file corrupt: expected a JSON object at {USER_PREFS_PATH}"
+    return data, None
+
+
+def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
+    """F-06: return (validator, error_message) for a prefs key, or None if unknown."""
+    if key == "default_mode":
+        return (lambda v: v in _PREFS_MODE_ENUM, "default_mode must be one of: ask, auto, semi, manual, single")
+    if key == "exchange_root":
+        return (lambda v: bool(v.strip()) and "\x00" not in v, "exchange_root must be a non-empty path string")
+    if key == "reviewer_b.tool":
+        return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
+    if key == "reviewer_b.model":
+        return (lambda v: "\x00" not in v, "reviewer_b.model must be a string (empty to clear)")
+    if key in ("reviewer_b.r1_effort", "reviewer_b.r2_effort", "executor.variant"):
+        return (lambda v: v in _PREFS_EFFORT_ENUM, "effort/variant must be one of: xhigh, high, medium, low, or empty (clear)")
+    if key == "executor.tool":
+        return (lambda v: v in _PREFS_EXECUTOR_TOOLS, "executor.tool must be one of: opencodeHeadlessBridge, opencodeBridge, main_window, self_subagent, current_window")
+    if key == "executor.model":
+        return (lambda v: "\x00" not in v, "executor.model must be a string (empty to clear)")
+    return None
+
+
+def _cmd_prefs_show() -> int:
+    """F-06: strictly read-only; never writes the prefs file."""
+    data, err = _load_prefs_file()
+    env_mode = os.environ.get(ENV_EXCHANGE_MODE, "").strip()
+    env_root = os.environ.get(ENV_EXCHANGE_ROOT, "").strip()
+    saved_mode = data.get("default_mode") if data else None
+    if env_mode:
+        eff_mode, mode_src = env_mode, f"env:{ENV_EXCHANGE_MODE}"
+    elif isinstance(saved_mode, str) and saved_mode:
+        eff_mode, mode_src = saved_mode, "user-pref:default_mode"
+    else:
+        eff_mode, mode_src = "ask", "default"
+    eff_root_path, eff_root_src, _root_warns = resolve_exchange_root()
+    out = {
+        "prefs_path": str(USER_PREFS_PATH),
+        "file_exists": USER_PREFS_PATH.is_file(),
+        "corrupt": err is not None,
+        "error": err,
+        "saved": data,
+        "env_overrides": {
+            ENV_EXCHANGE_MODE: env_mode or None,
+            ENV_EXCHANGE_ROOT: env_root or None,
+        },
+        "effective": {
+            "default_mode": eff_mode,
+            "default_mode_source": mode_src,
+            "exchange_root": str(eff_root_path),
+            "exchange_root_source": eff_root_src,
+        },
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if err is None else 2
+
+
+def _cmd_prefs_set(key: str, value: str) -> int:
+    """F-06: validate then atomically update a single key, preserving all others.
+
+    Refuses to silently overwrite a corrupt prefs file.
+    """
+    validator = _prefs_set_validator(key)
+    if validator is None:
+        print(f"[ERROR] Unknown prefs key: {key}", file=sys.stderr)
+        return 2
+    check, err_msg = validator
+    if not check(value):
+        print(f"[ERROR] {err_msg}", file=sys.stderr)
+        return 2
+    data, err = _load_prefs_file()
+    if err is not None:
+        print(f"[ERROR] Refusing to overwrite corrupt prefs file: {err}", file=sys.stderr)
+        return 2
+    if data is None:
+        data = {}
+    if "." in key:
+        section, sub = key.split(".", 1)
+        sec = data.get(section)
+        if not isinstance(sec, dict):
+            sec = {}
+        sec[sub] = value
+        data[section] = sec
+    else:
+        data[key] = value
+    try:
+        USER_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = USER_PREFS_PATH.parent / (USER_PREFS_PATH.name + ".tmp")
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, USER_PREFS_PATH)
+    except OSError as exc:
+        print(f"[ERROR] Unable to write prefs file ({exc.__class__.__name__})", file=sys.stderr)
+        return 2
+    print(json.dumps({"set": key, "value": value, "prefs_path": str(USER_PREFS_PATH)}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_prefs_reset() -> int:
+    """F-06: reset ONLY the skill preference file (MCP/account-pool config untouched)."""
+    existed = USER_PREFS_PATH.is_file()
+    if existed:
+        try:
+            USER_PREFS_PATH.unlink()
+        except OSError as exc:
+            print(f"[ERROR] Unable to remove prefs file ({exc.__class__.__name__})", file=sys.stderr)
+            return 2
+    print(json.dumps(
+        {"reset": True, "removed": existed, "prefs_path": str(USER_PREFS_PATH),
+         "note": "only the skill preference file is reset; MCP/account-pool config untouched"},
+        ensure_ascii=False,
+    ))
+    return 0
+
+
+def _write_json_exclusive_atomic(target_path: pathlib.Path, data: Any) -> str:
+    """Atomically write UTF-8 (no BOM, strict LF) JSON without overwriting an existing file.
+
+    Returns "ok" on success or "exists" if target_path already exists (including races).
+    """
+    if target_path.exists() or target_path.is_symlink():
+        return "exists"
+    tmp_path: Optional[pathlib.Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = pathlib.Path(fh.name)
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.link(tmp_path, target_path)
+            return "ok"
+        except FileExistsError:
+            return "exists"
+        except (OSError, NotImplementedError) as link_exc:
+            # 若底层文件系统不支持硬链接，退回 O_CREAT|O_EXCL ("x") 独占写入，
+            # 依然保证并发竞态下绝不覆盖既有文件。
+            if target_path.exists() or target_path.is_symlink():
+                return "exists"
+            created_x = False
+            try:
+                with target_path.open("x", encoding="utf-8", newline="\n") as xfh:
+                    created_x = True
+                    json.dump(data, xfh, ensure_ascii=False, indent=2)
+                    xfh.write("\n")
+                    xfh.flush()
+                    try:
+                        os.fsync(xfh.fileno())
+                    except OSError:
+                        pass
+                return "ok"
+            except FileExistsError:
+                return "exists"
+            except OSError as x_exc:
+                if created_x:
+                    try:
+                        target_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise x_exc from link_exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -2167,6 +2638,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_init.add_argument("--target", required=True, type=pathlib.Path, help="Target project directory.")
     p_init.add_argument("--project", required=True, help="Project name or slug.")
     p_init.add_argument("--task", required=True, help="Task name or slug.")
+    p_init.add_argument(
+        "--write-dir",
+        type=pathlib.Path,
+        default=None,
+        help="F-08: exclusive baseline.json write target (must be outside the target repo; "
+        "refuses to overwrite an existing baseline.json). Compact output only.",
+    )
 
     p_root = sub.add_parser("resolve-root", help="Resolve writable exchange root directory.")
     p_root.add_argument("--target", type=pathlib.Path, default=None, help="Optional target project path.")
@@ -2203,6 +2681,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Optional expected [ID-ANCHOR] line to enforce reply binding (F-09).",
     )
+    p_stat.add_argument(
+        "--max-rounds",
+        type=int,
+        default=3,
+        help="F-05: design-phase convergence cap; at round >= max-rounds an unconverged "
+        "state trips the USER_DECIDE circuit breaker (default 3 keeps legacy R3 behavior).",
+    )
 
     p_led = sub.add_parser("ledger-check", help="Check that all R1 A-xx/B-xx IDs remain tracked and consistent.")
     p_led.add_argument("exchange_dir", type=pathlib.Path, help="Exchange directory path.")
@@ -2211,6 +2696,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_cr.add_argument("exchange_dir", type=pathlib.Path, help="Exchange directory path.")
     p_cr.add_argument("--expected-round", type=int, default=None, help="Optional expected current round k.")
     p_cr.add_argument("--expected-anchor", type=str, default=None, help="Optional expected [ID-ANCHOR] line.")
+    p_cr.add_argument(
+        "--max-rounds",
+        type=int,
+        default=3,
+        help="F-05: design-phase convergence cap (USER_DECIDE circuit breaker at round >= max-rounds).",
+    )
+
+    p_prefs = sub.add_parser("prefs", help="Inspect and manage the external skill preference file (F-06).")
+    prefs_sub = p_prefs.add_subparsers(dest="prefs_action", required=True)
+    prefs_sub.add_parser("show", help="Read-only: saved values, effective values & env override sources.")
+    p_prefs_set = prefs_sub.add_parser("set", help="Validate and atomically set a single preference key.")
+    p_prefs_set.add_argument("key", help="Preference key (e.g. default_mode, reviewer_b.tool, executor.model).")
+    p_prefs_set.add_argument("value", help="New value for the key.")
+    prefs_sub.add_parser("reset", help="Reset ONLY the skill preference file (MCP/account pool untouched).")
 
     args = parser.parse_args(argv)
 
@@ -2224,11 +2723,71 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"[ERROR] Unable to resolve target ({exc.__class__.__name__})", file=sys.stderr)
             return 2
         git_probe = _probe_git_toplevel(resolved)
+        ps = sanitize_slug(args.project, fallback="project")
+        ts = sanitize_slug(args.task, fallback="audit")
+        slugs = {"project_slug": ps, "task_slug": ts, "combined": f"{ps}-{ts}"}
+
+        if args.write_dir is not None:
+            # F-08: exclusive atomic baseline.json write into an explicit repo-external dir.
+            try:
+                wd = args.write_dir.resolve()
+            except OSError as exc:
+                print(f"[ERROR] Unable to resolve --write-dir ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+            if _is_within_root(wd, resolved):
+                print("[ERROR] --write-dir must be outside the target project (repo-external).", file=sys.stderr)
+                return 2
+            git_top = git_probe[1]
+            if git_top is not None:
+                try:
+                    git_top_resolved = git_top.resolve()
+                except OSError:
+                    git_top_resolved = git_top
+                if _is_within_root(wd, git_top_resolved):
+                    print("[ERROR] --write-dir must be outside the git root.", file=sys.stderr)
+                    return 2
+            if not _is_writable_dir(wd):
+                print(f"[ERROR] --write-dir is not writable: {wd}", file=sys.stderr)
+                return 2
+            baseline_path = wd / "baseline.json"
+            if baseline_path.exists() or baseline_path.is_symlink():
+                print(f"[ERROR] baseline.json already exists; refusing to overwrite: {baseline_path}", file=sys.stderr)
+                return 2
+            base = compute_baseline(resolved, _git_probe=git_probe)
+            summary = summarize_baseline(base)
+            if not base.get("usable_for_diff", True):
+                print(
+                    f"[WARN] Baseline is NOT usable for diff-baseline: {'; '.join(summary['incomplete_reasons'])}",
+                    file=sys.stderr,
+                )
+            try:
+                wd.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                print(f"[ERROR] Unable to create --write-dir ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+            try:
+                write_status = _write_json_exclusive_atomic(baseline_path, base)
+            except OSError as exc:
+                print(f"[ERROR] Unable to write baseline.json ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+            if write_status == "exists":
+                print(f"[ERROR] baseline.json already exists; refusing to overwrite: {baseline_path}", file=sys.stderr)
+                return 2
+            print(json.dumps(
+                {
+                    "exchange_dir": str(wd),
+                    "slugs": slugs,
+                    "baseline_summary": summary,
+                    "baseline_file": str(baseline_path),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ))
+            return 0
+
         root, source, warns = resolve_exchange_root(resolved, _git_probe=git_probe)
         for w in warns:
             print(f"[WARN] {w}", file=sys.stderr)
-        ps = sanitize_slug(args.project, fallback="project")
-        ts = sanitize_slug(args.task, fallback="audit")
         base = compute_baseline(resolved, _git_probe=git_probe)
         summary = summarize_baseline(base)
         if not base.get("usable_for_diff", True):
@@ -2240,7 +2799,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "exchange_root": str(root),
             "source": source,
             "warnings": warns,
-            "slugs": {"project_slug": ps, "task_slug": ts, "combined": f"{ps}-{ts}"},
+            "slugs": slugs,
             "baseline_summary": summary,
             "baseline": base,
         }
@@ -2344,6 +2903,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.exchange_dir,
             expected_round=args.expected_round,
             expected_anchor=args.expected_anchor,
+            max_rounds=args.max_rounds,
         )
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 1 if info["anomalies"] else 0
@@ -2366,10 +2926,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             expected_round=args.expected_round,
             expected_anchor=args.expected_anchor,
             file_cache=shared_cache,
+            max_rounds=args.max_rounds,
         )
         led_info = check_ledger(args.exchange_dir, file_cache=shared_cache)
         print(json.dumps({"status": st_info, "ledger": led_info}, ensure_ascii=False, indent=2))
         return 1 if (st_info["anomalies"] or (not led_info["ok"] and led_info["status"] != "NOT_READY")) else 0
+
+    if args.cmd == "prefs":
+        if args.prefs_action == "show":
+            return _cmd_prefs_show()
+        if args.prefs_action == "set":
+            return _cmd_prefs_set(args.key, args.value)
+        if args.prefs_action == "reset":
+            return _cmd_prefs_reset()
+        return 2
 
     return 2
 

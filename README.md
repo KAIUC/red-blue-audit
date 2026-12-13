@@ -1,14 +1,22 @@
 # red-blue-audit
 
-面向 AI 编程助手的**通用跨窗口双 Agent 红蓝对抗审查技能（Agent Skill）**——通过「异构双模型零锚定盲审 → 去偏见交叉对抗收敛 → 外科手术式改码 → 改后聚焦复验闭环」，系统性消除单模型盲区、谄媚认账与改后回归风险。
+面向 AI 编程助手的**通用跨窗口双 Agent 红蓝对抗审查技能（Agent Skill）**——通过「异构双模型零锚定盲审 → 去偏见交叉对抗收敛 → 外科手术式改码 → 改后独立盲验闭环」，系统性消除单模型盲区、谄媚认账与改后回归风险。
 
-> **纯手动三窗口模式 100% 零依赖开箱即用**；内置脚本零第三方依赖（Python 3.9+ 标准库实现），自带 **143 项**自动化单元测试；参考手册按阶段/通道物理拆分为 4 份按需分片，MCP 首轮必读文档体积较拆分前净降 **51.43%**。
+> **纯手动三窗口模式 100% 零依赖开箱即用**；内置脚本零第三方依赖（Python 3.9+ 标准库实现），自带 **168 项**自动化单元测试；参考手册按阶段/通道物理拆分为 **5 份**按需分片，首轮必读三文档总体积控制在 **34.6 KB**（`<= 38.5 KB`，较拆分前降幅超 50%）。
 
 ---
 
 ## 核心特性
 
-- **真盲审、零泄题与真异步并行**：Agent A 与异构 Agent B 在首轮独立只读审查目标源码，仓外隔离交换目录确保目标项目零污染；MCP 通道（`codexBridge` / 只读 `opencodeBridge` `plan`）支持 `wait_seconds=0` 后台即刻起跑 B + A 同步只读预检与独立盲审，纯手动模式支持两步快发并行。
+- **真盲审、零泄题与真异步并行**：Agent A 与异构 Agent B 在首轮独立只读审查目标源码，仓外隔离交换目录确保目标项目零污染；MCP 通道（`codexBridge` / 无头或桌面 `opencode` 只读 `plan`）支持 `wait_seconds=0` 后台即刻起跑 B + A 同步只读预检与独立盲审（大仓库/大文件优先派只读 `research` 子 Agent 回传 `<=30` 行线索卡），纯手动模式支持两步快发并行。
+- **全链路上下文瘦身与三端提速**：
+  - `init-info --write-dir` 原子直写 `baseline.json`，stdout 仅返回紧凑摘要与路径，不把全量文件字典喷入对话；
+  - 支持 `reply_file` 自动直落盘（主会话仅收顶部预览）与 `wait_seconds=75` 低频等待；R1 附客观路径与体积清单并要求单命令批量读码；
+  - 200 行内小改动直接内联精简 diff 进盲验提示词；阶段 3 优先将 `check-round` + `sanitize_gate` + 写前 `diff-baseline` 打包并发执行；无头写码端内建防高上下文退化纪律（大文件切片读、合批改码、按模块拆空白会话与心跳用量预警切换）。
+- **外置偏好、弹窗/固定模式自由切换与防误跳过硬锁**：
+  - 偏好仅读写 `~/.gemini/red-blue-audit.user.json`（绝不污染技能目录或目标仓库），统一走 `audit_state.py prefs show/set/reset`；
+  - `default_mode` 支持 `ask`（每次带任务先弹窗选模式，不覆盖 `ask`）↔ `auto | semi | manual | single`（固定零弹窗直跑），优先级「当次口令 > `RED_BLUE_AUDIT_MODE` > `user.json`」，任何偏好均严禁解除只读锁或代替模式 4 当次批准；
+  - 内置 **8 大快捷口令**（`菜单` / `配置` / `修改配置` / `配置引导` / `重新检测` / `帮助` / `codex账号` / `退出红蓝对抗`）、**防中途误跳过对抗硬锁**（未结案且未收到退出口令前拒擅自切任务）以及 **4 阶段动态「三端战况卡」**（`🔵 Agent A` 动作永远置顶）。
 - **抗偏见、防谄媚与单票解冻权**：
   - 严格将对端输出视为不可信待核验数据（防御间接提示注入）；
   - `E1（实证/复现） > E2（精确源码链路） > E3（推断）` 证据适用范围 3 律与 YAGNI/ROI 反方压测；否定原设计前先 1 句 Steelman 还原作者意图；
@@ -18,27 +26,25 @@
   - **高/中危签收依据门槛**：仅认精确源码/符号定位（`file.py:12`、`L12`、`第12行`、`func()`）或以 `[E1-OBS]` 开头且后附 `>=6` 非空白实质实测字符；
   - **终稿变更显式授权与强制吊销**：终稿处置较最近有效双签发生变动时，仅认核对表显式依据列或 `## 用户终审修订` 非缩进具名行的 `[USER-APPROVED]` / `[RE-SIGNED]`；关联行任意位置出现 `[USER-REVOKED]` 立即强制吊销（`revoked_ids` 压倒 `override_ids`）；
   - **单行身份锚点**：R2+ 绑定 `[ID-ANCHOR] task=<slug> | stage=<stage> | round=R<k> | digest=<8位短指纹>`，彻底杜绝跨任务、跨阶段、跨轮串台。
-- **统一硬门禁、分层推理与防死循环**：
-  - **三通道统一四项硬门禁**：4A / MCP / 4B 共享唯一三终态（通过 / 待核实 / 不通过），保留 `35/35/15/15` 四维 100 分参考评分作辅助评价，E3 推断严禁单独作 P0；
-  - **推理强度按阶段/烈度动态分层**：R1 全仓深审与高危分歧守 `xhigh`，普通中危收敛与改后聚焦复验用 `high`，少量低优签收用 `medium`（配 MCP 进展心跳治理与 R2 Delta-Only 内联切片）；
-  - **防越改越乱**：设计期默认 2 轮收口（R3 熔断 `USER_DECIDE`）；改后聚焦复验**最多自动返工 2 次（`verify-v3` 封顶）**，若 `verify-v3` 仍不通过、准备进入第 3 轮返工前严格拦截交用户拍板（仅经明确指令「再修一轮」放行 `verify-v4`）。
-- **4 种执行通道 + 显式快捷口令**：支持无人值守全自动 MCP 铁三角、半自动 MCP、三窗口纯手动复制以及本窗批准直改；口令包含「只出结论 / 只审不改」时自动跳过无关写码端探测并将选单收敛为 2 项，产出 `final-plan.md` 即停，绝不改码。
-- **零依赖高性能工具链**：内置 `audit_state.py`（`init-info` 单进程复合初始化、`baseline.json` 外置摘要化与 `usable_for_diff` 前置分流、Git 提交间与工作区完整变更清单、状态机收敛与 `check-round` 联合校验）与 `sanitize_gate.py`（单次受控 `open()` 管道、无损字符预筛与零切片 CIDR、密钥/凭据/IP/用户路径脱敏与 UTF-8 无 BOM + strict LF 门禁）。
+- **SSOT 二元硬红线表、分层推理与防死循环**：
+  - **10 项二元硬红线 + P0 真实场景准入三问**：全部 PASS 即通过，三终态统一（通过 / 待核实 / 不通过）；四维评分 `35/35/15/15` 仅作展示参考，严禁仅因非红线主观扣分打回，E3 推断严禁单独作 P0；
+  - **推理强度按任务与争议烈度分层**：常规 R1 与改后盲验默认 `high`，轻量小改（`<=2` 个文档/配置或指定快审）与少量低优签收可降 `medium`，高危安全/复杂架构及 R2 关键分歧守 `xhigh`；
+  - **收敛与修复预算封顶**：设计期默认 R1 直出，仅硬红线实质分歧至多 1 轮 R2（`--max-rounds 2` 熔断 `USER_DECIDE`）；改后盲验仅真硬红线 FAIL 时允许至多 **1 次定点修复（`fix_budget=1`）** + `verify-v2` 仅核修复点与红线即强制输出三终态收口（取消 `verify-v3` 与复验追加对抗）。
+- **零依赖高性能工具链**：内置 `audit_state.py`（`init-info --write-dir` 原子直写基线、`prefs show/set/reset`、Git 与非 Git 漂移清单、状态机收敛与 `check-round` 联合校验）与 `sanitize_gate.py`（单次受控 `open()` 管道、无损字符预筛与零切片 CIDR、密钥/凭据/IP/用户路径脱敏与 UTF-8 无 BOM + strict LF 门禁）。
 
 ---
 
-## 4 种执行通道一览
+## 运行模式一览（编号永久固定 `0–4`）
 
-启动时输入「`红蓝对抗 <审查目标>`」或 `/red-blue-audit`，Agent 会先静默探测本机可用 MCP 能力并展示选单（可通过环境变量 `RED_BLUE_AUDIT_MODE` 设默认偏好，用户当次显式口令始终最高优先且绝不解除只读限制）：
+启动时输入「`红蓝对抗 <审查目标>`」或 `/red-blue-audit`，按当前偏好（`ask` 弹窗选模式或固定默认直跑）执行；口令含「`只审不改` / `只出结论`」时跳过写码端探测，产出 `final-plan.md` 即停：
 
 | 模式 | 适用环境 | 流程简述 |
 | :--- | :--- | :--- |
-| **1. 三端全自动 MCP 铁三角** | 挂载 `codexBridge` + `opencodeBridge` | A 与 Codex(B) 真并行盲审与对抗定稿 → OpenCode(`build`) 自动改码并自测全绿 → A+Codex 全新只读会话并行复验（最多自动返工 2 次，`verify-v3` 封顶） |
-| **2. 半自动 MCP 审 + 主窗口改码** | 挂载 `codexBridge` 或 `opencodeBridge` 之一 | A 与 MCP 只读 B（支持 `codexBridge` 或只读 `opencodeBridge` `plan` 并行）对抗定稿 → 一键输出「主窗口实施提示词」由主窗口改码 → 改后双端并行盲验 |
-| **3. 三窗口纯手动一键复制（通用零依赖）** | **任意 AI 客户端 / 网页端** | 侧边窗 A + 外部异构端 B 两步快发盲审对抗 → 主窗口按终审方案改码 → 改后双端盲验与再对抗 |
-| **4. 本窗口审查并在批准后直接修改** | 单窗口闭环 | 对抗收敛落盘 `final-plan.md` 后硬停顿，仅在明确发出「在本窗口直接修改」指令后解锁通道 4B 实施 |
-
-> **快捷口令**：消息中包含「`只出结论`」「`只审不改`」「`仅审查不改码`」时，即使选择模式 1，也在落盘 `final-plan.md` 后立即收口，绝不调用改码端。
+| **0. 只审不改** | 任意环境 | 只出双端盲审报告与 `final-plan.md` 方案，绝不改任何代码（审查完即停） |
+| **1. 全自动模式（MCP 铁三角）** | 挂载审查 B + 无头/桌面写码 MCP | A 与只读 B 真并行盲审定稿 → 无头优先写码端（`opencodeHeadlessBridge` → `opencodeBridge`）自动改码并自测全绿 → 全新只读会话 `verify-v1` 盲验（至多 1 次定点修复 + `verify-v2` 强制收口） |
+| **2. 半自动模式** | 挂载只读审查 B MCP | A 与 MCP 只读 B 对抗定稿 → 一键输出主窗口改码提示词 → 改后双端独立盲验 |
+| **3. 纯手动模式（通用零依赖）** | **任意 AI 客户端 / 网页端** | 侧边窗 A + 外部异构端 B 两步快发盲审对抗 → 主窗口按终审方案改码 → 改后双端盲验 |
+| **4. 单窗口模式** | 单窗口闭环 | 本窗独自审查落盘 `final-plan.md` 后硬停顿，仅在明确发出「在本窗口直接修改」指令后解锁实施 |
 
 ---
 
@@ -46,18 +52,18 @@
 
 ```mermaid
 flowchart LR
-    S0["启动选单 / init-info 基线外置与前置分流"] --> R1["R1 双端独立盲审（MCP 真并行 / 手动两步快发）"]
-    R1 --> R2["R2+ 结构化签收与去偏见对抗（R3 熔断）"]
-    R2 --> FP["落盘终审方案 final-plan.md + ledger-check 显式令牌核验"]
-    FP -->|"只出结论 / 只审不改"| END0["交付方案收口"]
-    FP --> EXEC["改码落地 + 自测全绿硬门禁"]
-    EXEC --> V1["verify-v1 全新会话双端聚焦盲验（仅查真变更与调用链）"]
-    V1 -->|"满足四项硬门禁（0 阻断）"| DONE["结案输出完成标记"]
-    V1 -->|"不通过"| FIX1["第 1 轮自动返工 -> verify-v2"]
-    FIX1 -->|"满足四项硬门禁"| DONE
-    FIX1 -->|"仍不通过"| FIX2["第 2 轮自动返工 -> verify-v3"]
-    FIX2 -->|"满足四项硬门禁"| DONE
-    FIX2 -->|"verify-v3 仍不通过"| HUMAN["严格熔断交用户拍板（再修一轮放行 verify-v4 / 豁免 / 回滚）"]
+    S0["偏好/模式确认 + init-info --write-dir 原子直写基线"] --> R1["阶段 1：双端独立盲审（R1 默认直出）"]
+    R1 -->|"仅硬红线实质分歧"| R2["阶段 2：交叉对抗合议（至多 1 轮 R2 封顶）"]
+    R1 -->|"零发现或高中危一致"| FP["落盘 final-plan.md + 并发三门禁核验"]
+    R2 --> FP
+    FP -->|"只审不改 / 只出结论"| END0["交付方案收口"]
+    FP --> EXEC["阶段 3：写码端实施 1 次 + 自测全绿"]
+    EXEC --> V1["阶段 4：verify-v1 全新会话独立盲验"]
+    V1 -->|"10 项硬红线全 PASS"| DONE["通过并输出完成标记"]
+    V1 -->|"真硬红线 FAIL"| FIX1["唯一 1 次定点修复（fix_budget=1）"]
+    FIX1 --> V2["verify-v2 仅核修复点与红线"]
+    V2 -->|"10 项全 PASS"| DONE
+    V2 -->|"仍未通过 / 缺证据"| END1["强制输出待核实或不通过收口"]
 ```
 
 ---
@@ -66,17 +72,18 @@ flowchart LR
 
 ```text
 red-blue-audit/
-├── SKILL.md                                  # 技能精简路由内核与四阶段执行协议（SSOT）
+├── SKILL.md                                  # 技能精简路由内核、SSOT 硬红线表、内嵌战况卡骨架与四阶段协议
 ├── references/
-│   ├── templates-debate.md                   # 阶段 1–3 核心模板：轻量 00-task、R1/R2 增量提示词、签收表与 final-plan 骨架
-│   ├── channel-mcp.md                        # 4 类正交视角库、MCP 铁三角/半自动协议、分层推理与进展心跳治理
-│   ├── templates-manual-handoff.md           # 按需加载：仅手动/半自动及模式 4 转主窗口的主窗口实施/拍板/盲验模板
+│   ├── ux-menu-and-config.md                 # 按需加载：首次引导、三角色解耦、8 大快捷口令与 2.8 动态战况卡完整模板
+│   ├── templates-debate.md                   # 阶段 1–3 核心模板：轻量 00-task、R1 批量读码铁律、R2 签收表与 final-plan 骨架
+│   ├── channel-mcp.md                        # 4 类正交视角库、MCP 铁三角/半自动协议、分层推理、75s 心跳与无头写码防退化纪律
+│   ├── templates-manual-handoff.md           # 按需加载：手动/半自动及模式 4 转主窗口的实施、拍板与盲验模板
 │   └── channel-cli.md                        # 按需加载：仅用户显式要求本机异构 CLI 隔离只读中继时读取
 ├── scripts/
-│   ├── audit_state.py                        # 零依赖状态机：init-info、基线外置与漂移清单、锚点校验、显式令牌账本与 check-round
+│   ├── audit_state.py                        # 零依赖状态机：init-info(--write-dir)、prefs show/set/reset、漂移清单、锚点与 check-round
 │   └── sanitize_gate.py                      # 零依赖脱敏与编码门禁：单次 open() 管道、字符预筛、凭据/IP/用户路径扫描 + UTF-8 无 BOM + LF
 └── tests/
-    ├── test_audit_state.py                   # audit_state.py 单元测试（含实时模板显式令牌契约回归）
+    ├── test_audit_state.py                   # audit_state.py 单元测试（含 --write-dir、prefs 与显式令牌契约回归）
     └── test_sanitize_gate.py                 # sanitize_gate.py 单元测试（含单次 open 与 ReDoS 线性回归）
 ```
 
@@ -96,24 +103,24 @@ git clone https://github.com/KAIUC/red-blue-audit.git ~/.gemini/config/skills-cu
 git clone https://github.com/KAIUC/red-blue-audit.git ~/.agents/skills/red-blue-audit
 ```
 
-### 2. 自定义仓外交换目录（可选）
+### 2. 外置用户偏好与仓外交换目录（可选）
 
-为保证审查产物与目标项目物理隔离，脚本按以下优先级自动解析 `<EXCHANGE_ROOT>`：
+- **用户偏好**：首次启动自动引导并写入 `~/.gemini/red-blue-audit.user.json`（支持 `default_mode` 在 `ask / auto / semi / manual / single` 间切换以及三角色工具、模型与推理档位配置），随时可发 `配置` / `修改配置` 查看或热改。
+- **仓外交换目录**：为保证审查产物与目标项目物理隔离，脚本按以下优先级自动解析 `<EXCHANGE_ROOT>`：
+  1. 环境变量 `RED_BLUE_AUDIT_ROOT`（需可写且不位于目标仓库内）
+  2. 外置偏好文件 `~/.gemini/red-blue-audit.user.json` 中的 `exchange_root`
+  3. 目标项目所在 Git 仓库父目录的 `audit-exchange/`
+  4. 非 Git 目标目录父目录的 `audit-exchange/`
+  5. `~/.gemini/audit-exchange/`
 
-1. 环境变量 `RED_BLUE_AUDIT_ROOT`（需可写且不位于目标仓库内）
-2. 目标项目所在 Git 仓库父目录的 `audit-exchange/`
-3. 非 Git 目标目录父目录的 `audit-exchange/`
-4. `~/.gemini/audit-exchange/`
-
-如需固定存放到自定义目录，设置环境变量即可（例如在 PowerShell 或 Shell 配置中设置 `RED_BLUE_AUDIT_ROOT`）。
-
-### 3. 触发方式
+### 3. 触发方式与快捷口令
 
 在对话开头输入以下任一形式即可触发（日常编码与普通提问不会误触发）：
 
 - `红蓝对抗 审查当前项目有没有潜在 Bug 和边界隐患`
-- `红蓝对抗 只出结论 审查 auth 模块鉴权边界`
+- `红蓝对抗 只审不改 审查 auth 模块鉴权边界`
 - `/red-blue-audit`
+- 快捷口令：`菜单`、`配置`、`修改配置`、`配置引导`、`重新检测`、`帮助`、`codex账号`、`退出红蓝对抗`
 
 ---
 
@@ -122,17 +129,20 @@ git clone https://github.com/KAIUC/red-blue-audit.git ~/.agents/skills/red-blue-
 所有脚本均使用 Python 3.9+ 标准库，建议加上 `-B` 参数避免生成 `.pyc` 文件：
 
 ```bash
-# 1. 运行全量单元测试（143 项用例）
+# 1. 运行全量单元测试（168 项用例）
 python -B -W default -m unittest discover -s tests -v
 
 # 2. 对规则与文档运行脱敏与编码门禁（严格 UTF-8 无 BOM + LF）
-python -B scripts/sanitize_gate.py --block-user-paths SKILL.md README.md references
+python -B scripts/sanitize_gate.py --block-user-paths SKILL.md README.md references scripts/audit_state.py
 
-# 3. 单进程复合初始化（同返仓外根目录、slug、完整基线与轻量摘要）
-python -B scripts/audit_state.py init-info --target "<TARGET_PROJECT>" --project "<proj>" --task "<task>"
+# 3. 单进程复合初始化（加 --write-dir 原子直写 baseline.json，stdout 仅返回紧凑摘要）
+python -B scripts/audit_state.py init-info --target "<TARGET_PROJECT>" --project "<proj>" --task "<task>" --write-dir "<EXCHANGE_DIR>"
 
-# 4. 校验交换目录状态、身份锚点与稳定 ID 账本（支持单进程联合检查）
-python -B scripts/audit_state.py check-round "<EXCHANGE_DIR>" --expected-round 2
+# 4. 查看或修改外置偏好（只读 show / 原子单键 set / 重置 reset）
+python -B scripts/audit_state.py prefs show
+
+# 5. 校验交换目录状态、身份锚点与稳定 ID 账本（支持单进程联合检查）
+python -B scripts/audit_state.py check-round "<EXCHANGE_DIR>" --expected-round 2 --max-rounds 2
 python -B scripts/audit_state.py ledger-check "<EXCHANGE_DIR>"
 ```
 

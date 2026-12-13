@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import errno
 import io
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +30,25 @@ def _write_lf(path: pathlib.Path, text: str) -> None:
     """Python 3.9-compatible LF write (Path.write_text's newline kwarg needs 3.10+)."""
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
+
+
+_GIT_TEMPLATE_DIR: pathlib.Path | None = None
+
+
+def _clone_empty_git_repo(dest: pathlib.Path) -> None:
+    """Create a fresh isolated Git repo by copying a once-initialized template (saves repeated git init/config forks)."""
+    global _GIT_TEMPLATE_DIR
+    if _GIT_TEMPLATE_DIR is None or not (_GIT_TEMPLATE_DIR / ".git").is_dir():
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="rba_git_tpl_"))
+        atexit.register(shutil.rmtree, tmp, True)
+        p = subprocess.run(["git", "-C", str(tmp), "init", "-q"], capture_output=True, text=True, check=False)
+        if p.returncode != 0:
+            raise AssertionError(f"git init template failed: {p.stderr}")
+        cfg_path = tmp / ".git" / "config"
+        with cfg_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n[user]\n\tname = Test User\n\temail = test@example.org\n")
+        _GIT_TEMPLATE_DIR = tmp
+    shutil.copytree(_GIT_TEMPLATE_DIR, dest)
 
 
 class TestSlugAndRootResolution(unittest.TestCase):
@@ -68,6 +90,59 @@ class TestSlugAndRootResolution(unittest.TestCase):
             else:
                 os.environ[st.ENV_EXCHANGE_ROOT] = old
 
+    def test_resolve_exchange_root_user_pref_priority_and_guards(self) -> None:
+        old = os.environ.get(st.ENV_EXCHANGE_ROOT)
+        os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tdp = pathlib.Path(td)
+                target_dir = tdp / "target_proj"
+                target_dir.mkdir()
+                pref_root = tdp / "pref_exchange"
+                pref_root.mkdir()
+                env_root = tdp / "env_exchange"
+                env_root.mkdir()
+                prefs_file = tdp / "red-blue-audit.user.json"
+
+                # 1) user.json overrides default root when RED_BLUE_AUDIT_ROOT is unset
+                _write_lf(prefs_file, json.dumps({"exchange_root": str(pref_root)}))
+                with mock.patch.object(st, "USER_PREFS_PATH", prefs_file):
+                    root, src, warns = st.resolve_exchange_root(target=target_dir)
+                self.assertEqual(root, pref_root)
+                self.assertEqual(src, "user-pref:exchange_root")
+                self.assertEqual(warns, [])
+
+                # 2) RED_BLUE_AUDIT_ROOT has higher priority than user.json
+                os.environ[st.ENV_EXCHANGE_ROOT] = str(env_root)
+                with mock.patch.object(st, "USER_PREFS_PATH", prefs_file):
+                    root2, src2, warns2 = st.resolve_exchange_root(target=target_dir)
+                self.assertEqual(root2, env_root)
+                self.assertEqual(src2, f"env:{st.ENV_EXCHANGE_ROOT}")
+                self.assertEqual(warns2, [])
+                os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+
+                # 3) In-repo user.json exchange_root is blocked and falls back with warning
+                in_repo = target_dir / "nested_exchange"
+                in_repo.mkdir()
+                _write_lf(prefs_file, json.dumps({"exchange_root": str(in_repo)}))
+                with mock.patch.object(st, "USER_PREFS_PATH", prefs_file):
+                    root3, src3, warns3 = st.resolve_exchange_root(target=target_dir)
+                self.assertNotEqual(src3, "user-pref:exchange_root")
+                self.assertNotEqual(root3.resolve(), in_repo.resolve())
+                self.assertTrue(warns3)
+
+                # 4) Corrupted JSON safely falls back with warning
+                _write_lf(prefs_file, "{not-valid-json")
+                with mock.patch.object(st, "USER_PREFS_PATH", prefs_file):
+                    _root4, src4, warns4 = st.resolve_exchange_root(target=target_dir)
+                self.assertNotEqual(src4, "user-pref:exchange_root")
+                self.assertTrue(warns4)
+        finally:
+            if old is None:
+                os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+            else:
+                os.environ[st.ENV_EXCHANGE_ROOT] = old
+
 
 class TestBaselineAndDrift(unittest.TestCase):
     def test_non_git_sha256_baseline_and_drift_detection(self) -> None:
@@ -99,7 +174,7 @@ class TestBaselineAndDrift(unittest.TestCase):
     def test_git_porcelain_leading_space_and_rename_dirty_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
+            _clone_empty_git_repo(repo)
 
             def _run_git(*args: str) -> None:
                 p = subprocess.run(
@@ -110,13 +185,10 @@ class TestBaselineAndDrift(unittest.TestCase):
                 )
                 self.assertEqual(p.returncode, 0, f"git {args} failed: {p.stderr}")
 
-            _run_git("init")
-            _run_git("config", "user.email", "test@example.org")
-            _run_git("config", "user.name", "Test User")
             _write_lf(repo / "SKILL.md", "v1\n")
             _write_lf(repo / "old.txt", "old\n")
             _run_git("add", "SKILL.md", "old.txt")
-            _run_git("commit", "-m", "init")
+            _run_git("commit", "-q", "-m", "init")
 
             # Unstaged modify produces leading-space line " M SKILL.md" as first porcelain line
             _write_lf(repo / "SKILL.md", "v2\n")
@@ -316,61 +388,83 @@ class TestSignOffAndAnomalyGating(unittest.TestCase):
             self.assertFalse(s["b_analysis"]["consensus_header_matched"])
             self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
 
+    def _setup_structured_r2(self, ex: pathlib.Path) -> str:
+        anc = f"[ID-ANCHOR] task=demo | stage=design | round=R2 | digest={st.compute_anchor_digest('demo', 'design', 2)}"
+        (ex / "00-task.md").write_text("# task\n- **任务标识（Slug）**：`demo`\n", encoding="utf-8")
+        (ex / "r1-agent-a.md").write_text("A-01\n", encoding="utf-8")
+        (ex / "r1-agent-b.md").write_text("盲审自证\nB-01\n", encoding="utf-8")
+        (ex / "r2-agent-a.md").write_text(f"{anc}\nA-01 高 PENDING_B\nB-01 中 FROZEN\n", encoding="utf-8")
+        return anc
+
     def test_markdown_decorated_sign_off_accepted(self) -> None:
         # F-03①: bold / heading / quote / bullet decorations stripped before exact match
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
-            self._setup_rounds(ex)
+            anc = self._setup_structured_r2(ex)
             (ex / "r2-agent-b.md").write_text(
-                "## **全面达成一致（零剩余纷争）**\n- A-01: 同意/认账（已核验 foo.py:1）\n",
+                f"{anc}\n"
+                "## **全面达成一致（零剩余纷争）**\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意/认账 | 已核验 foo.py:1 链路 | 采纳 |\n",
                 encoding="utf-8",
             )
             s = st.inspect_exchange_status(ex)
             self.assertTrue(s["b_analysis"]["consensus_header_matched"])
             self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN")
 
-    def test_table_bold_dispute_and_disagreement_words(self) -> None:
-        # F-03②: compact table / bold dispute markup + 不同意 / 存在分歧 / 不予签收
+    def test_structured_table_enums_explicit_dispute_and_prose_block(self) -> None:
+        # Deterministic sole authority: 4-col table enums + explicit [DISPUTE] marker; prose-only rejected.
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
-            self._setup_rounds(ex)
-            for body_line, expect_dispute in (
-                ("|A-01|源码反驳|仍有问题|", True),
-                ("**更优折中方案**：改用方案 B", True),
-                ("- A-01: 不同意该结论", True),
-                ("- A-01: 存在分歧，需复议", True),
-                ("- A-01: 不予签收当前方案", True),
-                ("- A-01: 同意/认账（已核验 foo.py:2）", False),
-            ):
-                with self.subTest(body_line=body_line):
+            anc = self._setup_structured_r2(ex)
+            hdr = (
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+            )
+            cases = (
+                ("table_rebuttal", f"{hdr}| A-01 | 反驳 | foo.py:1 仍有问题 | 采纳 |\n", True, False),
+                ("table_compromise", f"{hdr}| A-01 | 折中 | foo.py:1 改用方案 B | 采纳 |\n", True, False),
+                ("table_unfreeze", f"{hdr}| A-01 | 解冻 | foo.py:1 合并丢失约束 | 采纳 |\n", True, False),
+                ("explicit_token", f"{hdr}| A-01 | 同意 | foo.py:1 已核验 | 采纳 |\n[DISPUTE] A-01 需再议\n", True, True),
+                ("prose_without_table", "- A-01: 同意/认账（已核验 foo.py:2）\n", True, False),
+                ("valid_4col_agree", f"{hdr}| A-01 | 同意/认账 | foo.py:2 已核验 | 采纳 |\n", False, False),
+            )
+            for label, body, expect_block, expect_signal in cases:
+                with self.subTest(case=label):
                     (ex / "r2-agent-b.md").write_text(
-                        f"全面达成一致（零剩余纷争）\n{body_line}\n", encoding="utf-8")
+                        f"{anc}\n全面达成一致（零剩余纷争）\n{body}", encoding="utf-8")
                     s = st.inspect_exchange_status(ex)
-                    if expect_dispute:
-                        self.assertTrue(s["b_analysis"]["body_dispute_signal_lines"], body_line)
-                        self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
+                    if expect_signal:
+                        self.assertTrue(s["b_analysis"]["body_dispute_signal_lines"], label)
                     else:
-                        self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [])
-                        self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN")
+                        self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [], label)
+                    if expect_block:
+                        self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND", label)
+                    else:
+                        self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN", label)
 
-    def test_meta_rule_line_exemption_is_narrow(self) -> None:
-        # F-03②: rule-meta citation (表态栏 / 不得签出) exempted; a substantive
-        # rebuttal merely containing "仅含" must NOT be swallowed.
+    def test_prose_citations_not_regex_blocked_explicit_token_blocks(self) -> None:
+        # Plain Chinese prose (rule quotes / retraction / double negative) never triggers NLP regex;
+        # explicit [DISPUTE] marker deterministically blocks with exact line number.
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
-            self._setup_rounds(ex)
+            anc = self._setup_structured_r2(ex)
             (ex / "r2-agent-b.md").write_text(
+                f"{anc}\n"
                 "全面达成一致（零剩余纷争）\n"
-                "> 规则：若正文表态栏出现源码反驳 / 更优折中方案，不得签出全面达成一致\n"
-                "- A-01: 源码反驳（仅含一处笔误的说明）：foo.py:3 仍有 bug\n",
+                "> 规则说明：仅结构化签收表与显式标记生效，普通讨论（如并非不存在分歧/源码反驳）不误拦截\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | foo.py:3 已核实 | 采纳 |\n"
+                "[DISPUTE] A-01 存在未解决冲突\n",
                 encoding="utf-8",
             )
             s = st.inspect_exchange_status(ex)
-            # the rule-citation line is exempted, but the substantive line is kept
-            self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [3])
+            self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [7])
             self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
 
     def test_pure_heading_body_blocks_final(self) -> None:
@@ -435,13 +529,13 @@ class TestSignOffAndAnomalyGating(unittest.TestCase):
             self.assertEqual(s_bad["recommendation"], "RESOLVE_ANOMALIES_FIRST")
 
     def test_dispute_lines_linear_performance(self) -> None:
-        # F-13: many dispute lines must not re-split the full text per line (quadratic)
+        # F-13: many line-leading explicit [DISPUTE] lines must scale linearly (no quadratic re-splitting)
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
             self._setup_rounds(ex)
             body = "全面达成一致（零剩余纷争）\n" + "".join(
-                f"- A-01: 同意，源码反驳 line {i}\n" for i in range(3000)
+                f"- [DISPUTE] A-01 line {i}\n" for i in range(3000)
             )
             (ex / "r2-agent-b.md").write_text(body, encoding="utf-8")
             t0 = time.perf_counter()
@@ -611,14 +705,11 @@ class TestV1BaselineWalkAndGitGuards(unittest.TestCase):
     def test_git_deleted_file_not_incomplete_but_unreadable_is(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.org"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], capture_output=True, check=False)
+            _clone_empty_git_repo(repo)
             gone = repo / "gone.txt"
             gone.write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "gone.txt"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], capture_output=True, check=False)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], capture_output=True, check=False)
             gone.unlink()  # normal worktree deletion -> status " D gone.txt"
             base = st.compute_baseline(repo)
             self.assertEqual(base["mode"], "git")
@@ -812,25 +903,46 @@ class TestV1SignOffAndDispute(unittest.TestCase):
         self.assertFalse(st._is_sign_off_line("全面达成一致（零剩余纷争）尚待确认"))
         self.assertTrue(st._is_sign_off_line("全面达成一致（零剩余纷争）"))
 
-    def test_dispute_words_without_narrow_left_boundary(self) -> None:
-        # V1-01②③: disagreement words match anywhere; protocol words accept
-        # CJK semicolons/brackets; item-ID lines are never meta-exempted.
+    def test_explicit_dispute_token_line_start_and_inline_self_check(self) -> None:
+        # Line-leading [DISPUTE] (after stripping whitespace/Markdown decorations) blocks deterministically;
+        # inline mentions such as self-check sentences do NOT false-block when a valid 4-col sign-off table exists.
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
-            self._setup_rounds(ex)
+            anc = f"[ID-ANCHOR] task=ls | stage=design | round=R2 | digest={st.compute_anchor_digest('ls', 'design', 2)}"
+            (ex / "00-task.md").write_text("# task\n- **任务标识（Slug）**：`ls`\n", encoding="utf-8")
+            (ex / "r1-agent-a.md").write_text("A-01\n", encoding="utf-8")
+            (ex / "r1-agent-b.md").write_text("盲审自证\nB-01\n", encoding="utf-8")
+            (ex / "r2-agent-a.md").write_text(f"{anc}\nA-01 高 PENDING_B\n", encoding="utf-8")
+            valid_table = (
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | foo.py:1 已核实 | 采纳 |\n"
+            )
             for body_line in (
-                "A-01（不同意）",
-                "A-01：我不同意",
-                "A-01：源码反驳；详见证据",
-                "A-01：源码反驳，故不得签出全面达成一致",
+                "[DISPUTE] A-01；详见证据",
+                "- [DISPUTE] B-01 仍有边界冲突",
+                "> [DISPUTE] 仍需复议",
+                "> **[DISPUTE]** B-01 需复议",
+                "  `[DISPUTE]` A-01 冲突未解",
             ):
-                with self.subTest(body_line=body_line):
+                with self.subTest(block_line=body_line):
                     (ex / "r2-agent-b.md").write_text(
-                        f"全面达成一致（零剩余纷争）\n{body_line}\n", encoding="utf-8")
+                        f"{anc}\n全面达成一致（零剩余纷争）\n{body_line}\n{valid_table}", encoding="utf-8")
                     s = st.inspect_exchange_status(ex)
-                    self.assertTrue(s["b_analysis"]["body_dispute_signal_lines"], body_line)
-                    self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
+                    self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [3], body_line)
+                    self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND", body_line)
+
+            for safe_line in (
+                "自检：正文无 [DISPUTE] 标记。",
+                "自检：正文不含 [DISPUTE] 标记，所有条目已签收。",
+            ):
+                with self.subTest(safe_line=safe_line):
+                    (ex / "r2-agent-b.md").write_text(
+                        f"{anc}\n全面达成一致（零剩余纷争）\n{safe_line}\n{valid_table}", encoding="utf-8")
+                    s = st.inspect_exchange_status(ex)
+                    self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [], safe_line)
+                    self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN", safe_line)
 
     def test_quote_heading_not_substantive(self) -> None:
         # V1-01④: '> ## 结论' is a quoted heading, not substantive body
@@ -845,15 +957,22 @@ class TestV1SignOffAndDispute(unittest.TestCase):
             self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
 
     def test_pure_rule_quote_line_still_exempt(self) -> None:
-        # rule-meta citation without item IDs stays exempted (V1-01③ guard rail)
+        # Quoted rule explanation alongside a valid 4-column sign-off table stays clean
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
-            self._setup_rounds(ex)
+            anc = f"[ID-ANCHOR] task=rq | stage=design | round=R2 | digest={st.compute_anchor_digest('rq', 'design', 2)}"
+            (ex / "00-task.md").write_text("# task\n- **任务标识（Slug）**：`rq`\n", encoding="utf-8")
+            (ex / "r1-agent-a.md").write_text("A-01\n", encoding="utf-8")
+            (ex / "r1-agent-b.md").write_text("盲审自证\nB-01\n", encoding="utf-8")
+            (ex / "r2-agent-a.md").write_text(f"{anc}\nA-01 高 PENDING_B\n", encoding="utf-8")
             (ex / "r2-agent-b.md").write_text(
+                f"{anc}\n"
                 "全面达成一致（零剩余纷争）\n"
                 "> 规则：若正文表态栏出现源码反驳，不得签出全面达成一致\n"
-                "- A-01: 同意/认账（已核验 foo.py:1）\n",
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意/认账 | 已核验 foo.py:1 | 采纳 |\n",
                 encoding="utf-8",
             )
             s = st.inspect_exchange_status(ex)
@@ -1023,7 +1142,7 @@ class TestBaselineValidationAndGitHardening(unittest.TestCase):
         # F-04: CJK paths, untracked subdirs, spaced filenames, rename destination hashing
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
+            _clone_empty_git_repo(repo)
 
             def _run_git(*args: str) -> None:
                 p = subprocess.run(
@@ -1032,14 +1151,11 @@ class TestBaselineValidationAndGitHardening(unittest.TestCase):
                 )
                 self.assertEqual(p.returncode, 0, f"git {args} failed: {p.stderr}")
 
-            _run_git("init")
-            _run_git("config", "user.email", "test@example.org")
-            _run_git("config", "user.name", "Test User")
             cjk = repo / "文档" / "说明.md"
             cjk.parent.mkdir()
             _write_lf(cjk, "v1\n")
             _run_git("add", ".")
-            _run_git("commit", "-m", "init")
+            _run_git("commit", "-q", "-m", "init")
 
             base = st.compute_baseline(repo)
             self.assertEqual(base["mode"], "git")
@@ -1079,10 +1195,7 @@ class TestBaselineValidationAndGitHardening(unittest.TestCase):
         # F-04④: git status failure -> incomplete=True + errors (never a clean fake)
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.org"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], capture_output=True, check=False)
+            _clone_empty_git_repo(repo)
             _write_lf(repo / "a.txt", "x\n")
 
             real_run = st.subprocess.run
@@ -1208,13 +1321,13 @@ class TestV2DisputeMetaAndQuotes(unittest.TestCase):
         (ex / "r1-agent-b.md").write_text("盲审自证\nB-01\n", encoding="utf-8")
         (ex / "r2-agent-a.md").write_text("A-01 B-01\n", encoding="utf-8")
 
-    def test_protocol_keyword_bracket_boundaries(self) -> None:
-        # V2-01①: CJK/ASCII round brackets on both sides of protocol keywords
+    def test_explicit_dispute_token_markdown_lead_decorations(self) -> None:
+        # Common Markdown line prefixes around line-leading [DISPUTE] deterministically block
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
             self._setup_rounds(ex)
-            for body_line in ("A-01（源码反驳）", "B-01(更优折中方案)", "A-01：源码反驳）"):
+            for body_line in ("## [DISPUTE] A-01", "> **[DISPUTE]** B-01", "  • [DISPUTE] A-01"):
                 with self.subTest(body_line=body_line):
                     (ex / "r2-agent-b.md").write_text(
                         f"全面达成一致（零剩余纷争）\n{body_line}\n", encoding="utf-8")
@@ -1222,8 +1335,8 @@ class TestV2DisputeMetaAndQuotes(unittest.TestCase):
                     self.assertTrue(s["b_analysis"]["body_dispute_signal_lines"], body_line)
                     self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
 
-    def test_meta_line_with_disagreement_word_stays_substantive(self) -> None:
-        # V2-01②: 表态栏：我不同意 must NOT be meta-exempted
+    def test_legacy_prose_without_structured_table_blocked(self) -> None:
+        # Legacy prose-only reply without 4-column sign-off table is rejected regardless of wording
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
@@ -1231,7 +1344,7 @@ class TestV2DisputeMetaAndQuotes(unittest.TestCase):
             (ex / "r2-agent-b.md").write_text(
                 "全面达成一致（零剩余纷争）\n表态栏：我不同意\n", encoding="utf-8")
             s = st.inspect_exchange_status(ex)
-            self.assertTrue(s["b_analysis"]["body_dispute_signal_lines"])
+            self.assertTrue(s["b_analysis"]["structured_signoff"]["missing_table"])
             self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND")
 
     def test_nested_quote_heading_not_substantive(self) -> None:
@@ -1415,14 +1528,11 @@ class TestV2GitDirtyDeletionDiscrimination(unittest.TestCase):
     def test_git_dirty_deletion_vs_permission_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "-C", str(repo), "init"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.org"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], capture_output=True, check=False)
+            _clone_empty_git_repo(repo)
             gone = repo / "gone.txt"
             gone.write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "gone.txt"], capture_output=True, check=False)
-            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], capture_output=True, check=False)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], capture_output=True, check=False)
             gone.unlink()  # worktree deletion -> " D gone.txt"
 
             real_lstat = os.lstat
@@ -1487,68 +1597,75 @@ def _setup_round_dir(ex: pathlib.Path) -> None:
     (ex / "r2-agent-a.md").write_text("A-01 B-01\n", encoding="utf-8")
 
 
-class TestV3ProtocolBracketBoundaries(unittest.TestCase):
-    """V3-01: symmetric CJK/ASCII round + square brackets around protocol keywords."""
+class TestDeterministicSignoffAndNoNlpDisputeRegex(unittest.TestCase):
+    """Sole deterministic authority: 4-col sign-off table + explicit [DISPUTE] marker; zero Chinese NLP regex."""
 
-    def test_bracket_wrapped_keywords_detected_by_regex(self) -> None:
-        for text in (
-            "（A-01）源码反驳：需修正",
-            "(B-01)更优折中方案：精简",
-            "【A-01】源码反驳：需修正",
-            "B-01【更优折中方案】",
+    def test_legacy_chinese_nlp_dispute_regexes_completely_removed(self) -> None:
+        for removed_name in (
+            "DISPUTE_AGREE_WORDS_RE",
+            "_RETRACT_DISPUTE_RE",
+            "DISPUTE_PROTOCOL_RE",
+            "_DISPUTE_BOUNDARY",
+            "_DISPUTE_META_MARKERS",
+            "_RULE_META_CONTEXT_RE",
+            "_is_dispute_signal",
+            "_is_rule_meta_line",
         ):
-            with self.subTest(text=text):
-                self.assertIsNotNone(st.DISPUTE_PROTOCOL_RE.search(text), text)
+            self.assertFalse(hasattr(st, removed_name), f"legacy NLP symbol still present: {removed_name}")
+        self.assertEqual(st.EXPLICIT_DISPUTE_TOKEN, "[DISPUTE]")
 
-    def test_bracket_wrapped_keywords_block_final_signoff(self) -> None:
-        bodies = (
-            "全面达成一致（零剩余纷争）\n（A-01）源码反驳：需修正\n",
-            "全面达成一致（零剩余纷争）\n(B-01)更优折中方案：精简\n",
-            "全面达成一致（零剩余纷争）\n【A-01】源码反驳：需修正\n",
-            "全面达成一致（零剩余纷争）\nB-01【更优折中方案】\n",
-        )
+    def test_chinese_prose_negation_ignored_when_table_valid_but_explicit_dispute_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ex = pathlib.Path(td) / "ex"
             ex.mkdir()
-            _setup_round_dir(ex)
-            for body in bodies:
-                with self.subTest(body=body):
-                    (ex / "r2-agent-b.md").write_text(body, encoding="utf-8")
+            anc = f"[ID-ANCHOR] task=det | stage=design | round=R2 | digest={st.compute_anchor_digest('det', 'design', 2)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`det`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc}\nA-01 高 PENDING_B\n")
+            valid_table = (
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:10 已核验 | 采纳 |\n"
+            )
+            # Natural-language Chinese prose phrases (negation, double negation, retraction, soft words)
+            # do NOT trigger heuristic regex blocking when the 4-col structured table is valid and clean.
+            for prose_note in (
+                "补充说明：不存在分歧。",
+                "历史回顾：上轮认为并非不存在分歧，本轮对照源码后已签收同意。",
+                "历史回顾：不是不存在分歧的旧担忧已消除，已撤回此前源码反驳。",
+                "备注：曾考虑部分同意或保留意见，复核后决定全量签收。",
+                "自检：正文无 [DISPUTE] 标记，所有待签项均已核验签收。",
+            ):
+                with self.subTest(prose_note=prose_note):
+                    _write_lf(
+                        ex / "r2-agent-b.md",
+                        f"{anc}\n全面达成一致（零剩余纷争）\n{prose_note}\n{valid_table}",
+                    )
                     s = st.inspect_exchange_status(ex)
-                    self.assertTrue(s["b_analysis"]["body_dispute_signal_lines"], body)
-                    self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND", body)
+                    self.assertEqual(s["b_analysis"]["body_dispute_signal_lines"], [], prose_note)
+                    self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN", prose_note)
 
-    def test_meta_rule_exemption_preserved(self) -> None:
-        # complete rule-explanation contexts stay exempt (no item IDs)
-        self.assertTrue(st._is_rule_meta_line("规则：若正文表态栏出现源码反驳，不得签出全面达成一致"))
-        self.assertTrue(st._is_rule_meta_line("所有表态栏仅含 同意/认账 时不得签出其他表述"))
-        # a line carrying a disagreement word is never meta-exempt
-        self.assertFalse(st._is_rule_meta_line("表态栏：我不同意"))
-
-
-class TestV3DisputeAgreeRegex(unittest.TestCase):
-    """V3-05: frozen single-line disagreement regex, 7-group contrast."""
-
-    CASES = (
-        ("存在分歧", True),
-        ("不存在分歧", False),          # normal sign-off stays exempt
-        ("无存在分歧", False),          # 无-prefixed negation exempt
-        ("并非不存在分歧", True),       # explicit double negative counts
-        ("不是不存在分歧", True),       # explicit double negative counts
-        ("不同意", True),
-        ("不予签收", True),
-    )
-
-    def test_seven_group_contrast(self) -> None:
-        for text, expect in self.CASES:
-            with self.subTest(text=text):
-                got = bool(st.DISPUTE_AGREE_WORDS_RE.search(text))
-                self.assertEqual(got, expect, text)
-
-    def test_no_negation_dictionary(self) -> None:
-        # the frozen pattern is a single compiled regex with a lookbehind, not a
-        # classifier / dictionary object
-        self.assertIsInstance(st.DISPUTE_AGREE_WORDS_RE, re.Pattern)
+            # Explicit line-leading ASCII [DISPUTE] marker or non-agree table enum MUST deterministically block.
+            for label, bad_body in (
+                ("explicit_dispute_line", f"{anc}\n全面达成一致（零剩余纷争）\n[DISPUTE] A-01 仍有冲突\n{valid_table}"),
+                ("explicit_dispute_md_bullet", f"{anc}\n全面达成一致（零剩余纷争）\n> **[DISPUTE]** A-01 仍有冲突\n{valid_table}"),
+                (
+                    "table_dispute_enum",
+                    f"{anc}\n全面达成一致（零剩余纷争）\n"
+                    "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                    "| --- | --- | --- | --- |\n"
+                    "| A-01 | 反驳 | src.py:10 存在反例 | 驳回 |\n",
+                ),
+                (
+                    "missing_structured_table",
+                    f"{anc}\n全面达成一致（零剩余纷争）\n- A-01 同意，无分歧\n",
+                ),
+            ):
+                with self.subTest(bad=label):
+                    _write_lf(ex / "r2-agent-b.md", bad_body)
+                    s = st.inspect_exchange_status(ex)
+                    self.assertEqual(s["recommendation"], "BRANCH_A_CONTINUE_NEXT_ROUND", (label, s))
 
 
 class TestV3ErrorsListBlocksDiff(unittest.TestCase):
@@ -1761,12 +1878,12 @@ class TestF02StructuredSignOffAndSoftDisputes(unittest.TestCase):
                 "missing_pending_ids",
             ),
             (
-                "soft_dispute_phrases",
+                "prose_only_missing_table",
                 "全面达成一致（零剩余纷争）\n"
                 "- A-01：部分同意，建议改为方案Y，保留意见（src.py:12）\n"
                 "- A-02：暂缓，尚待核实（src.py:45）\n",
                 "BRANCH_A_CONTINUE_NEXT_ROUND",
-                None,
+                "missing_table",
             ),
             (
                 "unknown_stance_enum",
@@ -1896,13 +2013,7 @@ class TestF04GitChangedFilesManifest(unittest.TestCase):
     def test_committed_worktree_and_missing_commit_diff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"
-            repo.mkdir()
-            for cmd in (
-                ["git", "-C", str(repo), "init", "-q"],
-                ["git", "-C", str(repo), "config", "user.email", "t@example.org"],
-                ["git", "-C", str(repo), "config", "user.name", "Tester"],
-            ):
-                subprocess.run(cmd, capture_output=True, check=True)
+            _clone_empty_git_repo(repo)
             _write_lf(repo / "keep.txt", "v1\n")
             _write_lf(repo / "dirty.txt", "d1\n")
             subprocess.run(["git", "-C", str(repo), "add", "."], capture_output=True, check=True)
@@ -2052,13 +2163,7 @@ class TestF06F10F13F14BootstrapUsableAndCache(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)
             repo = td_p / "repo"
-            repo.mkdir()
-            for cmd in (
-                ["git", "-C", str(repo), "init", "-q"],
-                ["git", "-C", str(repo), "config", "user.email", "t@example.org"],
-                ["git", "-C", str(repo), "config", "user.name", "T"],
-            ):
-                subprocess.run(cmd, capture_output=True, check=True)
+            _clone_empty_git_repo(repo)
             _write_lf(repo / "a.txt", "hello\n")
             subprocess.run(["git", "-C", str(repo), "add", "a.txt"], capture_output=True, check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], capture_output=True, check=True)
@@ -2690,6 +2795,100 @@ class TestVerifyV1FormalTemplateContracts(unittest.TestCase):
             self.assertNotEqual(s4["decision"], "VERIFY_PASS")
             self.assertFalse(s4["b_analysis"]["verify_passed"])
 
+    def test_verify_r2_pass_no_fix_needed_vs_fix_plan_ready(self) -> None:
+        """Verify R2+ dual branches: all REJECT/DEFER -> VERIFY_PASS_NO_FIX_NEEDED; any ADOPT -> VERIFY_FIX_PLAN_READY; USER_DECIDE-only (no ADOPT) -> USER_DECIDE (F-04)."""
+        with tempfile.TemporaryDirectory() as td:
+            # 1) All signed rows downgraded to 驳回 / 暂缓 -> VERIFY_PASS_NO_FIX_NEEDED (verify_passed=True)
+            v_pass = pathlib.Path(td) / "verify-v1"
+            v_pass.mkdir()
+            _write_lf(v_pass / "00-task.md", "# 改后复验轮次 verify-v1\n- **任务标识（Slug）**：`vp`\n")
+            _write_lf(v_pass / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n## A-01 疑似边角\n")
+            _write_lf(v_pass / "r1-agent-b.md", "盲审自证\n改后复验不通过（发现 1 项 P0 阻断）\n## B-01 疑似边角\n")
+            anc_vp = f"[ID-ANCHOR] task=vp | stage=verify-v1 | round=R2 | digest={st.compute_anchor_digest('vp', 'verify-v1', 2)}"
+            _write_lf(v_pass / "r2-agent-a.md", f"{anc_vp}\nA-01 高 PENDING_B\nB-01 高 PENDING_B\n")
+            _write_lf(
+                v_pass / "r2-agent-b.md",
+                f"{anc_vp}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 认账 | scripts/audit_state.py:100 不满足 P0 准入三问 | 驳回 |\n"
+                "| B-01 | 同意 | [E1-OBS] 仅极端对抗语料触发，记入剩余风险备忘 | 暂缓 |\n",
+            )
+            sp = st.inspect_exchange_status(v_pass)
+            self.assertEqual(sp["anomalies"], [])
+            self.assertEqual(sp["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN")
+            self.assertEqual(sp["decision"], "VERIFY_PASS_NO_FIX_NEEDED")
+            self.assertTrue(sp["b_analysis"]["verify_passed"])
+            self.assertEqual(sp["b_analysis"]["verify_dispositions"], {"A-1": "REJECT", "B-1": "DEFER"})
+
+            # 2) Mixed 采纳 + 驳回 -> VERIFY_FIX_PLAN_READY; 待拍板-only (no 采纳) -> USER_DECIDE (F-04)
+            for label, disp_a, disp_b, expected_decision in (
+                ("mixed_adopt_reject", "采纳", "驳回", "VERIFY_FIX_PLAN_READY"),
+                ("user_decide_blocks_direct_pass", "待拍板", "暂缓", "USER_DECIDE"),
+            ):
+                with self.subTest(case=label):
+                    _write_lf(
+                        v_pass / "r2-agent-b.md",
+                        f"{anc_vp}\n全面达成一致（零剩余纷争）\n"
+                        f"{self.FORMAL_SIGNOFF_HDR}\n"
+                        "| :--- | :---: | :--- | :---: |\n"
+                        f"| A-01 | 同意 | scripts/audit_state.py:100 核实 | {disp_a} |\n"
+                        f"| B-01 | 同意 | scripts/audit_state.py:200 核实 | {disp_b} |\n",
+                    )
+                    sm = st.inspect_exchange_status(v_pass)
+                    self.assertEqual(sm["decision"], expected_decision, (label, sm))
+                    self.assertFalse(sm["b_analysis"]["verify_passed"], (label, sm))
+
+            # 3) R2 froze A-01 as 采纳 while R3 only signs B-01 as 驳回 -> MUST stay VERIFY_FIX_PLAN_READY
+            v_r3 = pathlib.Path(td) / "verify-v2"
+            v_r3.mkdir()
+            _write_lf(v_r3 / "00-task.md", "# 改后复验轮次 verify-v2\n- **任务标识（Slug）**：`vr3`\n")
+            _write_lf(v_r3 / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n## A-01 真崩溃\n")
+            _write_lf(v_r3 / "r1-agent-b.md", "盲审自证\n改后复验不通过（发现 1 项 P0 阻断）\n## B-01 疑似边角\n")
+            anc2 = f"[ID-ANCHOR] task=vr3 | stage=verify-v2 | round=R2 | digest={st.compute_anchor_digest('vr3', 'verify-v2', 2)}"
+            _write_lf(v_r3 / "r2-agent-a.md", f"{anc2}\nA-01 高 PENDING_B\nB-01 高 DISPUTED\n")
+            _write_lf(
+                v_r3 / "r2-agent-b.md",
+                f"{anc2}\n仍有 1 项实质纷争待收敛\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-01 | 同意 | scripts/audit_state.py:100 确认需修 | 采纳 |\n"
+                "| B-01 | 反驳 | scripts/audit_state.py:200 需复核 | 采纳 |\n",
+            )
+            anc3 = f"[ID-ANCHOR] task=vr3 | stage=verify-v2 | round=R3 | digest={st.compute_anchor_digest('vr3', 'verify-v2', 3)}"
+            _write_lf(v_r3 / "r3-agent-a.md", f"{anc3}\nA-01 高 FROZEN 采纳\nB-01 高 PENDING_B\n")
+            _write_lf(
+                v_r3 / "r3-agent-b.md",
+                f"{anc3}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| B-01 | 认账 | scripts/audit_state.py:200 降级备忘 | 驳回 |\n",
+            )
+            sr3 = st.inspect_exchange_status(v_r3)
+            self.assertEqual(sr3["anomalies"], [])
+            self.assertEqual(sr3["decision"], "VERIFY_FIX_PLAN_READY")
+            self.assertFalse(sr3["b_analysis"]["verify_passed"])
+
+            # 4) Explicit FROZEN 驳回 in R2 A + B signs remaining PENDING_B as 暂缓 -> VERIFY_PASS_NO_FIX_NEEDED
+            v_frz = pathlib.Path(td) / "verify-v3"
+            v_frz.mkdir()
+            _write_lf(v_frz / "00-task.md", "# 改后复验轮次 verify-v3\n- **任务标识（Slug）**：`vfrz`\n")
+            _write_lf(v_frz / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n## A-01 误报\n")
+            _write_lf(v_frz / "r1-agent-b.md", "盲审自证\n改后复验不通过（发现 1 项 P0 阻断）\n## B-01 边角\n")
+            anc_f = f"[ID-ANCHOR] task=vfrz | stage=verify-v3 | round=R2 | digest={st.compute_anchor_digest('vfrz', 'verify-v3', 2)}"
+            _write_lf(v_frz / "r2-agent-a.md", f"{anc_f}\nA-01 高 FROZEN 驳回\nB-01 高 PENDING_B\n")
+            _write_lf(
+                v_frz / "r2-agent-b.md",
+                f"{anc_f}\n全面达成一致（零剩余纷争）\n"
+                f"{self.FORMAL_SIGNOFF_HDR}\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| B-01 | 认账 | scripts/audit_state.py:200 记入备忘 | 暂缓 |\n",
+            )
+            sf = st.inspect_exchange_status(v_frz)
+            self.assertEqual(sf["anomalies"], [])
+            self.assertEqual(sf["decision"], "VERIFY_PASS_NO_FIX_NEEDED")
+            self.assertTrue(sf["b_analysis"]["verify_passed"])
+
     def test_b06_anchor_context_binding_stage_round_and_missing_checks(self) -> None:
         # 1) R2 both carry R3 anchor -> blocked
         with tempfile.TemporaryDirectory() as td:
@@ -2785,6 +2984,787 @@ class TestVerifyV1FormalTemplateContracts(unittest.TestCase):
             self.assertEqual(s_right["b_analysis"]["anchor_check"]["trusted_task"], "right", s_right)
             self.assertTrue(s_right["b_analysis"]["anchor_check"]["matched"], s_right)
             self.assertEqual(s_right["decision"], "READY_FOR_FINAL", s_right)
+
+
+class TestFinalAuditF01ToF12(unittest.TestCase):
+    """F-01..F-12 终审合议轮：确定性门禁契约（全部离线、零第三方依赖）。"""
+
+    # ---- F-01：非阻断备注不得误判 VERIFY_BLOCKED ----
+    def test_f01_non_blocker_note_in_residual_risk_not_p0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v = pathlib.Path(td) / "verify-v1"
+            v.mkdir()
+            _write_lf(v / "00-task.md", "# 改后复验轮次 verify-v1\n- **任务标识（Slug）**：`nb`\n")
+            _write_lf(v / "r1-agent-a.md", "改后复验通过（0 阻断）\n")
+            _write_lf(
+                v / "r1-agent-b.md",
+                "盲审自证\n改后复验通过（0 阻断）\n## 剩余风险备忘\n- B-01 非阻断，建议缩短说明\n",
+            )
+            s = st.inspect_exchange_status(v)
+            self.assertEqual(s["decision"], "VERIFY_PASS", s)
+            self.assertEqual(s["b_analysis"]["verify_b"]["p0_ids"], [], s)
+            # 非 P0 节内显式 [P0] 协议标记仍须计入：verify_b verdict 由 PASS 翻为 PENDING，
+            # 且 p0_ids 非空 -> 顶层 decision 按契约为 VERIFY_BLOCKED（而非 VERIFY_PENDING）。
+            _write_lf(
+                v / "r1-agent-b.md",
+                "盲审自证\n改后复验通过（0 阻断）\n## 剩余风险备忘\n- B-02 [P0] 显式协议标记\n",
+            )
+            s2 = st.inspect_exchange_status(v)
+            self.assertEqual(s2["b_analysis"]["verify_b"]["verdict"], "PENDING", s2)
+            self.assertEqual(s2["decision"], "VERIFY_BLOCKED", s2)
+            self.assertIn("B-2", s2["b_analysis"]["verify_b"]["p0_ids"], s2)
+
+    # ---- F-02：处置单元格无边界中文子串扫描已取消 ----
+    def test_f02_disposition_cell_strict_no_substring_scan(self) -> None:
+        for bad in ("暂不实施", "未采纳", "暂不落地", "不实施", "尚未落地"):
+            self.assertEqual(st._extract_all_dispositions(bad), set(), bad)
+        self.assertEqual(st._extract_all_dispositions("采纳"), {"ADOPT"})
+        self.assertEqual(st._extract_all_dispositions("驳回"), {"REJECT"})
+        self.assertEqual(st._extract_all_dispositions("暂缓"), {"DEFER"})
+        self.assertEqual(st._extract_all_dispositions("待拍板"), {"USER_DECIDE"})
+        self.assertEqual(st._extract_all_dispositions("采纳（最小修）"), {"ADOPT"})
+        self.assertEqual(st._extract_all_dispositions("驳回(用户确认)"), {"REJECT"})
+        self.assertEqual(st._extract_all_dispositions("采纳/驳回"), {"ADOPT", "REJECT"})
+        self.assertEqual(st._extract_all_dispositions("采纳、驳回"), {"ADOPT", "REJECT"})
+        self.assertEqual(st._extract_dispositions_in_line("A-01 高 FROZEN 驳回"), {"REJECT"})
+        self.assertEqual(st._extract_dispositions_in_line("A-01 高 FROZEN 采纳"), {"ADOPT"})
+        self.assertEqual(st._extract_dispositions_in_line("A-01 高 FROZEN 暂不实施"), set())
+
+    def test_f02_impl_list_table_not_scanned_as_disposition(self) -> None:
+        plan = (
+            "# 终稿\n"
+            "| 编号 | 严重度 | 文件:行号 | 根因 | 最终最小修复方案 | 验证方法 | 回滚预案 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- |\n"
+            "| A-01 | 高 | src.py:10 | 崩溃 | 加边界检查 | 单测 | 回退 |\n"
+        )
+        fp = st.parse_final_plan_dispositions(plan)
+        self.assertFalse(fp["found"], fp)
+        self.assertEqual(fp["dispositions"], {}, fp)
+
+    # ---- F-03：新协议待签未分类拦截 + 终稿缺处置表拦截 ----
+    def test_f03_new_protocol_unclassified_ids_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            anc = f"[ID-ANCHOR] task=fp | stage=design | round=R2 | digest={st.compute_anchor_digest('fp', 'design', 2)}"
+            _write_lf(ex / "00-task.md", f"# task\n- **任务标识（Slug）**：`fp`\n## 本次审查目标\n\n> 审查目标\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc}\nA-01 高 PENDING_B\nB-01 疑似漏标\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{anc}\n全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:10 核验 | 采纳 |\n"
+                "| B-01 | 同意 | src.py:20 核验 | 采纳 |\n",
+            )
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["b_analysis"]["structured_signoff"]["unclassified_ids"], ["B-1"], s)
+            self.assertFalse(s["b_analysis"]["structured_signoff"]["ok"], s)
+            self.assertNotEqual(s["decision"], "READY_FOR_FINAL", s)
+        # 旧协议（无 本次审查目标 标题）同构仍放行 READY_FOR_FINAL（兼容 test:654/1767）
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            anc = f"[ID-ANCHOR] task=fp | stage=design | round=R2 | digest={st.compute_anchor_digest('fp', 'design', 2)}"
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`fp`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "r2-agent-a.md", f"{anc}\nA-01 高 PENDING_B\nB-01 疑似漏标\n")
+            _write_lf(
+                ex / "r2-agent-b.md",
+                f"{anc}\n全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | src.py:10 核验 | 采纳 |\n"
+                "| B-01 | 同意 | src.py:20 核验 | 采纳 |\n",
+            )
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["b_analysis"]["structured_signoff"]["unclassified_ids"], [], s)
+            self.assertEqual(s["decision"], "READY_FOR_FINAL", s)
+
+    def test_f03_new_protocol_final_missing_disposition_table(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`fp`\n## 本次审查目标\n\n> 审查\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "final-plan.md", "# 终稿\nA-01 B-01 全部采纳，无剩余纷争。\n")
+            led = st.check_ledger(ex)
+            self.assertFalse(led["ok"], led)
+            self.assertEqual(led["status"], "MISSING_DISPOSITION_TABLE", led)
+            self.assertTrue(led["missing_disposition_table"], led)
+        # 旧协议无标题纯文本终稿仍放行（兼容 test:1767 无表极简旧单测）
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            _write_lf(ex / "final-plan.md", "# 终稿\nA-01 B-01 全部采纳，无剩余纷争。\n")
+            led = st.check_ledger(ex)
+            self.assertTrue(led["ok"], led)
+            self.assertFalse(led["missing_disposition_table"], led)
+
+    # ---- F-04：复验 USER_DECIDE 独立返回 ----
+    def test_f04_verify_user_decide_only_returns_user_decide(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v = pathlib.Path(td) / "verify-v1"
+            v.mkdir()
+            _write_lf(v / "00-task.md", "# 改后复验轮次 verify-v1\n- **任务标识（Slug）**：`ud`\n")
+            _write_lf(v / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n## A-01 疑似边角\n")
+            _write_lf(v / "r1-agent-b.md", "盲审自证\n改后复验不通过（发现 1 项 P0 阻断）\n## B-01 疑似边角\n")
+            anc = f"[ID-ANCHOR] task=ud | stage=verify-v1 | round=R2 | digest={st.compute_anchor_digest('ud', 'verify-v1', 2)}"
+            _write_lf(v / "r2-agent-a.md", f"{anc}\nA-01 高 PENDING_B\nB-01 高 PENDING_B\n")
+            # 仅 待拍板 + 暂缓（无 采纳）-> 独立 USER_DECIDE，禁止自动派单修复
+            _write_lf(
+                v / "r2-agent-b.md",
+                f"{anc}\n全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| A-01 | 同意 | scripts/audit_state.py:100 核实 | 待拍板 |\n"
+                "| B-01 | 同意 | scripts/audit_state.py:200 核实 | 暂缓 |\n",
+            )
+            s = st.inspect_exchange_status(v)
+            self.assertEqual(s["decision"], "USER_DECIDE", s)
+            self.assertEqual(s["recommendation"], "USER_DECIDE", s)
+            self.assertFalse(s["b_analysis"]["verify_passed"], s)
+
+    # ---- F-05：--max-rounds 2 在 R2 未收敛即熔断 ----
+    def test_f05_max_rounds_2_trips_user_decide_at_r2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "design"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`mr2`\n")
+            for r in (1, 2):
+                anc_r = f"[ID-ANCHOR] task=mr2 | stage=design | round=R{r} | digest={st.compute_anchor_digest('mr2', 'design', r)}"
+                prefix = f"{anc_r}\n" if r >= 2 else ""
+                _write_lf(ex / f"r{r}-agent-a.md", f"{prefix}A-01 高 DISPUTED\n")
+                _write_lf(ex / f"r{r}-agent-b.md", f"{prefix}盲审自证\n仍有 1 项实质纷争\n- A-01: 源码反驳\n")
+            # 默认 max_rounds=3：R2 未收敛不熔断（继续对抗）
+            s_default = st.inspect_exchange_status(ex)
+            self.assertFalse(s_default["b_analysis"]["circuit_breaker_triggered"], s_default)
+            self.assertNotEqual(s_default["decision"], "USER_DECIDE", s_default)
+            # --max-rounds 2：R2 未收敛即触发 USER_DECIDE 熔断（兼容旧字段 r3_circuit_breaker）
+            s_capped = st.inspect_exchange_status(ex, max_rounds=2)
+            self.assertTrue(s_capped["b_analysis"]["circuit_breaker_triggered"], s_capped)
+            self.assertTrue(s_capped["b_analysis"]["r3_circuit_breaker"], s_capped)
+            self.assertEqual(s_capped["decision"], "USER_DECIDE", s_capped)
+            self.assertEqual(s_capped["recommendation"], "USER_DECIDE", s_capped)
+
+    def test_f05_max_rounds_cli_status_and_check_round(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "design"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`mrc`\n")
+            for r in (1, 2):
+                anc_r = f"[ID-ANCHOR] task=mrc | stage=design | round=R{r} | digest={st.compute_anchor_digest('mrc', 'design', r)}"
+                prefix = f"{anc_r}\n" if r >= 2 else ""
+                _write_lf(ex / f"r{r}-agent-a.md", f"{prefix}A-01 高 DISPUTED\n")
+                _write_lf(ex / f"r{r}-agent-b.md", f"{prefix}盲审自证\n仍有 1 项实质纷争\n- A-01: 源码反驳\n")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = st.main(["status", str(ex), "--max-rounds", "2"])
+            data = json.loads(out.getvalue())
+            self.assertTrue(data["b_analysis"]["circuit_breaker_triggered"], data)
+            self.assertEqual(data["decision"], "USER_DECIDE", data)
+            out2, err2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                rc2 = st.main(["check-round", str(ex), "--max-rounds", "2"])
+            payload = json.loads(out2.getvalue())
+            self.assertTrue(payload["status"]["b_analysis"]["circuit_breaker_triggered"], payload)
+            self.assertEqual(payload["status"]["decision"], "USER_DECIDE", payload)
+
+    # ---- F-06：prefs show/set/reset 全离线单测 ----
+    def test_f06_prefs_show_readonly_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            prefs = td_p / "user.json"
+            old_env = os.environ.get(st.ENV_EXCHANGE_ROOT)
+            old_mode = os.environ.get("RED_BLUE_AUDIT_MODE")
+            try:
+                with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                    # 无文件：show 只读、不写盘
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = st.main(["prefs", "show"])
+                    self.assertEqual(rc, 0)
+                    data = json.loads(out.getvalue())
+                    self.assertFalse(data["file_exists"])
+                    self.assertFalse(prefs.exists(), "prefs show must never write")
+                    self.assertEqual(data["effective"]["default_mode"], "ask")
+                    # 环境变量覆写来源
+                    os.environ["RED_BLUE_AUDIT_MODE"] = "auto"
+                    os.environ[st.ENV_EXCHANGE_ROOT] = str(td_p)
+                    out2, err2 = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                        rc2 = st.main(["prefs", "show"])
+                    data2 = json.loads(out2.getvalue())
+                    self.assertEqual(data2["effective"]["default_mode"], "auto")
+                    self.assertEqual(data2["effective"]["default_mode_source"], "env:RED_BLUE_AUDIT_MODE")
+                    self.assertEqual(data2["env_overrides"]["RED_BLUE_AUDIT_MODE"], "auto")
+                    self.assertEqual(data2["env_overrides"][st.ENV_EXCHANGE_ROOT], str(td_p))
+                    self.assertFalse(prefs.exists())
+            finally:
+                if old_env is None:
+                    os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+                else:
+                    os.environ[st.ENV_EXCHANGE_ROOT] = old_env
+                if old_mode is None:
+                    os.environ.pop("RED_BLUE_AUDIT_MODE", None)
+                else:
+                    os.environ["RED_BLUE_AUDIT_MODE"] = old_mode
+
+    def test_f06_prefs_set_atomic_single_key_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = pathlib.Path(td) / "user.json"
+            _write_lf(prefs, json.dumps({"default_mode": "auto", "exchange_root": "F:/keep"}, ensure_ascii=False))
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                # 单键更新，保留其他已有键
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main(["prefs", "set", "default_mode", "semi"])
+                self.assertEqual(rc, 0)
+                data = json.loads(prefs.read_text(encoding="utf-8"))
+                self.assertEqual(data["default_mode"], "semi")
+                self.assertEqual(data["exchange_root"], "F:/keep", "other keys must be preserved")
+                # 嵌套键
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc2 = st.main(["prefs", "set", "reviewer_b.tool", "codexBridge"])
+                self.assertEqual(rc2, 0)
+                data2 = json.loads(prefs.read_text(encoding="utf-8"))
+                self.assertEqual(data2["reviewer_b"]["tool"], "codexBridge")
+                self.assertEqual(data2["default_mode"], "semi")
+                # 非法值拒收
+                out3, err3 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+                    rc3 = st.main(["prefs", "set", "default_mode", "ultra"])
+                self.assertEqual(rc3, 2)
+                self.assertIn("default_mode must be", err3.getvalue())
+                # 未知键拒收
+                out4, err4 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out4), contextlib.redirect_stderr(err4):
+                    rc4 = st.main(["prefs", "set", "bogus.key", "x"])
+                self.assertEqual(rc4, 2)
+
+    def test_f06_prefs_corrupt_json_refuses_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = pathlib.Path(td) / "user.json"
+            _write_lf(prefs, "{ this is not valid json ")
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                # set 拒绝静默覆盖损坏文件
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main(["prefs", "set", "default_mode", "auto"])
+                self.assertEqual(rc, 2)
+                self.assertIn("Refusing to overwrite corrupt", err.getvalue())
+                self.assertEqual(prefs.read_text(encoding="utf-8"), "{ this is not valid json ")
+                # show 清晰返回错误、不静默重建
+                out2, err2 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                    rc2 = st.main(["prefs", "show"])
+                self.assertEqual(rc2, 2)
+                data = json.loads(out2.getvalue())
+                self.assertTrue(data["corrupt"])
+                self.assertIsNone(data["saved"])
+
+    def test_f06_prefs_reset_only_skill_prefs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = pathlib.Path(td) / "user.json"
+            _write_lf(prefs, json.dumps({"default_mode": "auto"}, ensure_ascii=False))
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main(["prefs", "reset"])
+                self.assertEqual(rc, 0)
+                data = json.loads(out.getvalue())
+                self.assertTrue(data["removed"])
+                self.assertFalse(prefs.exists())
+                # 幂等：再次 reset 不报错
+                out2, err2 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                    rc2 = st.main(["prefs", "reset"])
+                self.assertEqual(rc2, 0)
+                self.assertFalse(json.loads(out2.getvalue())["removed"])
+
+    # ---- F-08：init-info --write-dir 独占写入 ----
+    def test_f08_init_info_write_dir_exclusive_and_repo_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            proj = td_p / "proj"
+            proj.mkdir()
+            _write_lf(proj / "a.txt", "x\n")
+            wd = td_p / "exchange-out"
+            old_env = os.environ.get(st.ENV_EXCHANGE_ROOT)
+            try:
+                os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+                with mock.patch.object(st, "USER_PREFS_PATH", td_p / "absent-user.json"):
+                    # 正常独占写入
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = st.main(["init-info", "--target", str(proj), "--project", "demo", "--task", "opt", "--write-dir", str(wd)])
+                    self.assertEqual(rc, 0, err.getvalue())
+                    data = json.loads(out.getvalue())
+                    self.assertEqual(data["exchange_dir"], str(wd.resolve()))
+                    self.assertIn("baseline_summary", data)
+                    self.assertTrue((wd / "baseline.json").is_file())
+                    self.assertNotIn("baseline", data, "compact output must not echo full baseline")
+                    # 独占防覆盖：baseline.json 已存在 -> 报错拒静默覆盖
+                    out2, err2 = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                        rc2 = st.main(["init-info", "--target", str(proj), "--project", "demo", "--task", "opt", "--write-dir", str(wd)])
+                    self.assertEqual(rc2, 2)
+                    self.assertIn("refusing to overwrite", err2.getvalue())
+                    # 仓内路径拒绝
+                    inside = proj / "inside-exchange"
+                    out3, err3 = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+                        rc3 = st.main(["init-info", "--target", str(proj), "--project", "demo", "--task", "opt", "--write-dir", str(inside)])
+                    self.assertEqual(rc3, 2)
+                    self.assertIn("outside the target project", err3.getvalue())
+            finally:
+                if old_env is not None:
+                    os.environ[st.ENV_EXCHANGE_ROOT] = old_env
+
+    def test_f08_init_info_without_write_dir_keeps_full_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            proj = td_p / "proj"
+            proj.mkdir()
+            _write_lf(proj / "a.txt", "x\n")
+            old_env = os.environ.get(st.ENV_EXCHANGE_ROOT)
+            try:
+                os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+                with mock.patch.object(st, "USER_PREFS_PATH", td_p / "absent-user.json"):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = st.main(["init-info", "--target", str(proj), "--project", "demo", "--task", "opt"])
+                    self.assertEqual(rc, 0)
+                    data = json.loads(out.getvalue())
+                    # 未传 --write-dir：维持原全量输出（含 baseline 与 slugs）
+                    self.assertIn("baseline", data)
+                    self.assertIn("slugs", data)
+                    self.assertIn("baseline_summary", data)
+            finally:
+                if old_env is not None:
+                    os.environ[st.ENV_EXCHANGE_ROOT] = old_env
+
+    def test_write_dir_nested_auto_mkdir_atomic_json_and_compact_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            proj = td_p / "proj"
+            proj.mkdir()
+            _write_lf(proj / "a.txt", "hello\n")
+            _write_lf(proj / "sub.py", "print('ok')\n")
+            wd = td_p / "nested" / "level2" / "exchange-out"
+            self.assertFalse(wd.parent.parent.exists())
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = st.main([
+                    "init-info",
+                    "--target", str(proj),
+                    "--project", "Demo App",
+                    "--task", "Cache Opt",
+                    "--write-dir", str(wd),
+                ])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertTrue(wd.is_dir())
+            data = json.loads(out.getvalue())
+            self.assertEqual(
+                set(data.keys()),
+                {"exchange_dir", "slugs", "baseline_summary", "baseline_file"},
+                data,
+            )
+            self.assertNotIn("baseline", data)
+            self.assertNotIn("files", data)
+            self.assertEqual(data["exchange_dir"], str(wd.resolve()))
+            self.assertEqual(
+                data["slugs"],
+                {"project_slug": "Demo-App", "task_slug": "Cache-Opt", "combined": "Demo-App-Cache-Opt"},
+            )
+            baseline_path = wd.resolve() / "baseline.json"
+            self.assertEqual(data["baseline_file"], str(baseline_path))
+            self.assertEqual([p.name for p in wd.iterdir()], ["baseline.json"])
+            raw = baseline_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "baseline.json must have no UTF-8 BOM")
+            self.assertNotIn(b"\r", raw, "baseline.json must use strict LF")
+            self.assertIn(b"\n", raw)
+            saved = json.loads(raw.decode("utf-8"))
+            self.assertTrue(saved["usable_for_diff"])
+            self.assertIn("a.txt", saved["files"])
+            self.assertIn("sub.py", saved["files"])
+            self.assertEqual(data["baseline_summary"]["file_count"], len(saved["files"]))
+            # 验证落盘的 baseline.json 可直接被 diff-baseline 消费
+            out_diff, err_diff = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_diff), contextlib.redirect_stderr(err_diff):
+                rc_diff = st.main(["diff-baseline", str(proj), str(baseline_path)])
+            self.assertEqual(rc_diff, 0, err_diff.getvalue())
+            self.assertFalse(json.loads(out_diff.getvalue())["drifted"])
+
+    def test_write_dir_atomic_race_no_overwrite_and_tmp_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            proj = td_p / "proj"
+            proj.mkdir()
+            _write_lf(proj / "a.txt", "x\n")
+
+            # 场景 A：TOCTOU 竞态下另一进程抢先创建 baseline.json -> 拒覆盖且无临时文件残留
+            wd_race = td_p / "race-out"
+            real_link = st.os.link
+            sentinel_text = '{"sentinel": true}\n'
+
+            def racing_link(src, dst, *a, **kw):
+                _write_lf(pathlib.Path(dst), sentinel_text)
+                return real_link(src, dst, *a, **kw)
+
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(st.os, "link", side_effect=racing_link):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main([
+                        "init-info", "--target", str(proj),
+                        "--project", "demo", "--task", "race",
+                        "--write-dir", str(wd_race),
+                    ])
+            self.assertEqual(rc, 2)
+            self.assertIn("refusing to overwrite", err.getvalue())
+            self.assertEqual((wd_race / "baseline.json").read_text(encoding="utf-8"), sentinel_text)
+            self.assertEqual([p.name for p in wd_race.iterdir()], ["baseline.json"])
+
+            # 场景 B：硬链接不支持时退回 O_CREAT|O_EXCL ("x") 成功写入且无临时文件残留
+            wd_fallback = td_p / "fallback-out"
+            out_fb, err_fb = io.StringIO(), io.StringIO()
+            with mock.patch.object(st.os, "link", side_effect=OSError(errno.ENOTSUP, "no hardlink")):
+                with contextlib.redirect_stdout(out_fb), contextlib.redirect_stderr(err_fb):
+                    rc_fb = st.main([
+                        "init-info", "--target", str(proj),
+                        "--project", "demo", "--task", "fb",
+                        "--write-dir", str(wd_fallback),
+                    ])
+            self.assertEqual(rc_fb, 0, err_fb.getvalue())
+            self.assertEqual([p.name for p in wd_fallback.iterdir()], ["baseline.json"])
+            self.assertIn("a.txt", json.loads((wd_fallback / "baseline.json").read_text(encoding="utf-8"))["files"])
+
+            # 场景 C：发布阶段彻底失败 -> 返回 2 且清理临时文件不留垃圾
+            wd_err = td_p / "err-out"
+            real_open = pathlib.Path.open
+
+            def failing_x_open(self_p, mode="r", *a, **kw):
+                if self_p.name == "baseline.json" and "x" in mode:
+                    raise OSError(errno.EIO, "disk write error")
+                return real_open(self_p, mode, *a, **kw)
+
+            out_err, err_err = io.StringIO(), io.StringIO()
+            with mock.patch.object(st.os, "link", side_effect=OSError(errno.ENOTSUP, "no hardlink")):
+                with mock.patch.object(pathlib.Path, "open", failing_x_open):
+                    with contextlib.redirect_stdout(out_err), contextlib.redirect_stderr(err_err):
+                        rc_err = st.main([
+                            "init-info", "--target", str(proj),
+                            "--project", "demo", "--task", "fail",
+                            "--write-dir", str(wd_err),
+                        ])
+            self.assertEqual(rc_err, 2)
+            self.assertIn("Unable to write baseline.json", err_err.getvalue())
+            self.assertEqual(list(wd_err.iterdir()), [])
+
+    # ---- F-09：[REVIEW-INCOMPLETE] 禁止快速结案 ----
+    def test_f09_review_incomplete_blocks_fast_close(self) -> None:
+        # A 含 [REVIEW-INCOMPLETE] -> R1_INCOMPLETE_REVIEW（即使 0 编号）
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "[REVIEW-INCOMPLETE] 本轮未覆盖全部模块\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：零发现。\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_INCOMPLETE_REVIEW", s)
+            self.assertEqual(s["recommendation"], "R1_INCOMPLETE_REVIEW", s)
+        # B 缺失盲审自证 -> R1_INCOMPLETE_REVIEW
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "本轮独立审查 0 项问题。\n")
+            _write_lf(ex / "r1-agent-b.md", "零发现。\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_INCOMPLETE_REVIEW", s)
+        # 真实双端完整 0 发现 -> 兼容返回 R1_FAST_CLOSE_ELIGIBLE
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "本轮独立审查 0 项问题。\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：零发现。\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_FAST_CLOSE_ELIGIBLE", s)
+
+    # ---- F-10：单窗口模式状态机 ----
+    def test_f10_single_window_mode_skips_b_requirement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **审查端数**：1\n- **任务标识（Slug）**：`sw`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "final-plan.md", "A-01 已落地\n")
+            led = st.check_ledger(ex)
+            self.assertTrue(led["single_agent"], led)
+            self.assertNotIn("r1-agent-b.md", led["missing_r1"], led)
+            self.assertTrue(led["ok"], led)
+            # 仍严禁缺 A
+            ex2 = pathlib.Path(td) / "ex2"
+            ex2.mkdir()
+            _write_lf(ex2 / "00-task.md", "# task\n- **审查端数**：1\n")
+            _write_lf(ex2 / "final-plan.md", "A-01 已落地\n")
+            led2 = st.check_ledger(ex2)
+            self.assertFalse(led2["ok"], led2)
+            self.assertIn("r1-agent-a.md", led2["missing_r1"], led2)
+            # inspect 返回 single_agent 且无 B 缺口异常
+            s = st.inspect_exchange_status(ex)
+            self.assertTrue(s["single_agent"], s)
+            self.assertFalse(any("missing agent reports" in a for a in s["anomalies"]), s["anomalies"])
+
+    def test_f10_dual_mode_still_requires_b(self) -> None:
+        # 无单窗口标记 -> 仍要求 r1-agent-b.md（防冒充双端盲审）
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "final-plan.md", "A-01 已落地\n")
+            led = st.check_ledger(ex)
+            self.assertFalse(led["single_agent"], led)
+            self.assertFalse(led["ok"], led)
+            self.assertIn("r1-agent-b.md", led["missing_r1"], led)
+
+    # ---- F-11：is_verify_dir 仅认目录名/顶部元数据 + pending_impl 恢复 ----
+    def test_f11_verify_hint_in_goal_body_not_verify_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "design-task"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "# task\n- **任务标识（Slug）**：`vh`\n## 本次审查目标\n\n> 修复正文中提及 verify-v1 与改后复验轮次的误判问题\n",
+            )
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertFalse(s["is_verify_dir"], s)
+
+    def test_f11_find_active_includes_pending_impl_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            root = td_p / "exchange_root"
+            root.mkdir()
+            target = td_p / "my_target"
+            target.mkdir()
+            # 旧任务：有 final-plan.md 且无 stage 标记 -> 跳过（兼容）
+            done = root / "2026-12-12-done"
+            done.mkdir()
+            _write_lf(done / "00-task.md", f"- **目标项目绝对路径**：`{target}`\n")
+            _write_lf(done / "final-plan.md", "# done\n")
+            # 待续任务：stage: pending_impl + final-plan.md（设计期已定稿，实施待恢复）
+            pending = root / "2026-12-13-pending"
+            pending.mkdir()
+            _write_lf(
+                pending / "00-task.md",
+                f"- **目标项目绝对路径**：`{target}`\n- **stage**：pending_impl\n",
+            )
+            _write_lf(pending / "final-plan.md", "# design done\n")
+            found = st.find_active_exchange_dirs(root, target)
+            self.assertIn(pending, found, found)
+            self.assertNotIn(done, found, found)
+            # 已结案：pending_impl 但 verify-v1/final-plan.md 存在 -> 不再纳入
+            closed = root / "2026-12-14-closed"
+            closed.mkdir()
+            _write_lf(
+                closed / "00-task.md",
+                f"- **目标项目绝对路径**：`{target}`\n- **stage**：pending_impl\n",
+            )
+            _write_lf(closed / "final-plan.md", "# design done\n")
+            v1 = closed / "verify-v1"
+            v1.mkdir()
+            _write_lf(v1 / "final-plan.md", "# verify done\n")
+            found2 = st.find_active_exchange_dirs(root, target)
+            self.assertNotIn(closed, found2, found2)
+
+    # ---- F-12：DEFAULT_EXCHANGE_ROOT 跨机防误建 ----
+    def test_f12_default_root_skipped_when_missing(self) -> None:
+        real_gate = st._is_windows
+        real_default = st.DEFAULT_EXCHANGE_ROOT
+        old_env = os.environ.get(st.ENV_EXCHANGE_ROOT)
+        try:
+            st._is_windows = lambda: True
+            os.environ.pop(st.ENV_EXCHANGE_ROOT, None)
+            with tempfile.TemporaryDirectory() as td:
+                missing = pathlib.Path(td) / "no-such-dir" / "deep"
+                with mock.patch.object(st, "DEFAULT_EXCHANGE_ROOT", missing):
+                    with mock.patch.object(st, "USER_PREFS_PATH", pathlib.Path(td) / "absent.json"):
+                        root, src, _ = st.resolve_exchange_root()
+                        self.assertNotEqual(src, "default", src)
+                        self.assertNotEqual(root, missing, root)
+                        self.assertFalse(missing.exists(), "must never auto-create the default root")
+        finally:
+            st._is_windows = real_gate
+            st.DEFAULT_EXCHANGE_ROOT = real_default
+            if old_env is not None:
+                os.environ[st.ENV_EXCHANGE_ROOT] = old_env
+
+
+class TestV1FixRegressionGates(unittest.TestCase):
+    """V1-FIX-01..04 regression gates (B-01..B-04 audit findings)."""
+
+    # ---- V1-FIX-01（B-01）：普通异议表不得替代/污染处置表 ----
+    def test_v1_fix_01_dissent_table_cannot_replace_or_pollute_disposition(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "# task\n- **任务标识（Slug）**：`v1f01`\n## 本次审查目标\n\n> 审查\n",
+            )
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证\nB-01\n")
+            # 仅异议表：无处置列 -> 不得被当作处置表扫描
+            _write_lf(
+                ex / "final-plan.md",
+                "# 终稿\n"
+                "| 编号 | A 建议 | B 建议 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 采纳 | 驳回 |\n",
+            )
+            led = st.check_ledger(ex)
+            self.assertFalse(led["ok"], led)
+            self.assertEqual(led["status"], "MISSING_DISPOSITION_TABLE", led)
+            self.assertTrue(led["missing_disposition_table"], led)
+            # 正式处置表（暂缓）+ 同一异议表并存：异议表仍不得污染
+            _write_lf(
+                ex / "final-plan.md",
+                "# 终稿\n"
+                "| 历史 ID | 实际处置 | 依据 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 暂缓 | 用户拍板暂缓 |\n"
+                "| B-01 | 暂缓 | 用户拍板暂缓 |\n"
+                "\n"
+                "| 编号 | A 建议 | B 建议 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 采纳 | 驳回 |\n",
+            )
+            led2 = st.check_ledger(ex)
+            self.assertTrue(led2["ok"], led2)
+            self.assertEqual(led2["status"], "OK", led2)
+            fp = st.parse_final_plan_dispositions(
+                (ex / "final-plan.md").read_text(encoding="utf-8"), strict_header=True
+            )
+            self.assertEqual(fp["dispositions"], {"A-1": "DEFER", "B-1": "DEFER"}, fp)
+            self.assertEqual(fp["conflicting_ids"], [], fp)
+
+    # ---- V1-FIX-02（B-02）：R1 不完整即使有发现也阻断，且下游联动 ----
+    def test_v1_fix_02_incomplete_r1_blocked_with_findings_and_downstream(self) -> None:
+        # A) 旧协议：A 有发现 + B 含 [REVIEW-INCOMPLETE] -> R1_INCOMPLETE_REVIEW
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **任务标识（Slug）**：`v1f02`\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01 高危边界缺陷\n")
+            _write_lf(ex / "r1-agent-b.md", "[REVIEW-INCOMPLETE] 本轮未覆盖全部模块\n盲审自证\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_INCOMPLETE_REVIEW", s)
+            self.assertEqual(s["recommendation"], "R1_INCOMPLETE_REVIEW", s)
+            self.assertTrue(s["b_analysis"]["r1_review_incomplete"], s)
+            # 补写收敛 R2 后：状态机出 anomaly 阻断；再补终稿后账本 INCOMPLETE_R1 / ok=False
+            anc2 = f"[ID-ANCHOR] task=v1f02 | stage=design | round=R2 | digest={st.compute_anchor_digest('v1f02', 'design', 2)}"
+            _write_lf(ex / "r2-agent-a.md", f"{anc2}\nA-01 高危 FROZEN\n")
+            _write_lf(ex / "r2-agent-b.md", f"{anc2}\n全面达成一致（零剩余纷争）\n- A-01: 同意\n")
+            s2 = st.inspect_exchange_status(ex)
+            self.assertTrue(
+                any("R1 review incomplete" in a for a in s2["anomalies"]), s2["anomalies"]
+            )
+            self.assertEqual(s2["decision"], "RESOLVE_ANOMALIES_FIRST", s2)
+            self.assertNotEqual(s2["decision"], "READY_FOR_FINAL", s2)
+            _write_lf(ex / "final-plan.md", "# 终稿\nA-01 已落地并核销\n")
+            led = st.check_ledger(ex)
+            self.assertFalse(led["ok"], led)
+            self.assertEqual(led["status"], "INCOMPLETE_R1", led)
+            self.assertEqual(led["incomplete_r1"], ["r1-agent-b.md"], led)
+        # B) 新协议：B 的 R1 缺盲审自证（A 有发现）同样阻断
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "# task\n- **任务标识（Slug）**：`v1f02b`\n## 本次审查目标\n\n> 审查\n",
+            )
+            _write_lf(ex / "r1-agent-a.md", "A-01 高危边界缺陷\n")
+            _write_lf(ex / "r1-agent-b.md", "零发现，无异议。\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_INCOMPLETE_REVIEW", s)
+            self.assertEqual(s["recommendation"], "R1_INCOMPLETE_REVIEW", s)
+            _write_lf(
+                ex / "final-plan.md",
+                "# 终稿\n"
+                "| 历史 ID | 实际处置 | 依据 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 暂缓 | 用户拍板暂缓 |\n",
+            )
+            led = st.check_ledger(ex)
+            self.assertFalse(led["ok"], led)
+            self.assertEqual(led["status"], "INCOMPLETE_R1", led)
+            self.assertEqual(led["incomplete_r1"], ["r1-agent-b.md"], led)
+
+    # ---- V1-FIX-03（B-03）：单窗口终稿前不得 WAIT_B ----
+    def test_v1_fix_03_single_agent_ready_before_final_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n- **审查端数**：1\n- **任务标识（Slug）**：`sw3`\n")
+            # A 有发现 -> READY_FOR_FINAL（绝不 WAIT_B）
+            _write_lf(ex / "r1-agent-a.md", "A-01 高危边界缺陷\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertTrue(s["single_agent"], s)
+            self.assertEqual(s["decision"], "READY_FOR_FINAL", s)
+            self.assertEqual(s["recommendation"], "BRANCH_B_READY_FOR_FINAL_PLAN", s)
+            self.assertNotEqual(s["decision"], "WAIT_B", s)
+            # A 零发现 -> 同样 READY_FOR_FINAL
+            _write_lf(ex / "r1-agent-a.md", "零发现，无异议。\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "READY_FOR_FINAL", s)
+            self.assertNotEqual(s["decision"], "WAIT_B", s)
+            # A 含 [REVIEW-INCOMPLETE] -> R1_INCOMPLETE_REVIEW
+            _write_lf(ex / "r1-agent-a.md", "[REVIEW-INCOMPLETE] 本轮未覆盖全部模块\nA-01\n")
+            s = st.inspect_exchange_status(ex)
+            self.assertEqual(s["decision"], "R1_INCOMPLETE_REVIEW", s)
+            self.assertEqual(s["recommendation"], "R1_INCOMPLETE_REVIEW", s)
+            self.assertNotEqual(s["decision"], "WAIT_B", s)
+
+    # ---- V1-FIX-04（B-04）：显式审查端数 2 免疫“单窗口”字样 ----
+    def test_v1_fix_04_explicit_dual_reviewer_immune_to_single_window_text(self) -> None:
+        dual_task = (
+            "# task\n"
+            "- protocol: v2\n"
+            "- **审查端数**：2\n"
+            "- **任务标识（Slug）**：`单窗口体验优化`\n"
+            "## 本次审查目标\n"
+            "\n"
+            "> 审查范围：单窗口模式交互\n"
+        )
+        self.assertFalse(st._is_single_agent_task(dual_task))
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", dual_task)
+            _write_lf(ex / "r1-agent-a.md", "A-01\n")
+            led = st.check_ledger(ex)
+            self.assertFalse(led["single_agent"], led)
+            self.assertFalse(led["ok"], led)
+            self.assertEqual(led["status"], "MISSING_R1", led)
+            self.assertIn("r1-agent-b.md", led["missing_r1"], led)
+        # 无端数字段：审查范围含“单窗口”字样仍 False
+        self.assertFalse(
+            st._is_single_agent_task("# task\n- **审查范围**：单窗口模式交互\n")
+        )
+        # 显式运行模式行才 True
+        self.assertTrue(st._is_single_agent_task("# task\n- 运行模式：单窗口\n"))
+        self.assertTrue(st._is_single_agent_task("# task\n单窗口（single-agent）\n"))
 
 
 if __name__ == "__main__":
