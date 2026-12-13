@@ -2422,8 +2422,25 @@ def check_ledger(
 # F-06: external preference (prefs) deterministic subcommand helpers.
 ENV_EXCHANGE_MODE = "RED_BLUE_AUDIT_MODE"
 _PREFS_MODE_ENUM = frozenset({"ask", "auto", "semi", "manual", "single"})
+_PREFS_REVIEWER_A_TOOLS = frozenset({
+    "current_window",
+    "subagent",
+    "codexBridge",
+    "opencodeHeadlessBridge",
+    "opencodeBridge",
+    "cli",
+})
 _PREFS_REVIEWER_B_TOOLS = frozenset({"codexBridge", "opencodeHeadlessBridge", "opencodeBridge", "cli", "manual"})
-_PREFS_EXECUTOR_TOOLS = frozenset({"opencodeHeadlessBridge", "opencodeBridge", "main_window", "self_subagent", "current_window"})
+_PREFS_EXECUTOR_TOOLS = frozenset({
+    "opencodeHeadlessBridge",
+    "opencodeBridge",
+    "codexBridge",
+    "cli",
+    "main_window",
+    "self_subagent",
+    "current_window",
+    "manual",
+})
 _PREFS_EFFORT_ENUM = frozenset({"xhigh", "high", "medium", "low", ""})
 
 
@@ -2452,17 +2469,46 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
         return (lambda v: v in _PREFS_MODE_ENUM, "default_mode must be one of: ask, auto, semi, manual, single")
     if key == "exchange_root":
         return (lambda v: bool(v.strip()) and "\x00" not in v, "exchange_root must be a non-empty path string")
+    if key == "reviewer_a.tool":
+        return (
+            lambda v: v in _PREFS_REVIEWER_A_TOOLS,
+            "reviewer_a.tool must be one of: current_window, subagent, codexBridge, opencodeHeadlessBridge, opencodeBridge, cli",
+        )
+    if key == "reviewer_a.model":
+        return (lambda v: "\x00" not in v, "reviewer_a.model must be a string (empty to clear)")
     if key == "reviewer_b.tool":
         return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
     if key == "reviewer_b.model":
         return (lambda v: "\x00" not in v, "reviewer_b.model must be a string (empty to clear)")
-    if key in ("reviewer_b.r1_effort", "reviewer_b.r2_effort", "executor.variant"):
+    if key in ("reviewer_a.effort", "reviewer_b.r1_effort", "reviewer_b.r2_effort", "executor.variant"):
         return (lambda v: v in _PREFS_EFFORT_ENUM, "effort/variant must be one of: xhigh, high, medium, low, or empty (clear)")
     if key == "executor.tool":
-        return (lambda v: v in _PREFS_EXECUTOR_TOOLS, "executor.tool must be one of: opencodeHeadlessBridge, opencodeBridge, main_window, self_subagent, current_window")
+        return (
+            lambda v: v in _PREFS_EXECUTOR_TOOLS,
+            "executor.tool must be one of: opencodeHeadlessBridge, opencodeBridge, codexBridge, cli, main_window, self_subagent, current_window, manual",
+        )
     if key == "executor.model":
         return (lambda v: "\x00" not in v, "executor.model must be a string (empty to clear)")
     return None
+
+
+def _resolve_role_pref(
+    data: Optional[dict[str, Any]],
+    section: str,
+    field: str,
+    default: str,
+    *,
+    allowed: Optional[frozenset[str]] = None,
+) -> tuple[str, str]:
+    """Read a nested role preference with safe fallback to default on missing/empty."""
+    if isinstance(data, dict):
+        sec = data.get(section)
+        if isinstance(sec, dict):
+            val = sec.get(field)
+            if isinstance(val, str) and val != "":
+                if allowed is None or val in allowed:
+                    return val, f"user-pref:{section}.{field}"
+    return default, "default"
 
 
 def _cmd_prefs_show() -> int:
@@ -2478,6 +2524,30 @@ def _cmd_prefs_show() -> int:
     else:
         eff_mode, mode_src = "ask", "default"
     eff_root_path, eff_root_src, _root_warns = resolve_exchange_root()
+    ra_tool, ra_tool_src = _resolve_role_pref(
+        data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
+    )
+    ra_model, ra_model_src = _resolve_role_pref(data, "reviewer_a", "model", "")
+    ra_effort, ra_effort_src = _resolve_role_pref(
+        data, "reviewer_a", "effort", "", allowed=_PREFS_EFFORT_ENUM
+    )
+    rb_tool, rb_tool_src = _resolve_role_pref(
+        data, "reviewer_b", "tool", "", allowed=_PREFS_REVIEWER_B_TOOLS
+    )
+    rb_model, rb_model_src = _resolve_role_pref(data, "reviewer_b", "model", "")
+    rb_r1, rb_r1_src = _resolve_role_pref(
+        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_EFFORT_ENUM
+    )
+    rb_r2, rb_r2_src = _resolve_role_pref(
+        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_EFFORT_ENUM
+    )
+    ex_tool, ex_tool_src = _resolve_role_pref(
+        data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
+    )
+    ex_model, ex_model_src = _resolve_role_pref(data, "executor", "model", "")
+    ex_variant, ex_variant_src = _resolve_role_pref(
+        data, "executor", "variant", "", allowed=_PREFS_EFFORT_ENUM
+    )
     out = {
         "prefs_path": str(USER_PREFS_PATH),
         "file_exists": USER_PREFS_PATH.is_file(),
@@ -2493,6 +2563,32 @@ def _cmd_prefs_show() -> int:
             "default_mode_source": mode_src,
             "exchange_root": str(eff_root_path),
             "exchange_root_source": eff_root_src,
+            "reviewer_a": {
+                "tool": ra_tool,
+                "tool_source": ra_tool_src,
+                "model": ra_model,
+                "model_source": ra_model_src,
+                "effort": ra_effort,
+                "effort_source": ra_effort_src,
+            },
+            "reviewer_b": {
+                "tool": rb_tool,
+                "tool_source": rb_tool_src,
+                "model": rb_model,
+                "model_source": rb_model_src,
+                "r1_effort": rb_r1,
+                "r1_effort_source": rb_r1_src,
+                "r2_effort": rb_r2,
+                "r2_effort_source": rb_r2_src,
+            },
+            "executor": {
+                "tool": ex_tool,
+                "tool_source": ex_tool_src,
+                "model": ex_model,
+                "model_source": ex_model_src,
+                "variant": ex_variant,
+                "variant_source": ex_variant_src,
+            },
         },
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))

@@ -16,11 +16,12 @@ description: >-
 
 ## 按需分片路由（严禁无条件整读无关分片）
 
-- 首次启动 / 快捷口令（`菜单 / 配置 / 修改配置 / 配置引导 / 重新检测 / 帮助 / codex账号`）→ **仅按节读取** [`references/ux-menu-and-config.md`](./references/ux-menu-and-config.md) 的 `2.1–2.7`（跳过 `2.8` 节完整战况卡示例）
+- 首次启动 / 快捷口令（`菜单 / 搭配向导 / 新手引导 / 配置 / 修改配置 / 配置引导 / 重新检测 / 帮助 / codex账号`）→ **仅按节读取** [`references/ux-menu-and-config.md`](./references/ux-menu-and-config.md) 的 `2.1–2.7`（跳过 `2.8` 节完整战况卡示例）
 - 阶段 1–3 模板（`00-task.md`、R1/R2 提示词、签收表、`final-plan.md`）→ [`references/templates-debate.md`](./references/templates-debate.md)
-- MCP 通道（模式 1 / 2）：正交视角、分层推理、心跳、无头写码与降级红线 → [`references/channel-mcp.md`](./references/channel-mcp.md)
+- MCP 通道（模式 1 / 2）：正交视角、三角色自由搭配、分层推理、心跳、无头/Codex 写码与降级红线 → [`references/channel-mcp.md`](./references/channel-mcp.md)
 - 手动（模式 3）/ 半自动（模式 2）/ 模式 4 转主窗（实施/修正/拍板与盲验模板）→ [`references/templates-manual-handoff.md`](./references/templates-manual-handoff.md)
 - 仅显式要求本机异构 CLI（Codex / Claude）隔离只读中继 → [`references/channel-cli.md`](./references/channel-cli.md)
+- 可选宿主 `SessionStart` 新手引导钩子接入 → [`references/onboarding-hook.md`](./references/onboarding-hook.md)
 
 ---
 
@@ -50,7 +51,7 @@ description: >-
 ## 二、操作红线（不可豁免）
 
 1. **仓外基线建单**：`<TARGET_PROJECT>` → `audit_state.py init-info --write-dir "<EXCHANGE_DIR>"` 直写 `baseline.json`，仅收紧凑摘要（保留 `resolve-root`/`slug`/`baseline` 兼容）。`<EXCHANGE_ROOT>` 优先级：`RED_BLUE_AUDIT_ROOT` → 偏好/默认仓外根 → Git 父 `audit-exchange/` → 非 Git 父 → `~/.gemini/audit-exchange/`；目录名 `<YYYY-MM-DD>-<project-slug>-<task-slug>`。`usable_for_diff=false` 时首轮前披露边界（「只审不改」可续，「准备实施」先缩范围或确认策略）。
-2. **外置偏好与三角色**：仅读写 `~/.gemini/red-blue-audit.user.json`（禁写技能/目标项目；零个人路径/私有模型名），统一走 `audit_state.py prefs show/set/reset`；无该文件走首启引导（快捷口令见 `ux-menu-and-config.md`）。三角色：`总控·审查 A`（本窗只读）、`独立审查 B`（异构；无只读锁拦阻、同族温和提醒）、`代码执行端`（无头 MCP → 桌面版 → 主窗 → `self` 子 Agent → 本窗批准直改）。
+2. **外置偏好与三角色全自由搭配**：仅读写 `~/.gemini/red-blue-audit.user.json`（禁写技能/目标项目；零个人路径/私有模型名；向后兼容缺字段按默认补齐），统一走 `audit_state.py prefs show/set/reset`；无该文件首次启动自动进 4 步搭配向导（随时发 `菜单`/`修改配置`/`搭配向导` 改任意角色）。三角色全开放：`审查 A`（默认 `current_window` 只读，可外派只读工具/子代理）、`独立审查 B`（无硬只读锁拦阻、同族温和提醒）、`写码端`（8 项全开放含无头/桌面 OpenCode、`codexBridge`、`cli`、主窗、`self`、本窗直改、`manual`；与 B 同源温和提醒并强制阶段 4 新会话隔离；任何偏好严禁解除本窗只读锁或代替模式 4 批准）。
 3. **默认模式（`ask` ↔ 固定）**：`default_mode` 支持 `ask | auto | semi | manual | single`。`ask` 时发「红蓝对抗 <任务>」（未指定模式）先弹选单且**不覆盖 `ask`**：有 `ask_question` 优先原生弹窗（动态置顶推荐项：全自动/半自动/纯手动/单窗口/只审不改），无则编号菜单；固定模式零弹窗直跑。「只审不改」且 `codexBridge` 在线跳过写码探测，选单收敛 2 项，出 `final-plan.md` 即停。优先级：**当次口令 > `RED_BLUE_AUDIT_MODE` > `user.json`**（严禁解除只读或代替「在本窗口直接修改」当次批准）。
 4. **本窗只读闸门、防中途误跳过硬锁与动态三端战况卡**：除模式 4 获明确肯定指令「在本窗口直接修改」外，本窗全程严禁修改 `<TARGET_PROJECT>` 或跑带副作用命令。对抗启动后，在正式结案或收到退出口令（`退出红蓝对抗`/`退出对抗`/`停止红蓝对抗`）前，中途收到任何新改码/执行指令**一律严禁擅自中断或跳过对抗、严禁解除本窗只读锁**，必须先暂停反问「当前正在红蓝对抗中，是否退出当前对抗改做新任务？」，仅获明确肯定后才中止（不输出完成标记，安全中断审查，写码受理状态未知不重派仅报备，保留进度并释放只读锁）。阶段切换、派单、收卷汇报时，回复顶部固定输出动态「三端战况卡」（严禁改码阶段仍笼统显示「红蓝对抗进行中」；`🔵 Agent A` 永远排第 1 行并同步 `update_focus`；常规热路径直接套用下方 4 行骨架，完整展开示例按需看 `ux-menu-and-config.md` 2.8 节）：
    ```text

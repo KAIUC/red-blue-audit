@@ -18,12 +18,15 @@
 
 ## 二、通道 0：三端全自动 MCP 铁三角（A 只读 + 异构 B 只读 + 无头优先写码端）
 
-### 2.1 探测优先级与职责隔离（绝不自写自审）
-- **只读审查 B 探测**：`codex_info()` 判 `codexBridge` 在线；无 Codex 时可退选 `opencodeHeadlessBridge`/`opencodeBridge`（`och_info()`/`oc_list_models(directory)` + `agent="plan"`，务必传 `directory`）。**「只审不改」且 `codexBridge` 在线时跳过写码端探测。**
-- **写码执行端探测（无头优先、优雅降级）**：① 首选无头 `opencodeHeadlessBridge`（调本机 `opencode run`、免开软件），用 `och_info()` 探 CLI/模型/后端可达；② 次选桌面 `opencodeBridge`（无头不可用时无缝降级），用 `oc_list_models(directory)` 确认可达；③ 双离线保底降级至模式 2（吐主窗口改码提示词）并明确告知原因，绝不卡死；可在 `修改配置` 随时切换默认写码端。
-- **角色锁定**：反重力 A（全程只读）↔ `codexBridge` B（强锁 `sandbox="read-only"`）→ 写码端（默认 `build` 代理沿用本机配置档位，仅在落盘 `final-plan.md` 且非「只审不改」时派单）。
-- **F-06 配置继承与透传**：`user.json` 的 `reviewer_b.model`/`r1_effort`/`executor.model`/`variant` 等**空值继承工具默认，非空值原样透传**至派单参数 `model`/`reasoning_effort`/`variant`，勿回写工具默认。
-- **F-08 工具状态与热路径**：区分「已安装 / 后端已验可用 / 后端未测 / 忙碌 / 离线」；`重新检测` 须传 `och_info(check_backend=True)` 实测后端，勿把「已安装」误判为「可用」。固定模式热路径跳过重复前置探测，优先 `check-round` 核对状态机。
+### 2.1 探测优先级与三角色自由搭配防呆（不强拦、只提醒 + 强隔离）
+- **只读审查 B 探测**：`codex_info()` 判 `codexBridge` 在线；无 Codex 时可选 `opencodeHeadlessBridge`/`opencodeBridge`（`och_info()`/`oc_list_models(directory)` + `agent="plan"`，务必传 `directory`）。**「只审不改」且审查 B 在线时跳过写码端探测。**
+- **写码执行端探测（8 项全开放、无头优先）**：① 首选无头 `opencodeHeadlessBridge`（`och_info()` 探可达）；② 次选桌面 `opencodeBridge`（`oc_list_models(directory)`）；③ 亦可在偏好指定 `codexBridge`（写码沙盒）、本机 `cli`、`main_window`、`self_subagent`、`current_window` 或 `manual`；自动降级顺序为无头 → 桌面 → 主窗口提示词，绝不卡死。
+- **三角色自由搭配防呆**：
+  - **审查 A**：默认 `current_window`（本窗只读）；若预设了 `reviewer_a.model` 且与当前窗口模型不一致，开审前提醒 1 句（请切窗口模型或确认按当前模型继续）。若 A 外派至 `subagent`/`codexBridge`/`opencodeHeadlessBridge`/`opencodeBridge`/`cli`，本窗保持只读轻总控，**外派 A 同样必须带硬只读锁**（`sandbox="read-only"`/`agent="plan"`/只读工具集）。
+  - **硬只读锁拦阻**：B 或外派 A 选到无硬只读锁工具时**拦阻提醒**，要求改选只读代理/工具。
+  - **同源/潜在自写自审温和提醒与强隔离**：A 与 B 同家族，或 **B 与写码端同工具/同模型** 时，温和提醒同源盲区与额度消耗，用户坚持仍放行，但**强制阶段 4 `verify-v{V}` 省略 `session_id` 重开全新只读会话**（多槽位下切槽隔离）并由异构审查 A 兜底核验。
+- **F-06 配置继承与透传**：`user.json` 的 `reviewer_a.*`/`reviewer_b.*`/`executor.*` **空值继承工具默认，非空值原样透传**至派单参数 `model`/`reasoning_effort`/`variant`，勿回写工具默认。
+- **F-08 工具状态与热路径**：区分「已安装 / 后端已验可用 / 后端未测 / 忙碌 / 离线」；`重新检测` 传 `och_info(check_backend=True)` 实测后端，勿把「已安装」误判为「可用」。固定模式热路径跳过重复前置探测，优先 `check-round` 核对状态机。
 
 ### 2.2 分层推理强度锁定（严禁全局盲降或修改本机全局配置）
 
@@ -45,6 +48,8 @@
    - **无头版（首选）**：省略 `session_id` 调 `och_dispatch(directory, agent="build", task="<精简指令 <=15 行纪律 + final-plan.md/baseline.json 路径，严禁复抄全文>", wait_seconds=75)`，后台未完用 `och_status(job_id, wait_seconds=75)` 收卷；
    - **无头本地模型（如 35B 档）防 177K 高上下文发懵纪律**：① `task` 严禁复抄 `final-plan.md` 全文，仅传 `<=15` 行核心纪律与路径，要求写码端直接分段读 `final-plan.md`；② `>400` 行大文件严禁整读，按精确 `文件:行号` 切片读并优先 `apply_edits` 合批修改 + 精简单测输出；③ 涉及 `>=3` 个大文件时由总控按模块拆成 **2 次独立空白无头会话**依次改码后统一全量验证；④ 返工复用原会话若心跳 `token_usage >= 80K` 或出现 `raw_tool_text_warning`（未解析工具文本警告），**强制省略 `session_id` 新开空白会话定点修复**；
    - **桌面版（降级/指定）**：省略 `session_id` 调 `oc_dispatch(directory, agent="build", task=..., wait_seconds=75)`；权限审批仅对 `<TARGET_PROJECT>` 内合法编辑与本地测试调 `oc_approve(..., decision="once")`，项目外写盘/破坏性删除/强推/不明外联一律 `reject` 并暂停报备；
+   - **`codexBridge` 写码端（指定）**：省略 `session_id` 调 `codex_dispatch(directory, sandbox="workspace-write", reply_file="<EXCHANGE_DIR>/exec-reply.md", task="<精简指令 <=15 行纪律 + final-plan.md/baseline.json 路径 + 硬红线自检表>", wait_seconds=75)`，未完用 `codex_status(job_id, wait_seconds=75)` 收卷；定点返工复用写码 `session_id`（若同时任审查 B，阶段 4 必省略 `session_id` 重开新只读会话并切槽隔离）；
+   - **`cli` / `manual` 写码端路由**：`cli` 仅在获授权限定目标项目范围时按 `channel-cli.md` 边界隔离执行；`manual`（及 `main_window`）转 `templates-manual-handoff.md` 输出主窗/外部改码提示词，绝不自动写盘；
    - **B-07/F-05**：落盘 `final-plan.md` 后、派单写码前，优先用 `agy-fast` 的 `run_checks` 将 `check-round` + `sanitize_gate.py` + 写前 `diff-baseline` **打包 1 次并发跑完**（免 3 轮串行往返；有漂移先重定位或暂停，禁盲目覆盖），且派单指令**前置注入硬红线自检表**；返回异常或变更为空时，同样必跑 `diff-baseline` 验证真实落盘状态，严禁盲信口头回执。
 3. **阶段 4｜改后真变更锚定 + 独立盲验 + 强制三终态收口**：
    - 跑 `audit_state.py diff-baseline` 得 `changed_files` 与 `diff_complete`，写 `verify-v{V}/00-task.md`；

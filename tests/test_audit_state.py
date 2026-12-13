@@ -3288,6 +3288,80 @@ class TestFinalAuditF01ToF12(unittest.TestCase):
                 self.assertEqual(rc2, 0)
                 self.assertFalse(json.loads(out2.getvalue())["removed"])
 
+    def test_f06_prefs_three_role_free_combo_and_legacy_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = pathlib.Path(td) / "user.json"
+            legacy_payload = {
+                "default_mode": "ask",
+                "exchange_root": "",
+                "reviewer_b": {"tool": "codexBridge", "model": "", "r1_effort": "high", "r2_effort": "medium"},
+                "executor": {"tool": "opencodeHeadlessBridge", "model": "", "variant": "high"},
+            }
+            legacy_raw = json.dumps(legacy_payload, ensure_ascii=False, indent=2) + "\n"
+            _write_lf(prefs, legacy_raw)
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                # 旧版无 reviewer_a：只读补齐默认且不改写磁盘
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = st.main(["prefs", "show"])
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertEqual(prefs.read_text(encoding="utf-8"), legacy_raw)
+                eff = json.loads(out.getvalue())["effective"]
+                self.assertEqual(eff["reviewer_a"]["tool"], "current_window")
+                self.assertEqual(eff["reviewer_a"]["tool_source"], "default")
+                self.assertEqual(eff["reviewer_a"]["model"], "")
+                self.assertEqual(eff["reviewer_a"]["effort"], "")
+                self.assertEqual(eff["reviewer_b"]["tool"], "codexBridge")
+                self.assertEqual(eff["reviewer_b"]["tool_source"], "user-pref:reviewer_b.tool")
+                self.assertEqual(eff["reviewer_b"]["r2_effort"], "medium")
+                self.assertEqual(eff["executor"]["tool"], "opencodeHeadlessBridge")
+                self.assertEqual(eff["executor"]["variant"], "high")
+
+                # 审查 A 全白名单 + 模型/深度原子更新且保留既有键
+                for tool in ("current_window", "subagent", "codexBridge", "opencodeHeadlessBridge", "opencodeBridge", "cli"):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(st.main(["prefs", "set", "reviewer_a.tool", tool]), 0)
+                for eff_val in ("xhigh", "high", "medium", "low", ""):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(st.main(["prefs", "set", "reviewer_a.effort", eff_val]), 0)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(st.main(["prefs", "set", "reviewer_a.tool", "subagent"]), 0)
+                    self.assertEqual(st.main(["prefs", "set", "reviewer_a.model", "demo-model-a"]), 0)
+                    self.assertEqual(st.main(["prefs", "set", "reviewer_a.effort", "high"]), 0)
+
+                # 新增写码端白名单枚举（codexBridge / cli / manual）全放行
+                for ex_tool in ("codexBridge", "cli", "manual"):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(st.main(["prefs", "set", "executor.tool", ex_tool]), 0)
+
+                # prefs show 回显三角色最新生效值与来源，既有键未丢失
+                out2, err2 = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                    rc2 = st.main(["prefs", "show"])
+                self.assertEqual(rc2, 0, err2.getvalue())
+                eff2 = json.loads(out2.getvalue())["effective"]
+                self.assertEqual(eff2["default_mode"], "ask")
+                self.assertEqual(eff2["reviewer_a"]["tool"], "subagent")
+                self.assertEqual(eff2["reviewer_a"]["tool_source"], "user-pref:reviewer_a.tool")
+                self.assertEqual(eff2["reviewer_a"]["model"], "demo-model-a")
+                self.assertEqual(eff2["reviewer_a"]["effort"], "high")
+                self.assertEqual(eff2["reviewer_b"]["tool"], "codexBridge")
+                self.assertEqual(eff2["executor"]["tool"], "manual")
+
+                # 非法值严格拦截
+                for bad_key, bad_val in (
+                    ("reviewer_a.tool", "manual"),
+                    ("reviewer_a.tool", "bogus"),
+                    ("reviewer_a.effort", "ultra"),
+                    ("executor.tool", "danger-exec"),
+                    ("reviewer_a.model", "bad\x00model"),
+                ):
+                    err_bad = io.StringIO()
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_bad):
+                        rc_bad = st.main(["prefs", "set", bad_key, bad_val])
+                    self.assertEqual(rc_bad, 2, (bad_key, bad_val))
+                    self.assertTrue(err_bad.getvalue().strip())
+
     # ---- F-08：init-info --write-dir 独占写入 ----
     def test_f08_init_info_write_dir_exclusive_and_repo_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:

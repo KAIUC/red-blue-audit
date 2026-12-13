@@ -86,11 +86,10 @@ SAFE_IPV6_IPS = frozenset(
     )
 )
 
-SAFE_IPV6_DOC_CIDRS = frozenset({
-    ("2000::", 3),
-    ("fc00::", 7),
-    ("64:ff9b::", 96),
-})
+SAFE_IPV6_DOC_CIDRS = frozenset(
+    (net, int(plen))
+    for net, plen in (c.split("/", 1) for c in ("2000::/3", "fc00::/7", "64:ff9b::/96"))
+)
 
 SAFE_IPV6_NETS = [
     ipaddress.ip_network("::/128"),
@@ -295,7 +294,7 @@ PLAINTEXT_PWD_RE = re.compile(
 # replaced by a single-scan check: only the ASCII prefix before the first CJK
 # run is credential-checked, so `password = cfg.password，用于连接数据库` /
 # `REDACTED，请替换` / `$DB_PASS，来自环境` / `NONE，默认关闭` stay exempted
-# while `password=SuperRealPass99中文说明` still flags.
+# while a literal secret followed by CJK explanation text still flags.
 CJK_TAIL_SPLIT_RE = re.compile(r"[\u4e00-\u9fff，。；：、（）【】]")
 WEAK_KEY_NAMES = frozenset({"token", "pwd"})
 
@@ -392,9 +391,9 @@ def _split_query_params(seg: str) -> list[str]:
     Markdown links / table cells, and wrapped in quotes (a standalone quoted
     URL or `url="https://..."`).
 
-    Ordinary assignment internals (`password=a|b|c`, `setting=ab?&cd`), ternary
+    Ordinary assignment internals (`val=a|b|c`, `setting=ab?&cd`), ternary
     expressions (`cond?password=...`), non-URL quoted spans
-    (`password="ab&RealPass99"`) and quoted field values stay untouched. There
+    (`val="ab&<secret>"`) and quoted field values stay untouched. There
     is no backward re-scan per `?`: the URL-scheme check is O(1) via a tracked
     token start, so 192->384->768 inputs grow linearly.
     """
@@ -431,7 +430,7 @@ def _split_query_params(seg: str) -> list[str]:
                 # no query inside the quoted URL: skip the span verbatim
                 i = close + 1 if close < n else n
                 continue
-            # non-URL quoted span: skip verbatim (guardrail: password="ab&X")
+            # non-URL quoted span: skip verbatim (guardrail: key="ab&<val>")
             i = close + 1 if close < n else n
             continue
         # V3-03: track the active URL scheme within the current token so the
@@ -468,7 +467,7 @@ def _split_query_params(seg: str) -> list[str]:
 def _pwd_scan_segments(line: str) -> list[str]:
     """V2-02: quote-aware context segmentation -- only three explicit contexts
     are split, everything else (plain assignment `?`/`&`/`|`, quoted spans)
-    stays intact so `password=ab&RealPass99`, `password=a|b|c` and
+    stays intact so `val=ab&<secret>`, `val=a|b|c` and
     `setting=ab?&cd` keep their values whole:
     ① Markdown table rows: lines starting with `|` (after leading whitespace)
        carrying >=2 `|` are split into cells on unquoted `|`;
