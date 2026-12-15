@@ -20,7 +20,7 @@
 
 ### 2.1 探测优先级与三角色自由搭配防呆（不强拦、只提醒 + 强隔离）
 - **只读审查 B 探测**：`codex_info(check_backend=True)` 判 `codexBridge` 在线；无 Codex 或偏好指定时可选 `dshHeadlessBridge`（`dsh_info(check_backend=True)` + `permission_mode="read-only"`）或 `opencodeHeadlessBridge`/`opencodeBridge`（`och_info(check_backend=True)`/`oc_list_models(directory)` + `agent="plan"`，务必传 `directory`）。缺少 `backend_probe` 返回时不得认定后端已可用。**「只审不改」且审查 B 在线时跳过写码端探测。**
-- **写码执行端探测（9 项全开放、无头优先、受控备胎）**：首选无头 `opencodeHeadlessBridge`（`och_info(check_backend=True)` 探可达）或无头 `dshHeadlessBridge`（`dsh_info(check_backend=True)` 探可达），次选桌面 `opencodeBridge`（`oc_list_models(directory)`），亦可偏好指定 `codexBridge`（写码沙盒）、`cli`、`main_window`、`self_subagent`、`current_window` 或 `manual`。切换/降级前必做 2 秒后端探活（`dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用；缺少 `backend_probe` 返回时不得认定后端已可用）；配置了非空 `executor.fallback_order` 时严格按列表顺序依次探活执行，遇 `pause` 或耗尽即暂停报备，严禁静默切出列表或自动解锁模式 4（`current_window` 须当次批准）；未配置（空数组 `[]`）才沿用默认降级链（无头 → 桌面 → 主窗口提示词），且同样受 2 秒探活门禁约束。写码端仅正向绑定 `<TARGET_PROJECT>` 单项目根，严禁借扩大 `add_dirs` 把仓外发布目录并入沙箱。
+- **写码执行端探测（9 项全开放、无头优先、受控备胎）**：首选无头 `opencodeHeadlessBridge`（`och_info(check_backend=True)` 探可达）或无头 `dshHeadlessBridge`（`dsh_info(check_backend=True)` 探可达），次选桌面 `opencodeBridge`（`oc_list_models(directory)`），亦可偏好指定 `codexBridge`（写码沙盒）、`cli`、`main_window`、`self_subagent`、`current_window` 或 `manual`。切换/降级前必做 2 秒后端探活（`dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用；缺少 `backend_probe` 返回时不得认定后端已可用）；配置了非空 `executor.fallback_order` 时严格按列表顺序依次探活执行，遇 `pause` 或耗尽即暂停报备，严禁静默切出列表或自动解锁模式 4（`current_window` 须当次批准）；未配置（空数组 `[]`）才沿用默认降级链（无头 → 桌面 → 主窗口提示词），且同样受 2 秒探活门禁约束。写码端仅正向绑定 `<TARGET_PROJECT>` 单项目根，严禁借扩大 `add_dirs` 把仓外发布目录并入沙箱；多目录并发写码仅限 §2.3 第 2 项的无依赖独立 `WORKSPACE` 工作根，每根各起 1 个单根绑定任务，严禁借 `add_dirs` 跨根合写或混入 `PUBLISH`。
 - **三角色防呆（规则以 `SKILL.md` 红线 2 为唯一权威，此处只列 MCP 侧执行细节）**：外派 A 必须带硬只读锁（`sandbox="read-only"`/`agent="plan"`/只读工具集）；无硬只读锁工具拦阻提醒；同源组合温和提醒不强拦，但强制阶段 4 省略 `session_id` 重开全新只读会话兜底；预设 `reviewer_a.model` 与当前窗口不一致时开审前提醒 1 句。
 - **后台子代理 Agent A 兼顾主窗协议（`reviewer_a.tool="subagent"`）**：① **前情客观透传**：建单时主窗将本窗已与用户拍板的业务约束、边界与忌讳项提炼为 3–6 条客观要点写入 `00-task.md`「用户已确认背景与硬约束」（仅记用户硬要求、严禁夹带主窗诊断猜测，同步透传 A 与 B 防审偏）；② **继承强模型只读并行**：调用后台只读子代理（默认 `Model="inherit"` 继承主窗同级强模型、禁降弱模型、严守只读），与 B 同步起跑并在 `r1-agent-a.md` 落盘前绝不互读；③ **带证交卷免重读**：A 对每条高/中危须附精确 `文件:行号` 及 3–8 行关键源码或实测摘录；阶段 2 合议时双端一致免重读直采，仅真硬红线分歧由主窗按精确行号点读裁决。
 - **配置继承与按任务自动升降**：`user.json` 中 `reviewer_b.r1_effort`/`r2_effort` **留空（`source="default"`）时默认按下方 2.2 分档表随任务轻重自动升降**（轻量/快审降 `medium`、常规 `high`、高危安全/复杂架构/二轮关键分歧自动升 `xhigh`）；仅显式锁定非空档位（`source="user-pref:..."`）时才固定透传；其余字段空值继承工具默认、非空值原样透传，勿回写工具默认。
@@ -34,20 +34,23 @@
 | R2+ 高危 / 架构 / 关键事实分歧 | `xhigh`（不降深度） |
 | R2+ 普通中危收敛 | `high` |
 | R2+ 仅剩少量低优签收 / 纯修订确认 | `medium` |
-| 阶段 4 改后聚焦复验（`verify-v{V}`） | `high`（轻量小改/快审可降 `medium`） |
+| 阶段 4 首次盲验（`verify-v1`） | `high`（轻量小改/快审可降 `medium`） |
+| 阶段 4 回归收口（`verify-v2`） | 按裁决顺序：用户显式锁档 > 高危安全/权限保高档 > `diff_complete=false` 禁局部放行 > 纯回归或总 diff `<200` 行（按实际净增删行数统计，严格界定 199/200/201 边界：199 行命中、200/201 行不因行数降档）强制内联脱敏精简 diff 并默认自动降 `medium`；DSH 将外部传入的 `medium` 映射为实际 `high`，须明示请求档与实际生效档 |
 
 ### 2.3 全程无人值守 MCP 派单调用速查（阶段流程、三门禁与收敛封顶以 `SKILL.md` 四阶段协议为唯一权威）
 
 1. **R1/R2 盲审与增量对抗**：R1 派单 `codex_dispatch(directory, sandbox="read-only", reasoning_effort="<2.2 表 R1 档>", reply_file="<EXCHANGE_DIR>/r1-agent-b.md", task="<R1 提示词 + 基线摘要 + 客观「文件相对路径 + 字节/行数清单」（零泄题防盲扫）>", wait_seconds=0)`（**省略 `session_id`** 强开新会话）；A 独立落盘 `r1-agent-a.md` 后 `codex_status(job_id, wait_seconds=75)` 收卷（未用 `reply_file` 时手动落盘 `r1-agent-b.md`）。R2+ 落盘 `r2-agent-a.md` 跑 `check-round`（内置账本校验）后，复用 `session_id` 调 `codex_dispatch(..., reasoning_effort="<2.2 表，少量签收可用 medium>", reply_file="<EXCHANGE_DIR>/r2-agent-b.md", task="<ID 锚点 + 1 行冻结索引 + 争议卡 + <=30 行切片>", wait_seconds=75)` 收敛（会话失效则省略 `session_id` 内联续跑）。`reply_file` 必须绑定 `<EXCHANGE_DIR>` 本轮回执文件名（如 `r1-agent-b.md` / `r2-agent-b.md`），严禁指向或覆盖 `baseline.json`、`00-task.md` 与既有轮次文件。
 2. **写码端派单（无头优先，仅非「只审不改」）**：
    - **仅派 2.1 仓内清单（`WORKSPACE`）**：只下发 `final-plan.md` 第 2.1 节仓内改码与单测项，严禁把第 2.2 节仓外发布/迁移（`PUBLISH`）派给写码端；写码端工作目录正向绑定 `<TARGET_PROJECT>` 单项目根，严禁借扩大 `add_dirs` 把仓外发布目录并入沙箱；切换/降级写码端前必做 2 秒后端探活（`dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用；缺少 `backend_probe` 返回时不得认定后端已可用）并严格按 `executor.fallback_order` 执行，遇 `pause` 或耗尽暂停报备，禁静默切出列表或自动解锁模式 4；`reply_file` 必须绑定 `<EXCHANGE_DIR>` 本轮回执文件名（如 `exec-reply.md`），禁止覆盖 `baseline.json`、`00-task.md` 与既有轮次文件；写入受理未知/超时/断连/回执失败严禁切备胎重派。含未完成 2.2 仓外发布项时，不得在仓内盲验后提前输出 `✅✅✅已完成修改✅✅✅`（2.2 留最后一步由主窗征得确认执行或给出单条命令）。
+   - **精准派单要素**：每次写码派单必须附精确目标文件路径、关键行号范围/符号双锚点、目标验证命令与本批次独占 `reply_file`；严禁仅给模块名让写码端盲搜或反复试错测试命令。
+   - **多目录并发写码**：针对默认 `2–3` 个无依赖独立 `WORKSPACE` 工作根，各起 1 个单根绑定任务（禁借 `add_dirs` 跨根合写或混入 `PUBLISH`），以 `wait_seconds=0` 并行异步派发并各自绑定独占回执（如 `<EXCHANGE_DIR>/exec-01-reply.md`、`exec-02-reply.md`）；任一批次失败严禁盲杀正常推进的兄弟批次，全部收卷后统一汇总处置；每次子批次派单/单批次收卷/异常排查必重打 4 行战况卡。
    - **无头版（首选）**：省略 `session_id` 调 `och_dispatch(directory, agent="build", task="<精简指令 <=15 行纪律 + final-plan.md/baseline.json 路径，严禁复抄全文>", wait_seconds=75)`，后台未完用 `och_status(job_id, wait_seconds=75)` 收卷；
    - **无头本地模型（如 35B 档）防 177K 高上下文发懵纪律**：① `task` 严禁复抄 `final-plan.md` 全文，仅传 `<=15` 行核心纪律与路径，要求写码端直接分段读 `final-plan.md`；② `>400` 行大文件严禁整读，按精确 `文件:行号` 切片读并优先 `apply_edits` 合批修改 + 精简单测输出；③ 涉及 `>=3` 个大文件时由总控按模块拆成 **2 次独立空白无头会话**依次改码后统一全量验证；④ 返工复用原会话若心跳 `token_usage >= 80K` 或出现 `raw_tool_text_warning`，**强制省略 `session_id` 新开空白会话定点修复**；
    - **桌面版（降级/指定）**：省略 `session_id` 调 `oc_dispatch(directory, agent="build", task=..., wait_seconds=75)`；权限审批仅对 `<TARGET_PROJECT>` 内合法编辑与本地测试调 `oc_approve(..., decision="once")`，项目外写盘/破坏性删除/强推/不明外联一律 `reject` 并暂停报备；
    - **`dshHeadlessBridge` 写码端（无头 DeepSeek Harness，指定）**：省略 `session_id` 调 `dsh_dispatch(directory, permission_mode="workspace-write", reply_file="<EXCHANGE_DIR>/exec-reply.md", task="<精简指令 <=15 行纪律 + final-plan.md/baseline.json 路径 + 硬红线自检表>", wait_seconds=75)`，未完用 `dsh_status(job_id, wait_seconds=75)` 收卷；定点返工复用写码 `session_id`（若同时任审查 B，阶段 4 必省略 `session_id` 重开新只读会话隔离）；
    - **`codexBridge` 写码端（指定）**：省略 `session_id` 调 `codex_dispatch(directory, sandbox="workspace-write", reply_file="<EXCHANGE_DIR>/exec-reply.md", task="<精简指令 + 路径 + 硬红线自检表>", wait_seconds=75)`，未完用 `codex_status(job_id, wait_seconds=75)` 收卷；定点返工复用写码 `session_id`（若同时任审查 B，阶段 4 必省略 `session_id` 重开新只读会话并切槽隔离）；
    - **`cli` / `manual` 写码端路由**：`cli` 仅在获授权限定目标项目范围时按本文件第五节边界隔离执行；`manual`（及 `main_window`）转 `templates-manual-handoff.md` 输出主窗/外部改码提示词，绝不自动写盘。
-3. **阶段 4 改后独立盲验**：跑 `diff-baseline` 得 `changed_files`/`diff_complete`，写 `verify-v{V}/00-task.md`；**省略 `session_id` 强开全新只读会话**（推理档按 2.2 表，`reply_file` 直落盘，`wait_seconds=0` 起跑 / `75` 收卷）：`verify-v1` 完整聚焦核验全部真实改动文件及直接调用链；定点修复后 `verify-v2` 仅核修复点与红线（纯回归范围锁，严禁对已核销模块构造新对抗样本充当 P0）。真实改动总 diff `< 200` 行时直接将精简机器 diff 切片内联进 B 的盲验提示词（仅缺上下文时再扩读）。
+3. **阶段 4 改后独立盲验**：跑 `diff-baseline` 得 `changed_files`/`diff_complete`，写 `verify-v{V}/00-task.md`；`verify-v1` 与 `verify-v2` 均**省略 `session_id` 强开全新只读会话**（推理档按 2.2 表，`reply_file` 直落盘，`wait_seconds=0` 起跑 / `75` 收卷）：`verify-v1` 完整聚焦核验全部真实改动文件及直接调用链；定点修复后 `verify-v2` 仅核修复点与红线（纯回归范围锁，严禁对已核销模块构造新对抗样本充当 P0）；`verify-v2` 按 2.2 表裁决顺序（用户显式锁档 > 高危安全/权限保高档 > `diff_complete=false` 禁局部放行 > 纯回归或总 diff `<200` 行）强制内联脱敏精简 diff 并默认自动降 `medium`（DSH 将外部 `medium` 映射为实际 `high`，须明示请求档/实际档；仅缺上下文时再扩读）。
 
 ---
 
@@ -61,7 +64,7 @@
 
 ## 四、MCP 进展心跳治理、权限优先与额度保护
 
-1. **低频等待**：除 R1 与 `verify-v{V}` 首次起跑 `wait_seconds=0` 外，统一 `wait_seconds=75`，禁高频轮询；回复为空属思考中，严禁仅因空误调 `interrupt`。
+1. **低频等待与定时器穿插**：保持两桥 `MAX_WAIT_SECONDS=75` 上限不变；R1、`verify-v{V}` 与多目录并发写码首派统一用 `wait_seconds=0`，禁高频轮询；首次 `*_status(wait_seconds=75)` 探明正常推进（事件/工具数递增且无待审批权限）后，穿插 `120–180s` 定时器（如 `schedule`）唤醒再查，唤醒后优先 `*_status(wait_seconds=0)` 快照不叠加 75s（无定时器回退低频 `wait_seconds=75`；桌面版待审批或零进展告警时不拉长；每阶段仅保留 1 个有效唤醒，收卷即取消）；回复为空属思考中，严禁仅因空误调 `interrupt`。
 2. **进展心跳与权限优先**：每次检查优先处置 `pendingPermissions`（桌面版 `oc_permissions`）；跟踪 `event_count`/`tool_call_count`/最近进展时间，连续 180–240s 零进展先查终态/错误/权限再决策不盲杀；设计期单轮 `>12` 分钟或复验单轮 `>8` 分钟主动同步进展与 `/compact` 水位；写入受理状态未知禁重派。
 3. **互斥交付**：传 `reply_file` 时由桥接层完成态原子直落盘（A 落盘完成前仍绝不读 B），未传时由 A 独占防覆盖落盘；暂不启用桌面桥接自动回调。
 

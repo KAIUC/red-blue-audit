@@ -323,6 +323,86 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         self.assertIn("SAFE_EMAIL_DOMAINS", sg)
         self.assertIn("has_real_email", sg)
 
+    def test_phase2_speedup_contracts(self) -> None:
+        skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
+        readme_path = ROOT / "README.md"
+        readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
+
+        skill_contracts = {
+            "redline4_battle_card_triggers": (
+                "除纯等待心跳豁免外，阶段切换、每次子批次派单、单批次独立收卷与异常排查/权限处置顶部均必须重打下方 4 行动态三端战况卡",
+                "「只审不改」隐藏第 4 行例外",
+            ),
+            "stage3_multi_root_pointer": (
+                "跨 2–3 个无依赖独立 `WORKSPACE` 工作根可按 `channel-mcp.md` 以 `wait_seconds=0` 并行异步派发并各绑独占回执，单批失败不盲杀兄弟批次",
+            ),
+            "stage4_verify_v2_downgrade": (
+                "纯回归或净增删 `<200` 行强制内联精简 diff 且默认自动降 `medium`，高危安全/权限或用户显式锁档除外",
+            ),
+        }
+        for group, literals in skill_contracts.items():
+            for literal in literals:
+                with self.subTest(doc="skill", group=group, literal=literal):
+                    self.assertIn(literal, skill)
+
+        channel_contracts = {
+            "timer_interleaving": (
+                "低频等待与定时器穿插",
+                "MAX_WAIT_SECONDS=75",
+                "首次 `*_status(wait_seconds=75)`",
+                "120–180s",
+                "如 `schedule`",
+                "优先 `*_status(wait_seconds=0)` 快照不叠加 75s",
+                "无定时器回退低频 `wait_seconds=75`",
+                "桌面版待审批或零进展告警时不拉长",
+                "每阶段仅保留 1 个有效唤醒，收卷即取消",
+            ),
+            "multi_root_concurrency": (
+                "多目录并发写码",
+                "默认 `2–3` 个无依赖独立 `WORKSPACE` 工作根",
+                "禁借 `add_dirs` 跨根合写或混入 `PUBLISH`",
+                "以 `wait_seconds=0` 并行异步派发并各自绑定独占回执",
+                "`<EXCHANGE_DIR>/exec-01-reply.md`",
+                "`exec-02-reply.md`",
+                "严禁盲杀正常推进的兄弟批次",
+                "全部收卷后统一汇总处置",
+                "每次子批次派单/单批次收卷/异常排查必重打 4 行战况卡",
+            ),
+            "precise_dispatch": (
+                "精准派单要素",
+                "精确目标文件路径",
+                "关键行号范围/符号双锚点",
+                "目标验证命令",
+                "本批次独占 `reply_file`",
+            ),
+            "verify_v2_downgrade_chain": (
+                "阶段 4 首次盲验（`verify-v1`）",
+                "阶段 4 回归收口（`verify-v2`）",
+                "用户显式锁档 > 高危安全/权限保高档 > `diff_complete=false` 禁局部放行 > 纯回归或总 diff `<200` 行",
+                "严格界定 199/200/201 边界：199 行命中、200/201 行不因行数降档",
+                "强制内联脱敏精简 diff 并默认自动降 `medium`",
+                "DSH 将外部传入的 `medium` 映射为实际 `high`",
+                "`verify-v1` 与 `verify-v2` 均**省略 `session_id` 强开全新只读会话**",
+            ),
+        }
+        for group, literals in channel_contracts.items():
+            for literal in literals:
+                with self.subTest(doc="channel", group=group, literal=literal):
+                    self.assertIn(literal, ch)
+
+        # ux-menu always ships; README may be absent in installed global copies.
+        for label, text in [("ux", ux)] + ([("readme", readme)] if readme is not None else []):
+            for literal in ("verify-v2", "`medium`", "120–180s", "wait_seconds=0", "2–3"):
+                with self.subTest(doc=label, literal=literal):
+                    self.assertIn(literal, text)
+        self.assertIn("多目录并发写码", ux)
+        self.assertIn("定时器唤醒", ux)
+        if readme is not None:
+            self.assertIn("严禁盲杀正常推进的兄弟批次", readme)
+            self.assertIn("强制内联脱敏精简 diff 并默认自动降 `medium`", readme)
+
 
 class TestSanitizeGateIntegration(unittest.TestCase):
     def test_gate_exits_zero_on_repo_docs_and_scripts(self) -> None:
