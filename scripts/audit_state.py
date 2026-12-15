@@ -4,15 +4,11 @@
 Zero third-party dependencies, Python 3.9+ compatible.
 Never modifies <TARGET_PROJECT> or <EXCHANGE_DIR>; outputs deterministic diagnostics only.
 
-Subcommands:
+Subcommands (F-03: four orthogonal entries only):
   init-info     One-shot read-only bootstrap returning exchange root, slugs, baseline & summary
-  resolve-root  Resolve writable exchange root (RED_BLUE_AUDIT_ROOT -> default -> fallback chain)
-  slug          Normalize project/task slug safely for Windows/POSIX directories
-  baseline      Compute Git or non-Git SHA-256 baseline manifest (JSON) with usable_for_diff
-  diff-baseline Compare current target project against saved baseline in baseline.json / 00-task.md
-  status        Determine active round k, overwrite guards, structured sign-off & unified decision
-  ledger-check  Verify historical IDs coverage and final-plan disposition consistency
-  check-round   Combined single-process status + ledger-check sharing directory & file read cache
+  diff-baseline Compare current target project against saved baseline.json (exit 0/1/2)
+  check-round   Combined single-process status + ledger-check; supports --find-active/--root
+  prefs         Inspect/manage the external skill preference file (show/set/reset/probe)
 """
 
 from __future__ import annotations
@@ -23,13 +19,14 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from typing import Any, Optional
 
-DEFAULT_EXCHANGE_ROOT = pathlib.Path(r"F:\文档\谷歌\skill\双端优化")
 ENV_EXCHANGE_ROOT = "RED_BLUE_AUDIT_ROOT"
 USER_PREFS_PATH = pathlib.Path.home() / ".gemini" / "red-blue-audit.user.json"
 PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache"})
@@ -43,9 +40,6 @@ WINDOWS_RESERVED_NAMES = frozenset({
     # V1-12②: superscript-digit device names (COM¹..³ / LPT¹..³)
     "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
 })
-
-BASELINE_BEGIN = "<!-- BASELINE_MANIFEST_BEGIN -->"
-BASELINE_END = "<!-- BASELINE_MANIFEST_END -->"
 
 ROUND_FILE_RE = re.compile(r"^r([1-9]\d*)-agent-([ab])\.md$", re.IGNORECASE)
 # V1-01①: anchored whole-line sign-off match (trailing `$` + fullmatch); strips
@@ -121,6 +115,37 @@ _SINGLE_AGENT_MODE_LINE_RE = re.compile(
 )
 # F-11: explicit pending-implementation stage marker (top metadata area only).
 _STAGE_PENDING_IMPL_RE = re.compile(r"stage[*_`\s]*[=：:][\s*_`]*pending_impl(?![A-Za-z0-9_])", re.IGNORECASE)
+# F-04/B-09: explicit pending-publish marker in 00-task.md top metadata. While set,
+# find_active_exchange_dirs() keeps the task recoverable even after verify-v*/final-plan.md exists.
+_PENDING_PUBLISH_RE = re.compile(
+    r"pending_publish[*_`\s]*[=：:][\s*_`]*(?:true|yes|1)(?![A-Za-z0-9_])"
+    r"|待发布[*_`\s]*[：:][\s*_`]*(?:是|true|yes)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+# F-07: external per-project guardrails memory limits and deterministic validation.
+MAX_GUARDRAILS_ITEMS = 8
+MAX_GUARDRAIL_ITEM_LEN = 160
+PROJECT_MEMORY_DIR_NAME = "_project-memory"
+PROJECT_MEMORY_SCHEMA_VERSION = 1
+_GUARDRAIL_FORBIDDEN_TOKENS = (
+    "[user-approved]",
+    "[re-signed]",
+    "[user-revoked]",
+    "[dispute]",
+    "[id-anchor]",
+    "protocol=",
+)
+_GUARDRAIL_USER_PATH_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9]|/(?:Users|home|root)/|~/|%USERPROFILE%)",
+    re.IGNORECASE,
+)
+_GUARDRAIL_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-*])"
+    r"([A-Za-z0-9][A-Za-z0-9._%+\-*]{0,63})@"
+    r"((?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}|localhost)"
+    r"(?![A-Za-z0-9\-])"
+)
+_SAFE_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net"})
 
 # F-02/F-03: structured sign-off & disposition vocabularies.
 SIGN_OFF_AGREE_STANCES = frozenset({"同意", "认账", "同意/认账", "agree"})
@@ -201,11 +226,6 @@ def sanitize_slug(raw: str, *, max_len: int = 24, fallback: str = "item") -> str
         if len(cleaned) > max_len:
             cleaned = cleaned[:max_len].rstrip(".- ") or fallback
     return cleaned
-
-
-def _is_windows() -> bool:
-    """Platform gate isolated for testability (F-08); do not mutate os.name globally."""
-    return os.name == "nt"
 
 
 def _is_writable_dir(path: pathlib.Path) -> bool:
@@ -315,14 +335,6 @@ def resolve_exchange_root(
                 if _is_writable_dir(pref_path) and _candidate_ok(pref_path):
                     return pref_path, "user-pref:exchange_root", warnings
                 warnings.append(f"user-pref exchange_root is not usable ({pref_path}); falling back.")
-
-    if (
-        _is_windows()
-        and (DEFAULT_EXCHANGE_ROOT.exists() or DEFAULT_EXCHANGE_ROOT.parent.exists())
-        and _is_writable_dir(DEFAULT_EXCHANGE_ROOT)
-        and _candidate_ok(DEFAULT_EXCHANGE_ROOT)
-    ):
-        return DEFAULT_EXCHANGE_ROOT, "default", warnings
 
     if resolved_target is not None:
         if git_top is not None:
@@ -671,19 +683,10 @@ def compute_baseline(
 
 
 def load_saved_baseline(source: pathlib.Path) -> dict[str, Any]:
+    """F-03: load a saved baseline.json only (plain JSON). Legacy embedded
+    BASELINE_MANIFEST markers (e.g. in 00-task.md) are no longer accepted."""
     raw = source.read_text(encoding="utf-8-sig")
-    if BASELINE_BEGIN in raw or BASELINE_END in raw:
-        if raw.count(BASELINE_BEGIN) != 1 or raw.count(BASELINE_END) != 1:
-            raise ValueError("BASELINE_MANIFEST markers must appear exactly once each")
-        if raw.index(BASELINE_BEGIN) >= raw.index(BASELINE_END):
-            raise ValueError("BASELINE_MANIFEST_END must follow BASELINE_MANIFEST_BEGIN")
-        body = raw.split(BASELINE_BEGIN, 1)[1].split(BASELINE_END, 1)[0].strip()
-        if body.startswith("```"):
-            lines = body.splitlines()
-            body = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:])
-        data = json.loads(body)
-    else:
-        data = json.loads(raw)
+    data = json.loads(raw)
 
     if not isinstance(data, dict):
         raise ValueError("baseline root must be a JSON object")
@@ -942,6 +945,11 @@ def _has_pending_impl_stage(task_text: str) -> bool:
     return bool(_STAGE_PENDING_IMPL_RE.search(_task_meta_area(task_text)))
 
 
+def _has_pending_publish(task_text: str) -> bool:
+    """F-04/B-09: True when top metadata carries pending_publish=true or 待发布：是."""
+    return bool(_PENDING_PUBLISH_RE.search(_task_meta_area(task_text)))
+
+
 def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) -> list[pathlib.Path]:
     if not root.is_dir():
         return []
@@ -959,20 +967,24 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
         # F-11: explicit stage: pending_impl in top metadata keeps a dir recoverable
         # even after the design-phase final-plan.md exists, unless a verify round
         # already closed it (verify-v*/final-plan.md present).
+        # F-04/B-09: explicit pending_publish marker keeps the task recoverable until
+        # the marker is cleared (publish done or user waiver), even if verify-v*/final-plan.md exists.
         pending_impl = _has_pending_impl_stage(text)
+        pending_publish = _has_pending_publish(text)
         if (candidate / "final-plan.md").exists():
-            if not pending_impl:
+            if not (pending_impl or pending_publish):
                 return
-            try:
-                for sub in candidate.iterdir():
-                    if (
-                        sub.is_dir()
-                        and VERIFY_SUBDIR_RE.match(sub.name)
-                        and (sub / "final-plan.md").is_file()
-                    ):
-                        return
-            except OSError:
-                pass
+            if not pending_publish:
+                try:
+                    for sub in candidate.iterdir():
+                        if (
+                            sub.is_dir()
+                            and VERIFY_SUBDIR_RE.match(sub.name)
+                            and (sub / "final-plan.md").is_file()
+                        ):
+                            return
+                except OSError:
+                    pass
         m = TASK_TARGET_RE.search(text)
         if not m:
             return
@@ -994,12 +1006,17 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
     for child in root.iterdir():
         if not child.is_dir():
             continue
+        # F-07: reserved '_'-prefixed directories (e.g. _project-memory) are never tasks.
+        if child.name.startswith("_"):
+            continue
         _check_dir(child)
         try:
             sub_children = sorted(child.iterdir())
         except OSError:
             continue
         for sub in sub_children:
+            if sub.name.startswith("_"):
+                continue
             if sub.is_dir() and VERIFY_SUBDIR_RE.match(sub.name):
                 _check_dir(sub)
 
@@ -1010,10 +1027,6 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
 def _is_sign_off_line(line: str) -> bool:
     stripped = line.lstrip(_SIGN_OFF_LEAD_CHARS).rstrip(_SIGN_OFF_TRAIL_CHARS).strip()
     return bool(SIGN_OFF_RE.fullmatch(stripped))
-
-
-def _has_item_id(line: str) -> bool:
-    return bool(ID_A_RE.search(line) or ID_B_RE.search(line))
 
 
 def _has_explicit_dispute_token(line: str) -> bool:
@@ -1095,24 +1108,6 @@ def _extract_ids_in_order(text: str, *, ref_only: bool = False) -> list[str]:
     return ordered
 
 
-def compute_anchor_digest(
-    task: str,
-    stage: str,
-    round_num: int,
-    baseline_fingerprint: str = "",
-    pending_items: str = "",
-) -> str:
-    """F-09: deterministic 8-hex-char anchor digest binding task, stage, round, baseline & pending items."""
-    raw = "\n".join([
-        task.strip(),
-        stage.strip(),
-        f"R{round_num}",
-        baseline_fingerprint.strip(),
-        pending_items.strip(),
-    ]).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:8]
-
-
 def parse_id_anchor(text: str) -> Optional[dict[str, Any]]:
     """F-09: parse the single-line [ID-ANCHOR] binding header if present."""
     m = ID_ANCHOR_RE.search(text)
@@ -1187,13 +1182,6 @@ def _extract_dispositions_in_line(line: str) -> set[str]:
         if low in _DISPOSITION_MAP:
             found.add(_DISPOSITION_MAP[low])
     return found
-
-
-def _normalize_disposition(raw: str) -> Optional[str]:
-    found = _extract_all_dispositions(raw)
-    if len(found) == 1:
-        return next(iter(found))
-    return None
 
 
 def _is_valid_evidence_cell(text: str) -> bool:
@@ -1344,15 +1332,14 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
     }
 
 
-def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False) -> dict[str, Any]:
+def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
     """F-03/B-03/B-01: parse structured ID -> disposition entries from final-plan.md tables.
 
     Explicitly identifies table header columns (disposition col + basis col),
     rejects multi-disposition cells like '采纳/驳回', and binds user-override
     authorization strictly per ID (never via document-wide keyword match).
-    With strict_header=True (new protocol) only tables whose header explicitly
-    carries a disposition column are ever scanned; headerless legacy fallback
-    scanning is disabled.
+    F-03: only tables whose header explicitly carries a disposition column are
+    ever scanned; the headerless legacy fallback has been removed.
     """
     id_disps: dict[str, set[str]] = {}
     id_overrides: set[str] = set()
@@ -1362,10 +1349,6 @@ def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False
 
     disp_col: Optional[int] = None
     basis_col: Optional[int] = None
-    # F-02: implementation-list tables (no 处置 column but carrying 实施清单/严重度/
-    # 验证方法/回滚预案 markers) are skipped so literals like USER_DECIDE inside
-    # description cells are never mis-scanned as dispositions.
-    skip_disp_table = False
     in_user_revision_sec = False
     last_rev_ids: list[str] = []
 
@@ -1391,13 +1374,11 @@ def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False
             # Blank line ends an active table, but preserves last_rev_ids for CommonMark loose nested lists
             disp_col = None
             basis_col = None
-            skip_disp_table = False
             continue
         if HEADING_LINE_RE.match(s):
             in_user_revision_sec = bool(_USER_REVISION_HEADING_RE.match(s))
             disp_col = None
             basis_col = None
-            skip_disp_table = False
             last_rev_ids = []
             continue
 
@@ -1421,10 +1402,6 @@ def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False
                             b_idx = idx
                     disp_col = d_idx
                     basis_col = b_idx
-                    # B-01: any recognized header WITHOUT an explicit disposition column
-                    # marks the whole table as non-disposition (blocks plain dissent
-                    # tables like '| 编号 | A 建议 | B 建议 |' from fallback scanning).
-                    skip_disp_table = d_idx is None
                     last_rev_ids = []
                     continue
 
@@ -1457,7 +1434,6 @@ def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False
         if cells is None:
             disp_col = None
             basis_col = None
-            skip_disp_table = False
             if not is_indented:
                 last_rev_ids = id_blocks[-1][0] if id_blocks else []
             continue
@@ -1484,19 +1460,10 @@ def parse_final_plan_dispositions(plan_text: str, *, strict_header: bool = False
                     invalid_disp_ids.add(nid)
                 continue
         else:
-            if strict_header or skip_disp_table:
-                # F-02/B-01: implementation-list/dissent tables are never scanned, and
-                # new-protocol plans only accept headers with an explicit disposition col.
-                continue
-            # Fallback for headerless legacy tables: scan non-ID cells for first cell carrying disposition(s)
-            for c in cells[1:]:
-                ds = _extract_all_dispositions(c)
-                if ds:
-                    found_disps = ds
-                    break
-            if not found_disps:
-                continue
-            has_table = True
+            # F-03: headerless legacy fallback removed -- only tables with an
+            # explicit disposition column (disp_col set) are ever scanned;
+            # implementation-list/dissent tables are skipped as well.
+            continue
 
         # Explicit ASCII token contract: approve token strictly in explicitly identified basis column (no positional fallback)
         basis_text = cells[basis_col] if (basis_col is not None and basis_col < len(cells)) else ""
@@ -1553,8 +1520,12 @@ def _parse_verify_verdict(text: str) -> dict[str, Any]:
         m_item = _VERIFY_P0_ITEM_RE.match(s)
         if m_item:
             is_heading = s.startswith("#")
-            has_p0_tag = bool(_VERIFY_EXPLICIT_P0_TAG_RE.search(s)) and not bool(
-                _VERIFY_NON_BLOCKER_TAG_RE.search(s)
+            # F-09/B-19: explicit bracketed [P0] always wins over non-blocker prose
+            # (e.g. "旧版已修复，本版回归" must never swallow an explicit [P0] marker).
+            explicit_bracket_p0 = bool(_VERIFY_EXPLICIT_BRACKET_P0_RE.search(s))
+            has_p0_tag = explicit_bracket_p0 or (
+                bool(_VERIFY_EXPLICIT_P0_TAG_RE.search(s))
+                and not bool(_VERIFY_NON_BLOCKER_TAG_RE.search(s))
             )
             is_non_p0_heading = is_heading and bool(_VERIFY_NON_P0_SECTION_RE.match(s)) and not has_p0_tag
             if is_non_p0_heading:
@@ -1611,10 +1582,33 @@ def _read_cached(path: pathlib.Path, cache: dict[pathlib.Path, Optional[str]]) -
     return txt
 
 
+def _has_review_incomplete_marker(text: str) -> bool:
+    """F-09: True only when the FIRST non-empty line (Markdown decorations stripped)
+    starts with the explicit [REVIEW-INCOMPLETE] protocol token. Mentions of the
+    token elsewhere in body/tables/backticks never trip the block."""
+    for ln in text.split("\n"):
+        if not ln.strip():
+            continue
+        core = ln.lstrip(_DISPUTE_LEAD_CHARS)
+        return core.startswith(REVIEW_INCOMPLETE_TOKEN)
+    return False
+
+
 def _r1_b_has_blind_proof(b_text: str) -> bool:
-    """B-02: True when Agent B's R1 report carries its blind-review self-proof in the head."""
-    non_empty = [ln.strip() for ln in b_text.split("\n") if ln.strip()]
-    return bool(BLIND_PROOF_RE.search("\n".join(non_empty[:3])))
+    """B-02/F-09: True when Agent B's R1 report carries its blind-review self-proof
+    as a standalone line within the first 25 non-empty lines (tolerates headless-CLI
+    multi-step preamble; still rejects end-of-document stuffed pseudo-proof)."""
+    seen = 0
+    for ln in b_text.split("\n"):
+        s = ln.strip()
+        if not s:
+            continue
+        seen += 1
+        if seen > 25:
+            return False
+        if BLIND_PROOF_RE.match(ln.lstrip(_DISPUTE_LEAD_CHARS)):
+            return True
+    return False
 
 
 def inspect_exchange_status(
@@ -1623,7 +1617,7 @@ def inspect_exchange_status(
     expected_anchor: Optional[str] = None,
     *,
     file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
-    max_rounds: int = 3,
+    max_rounds: int = 2,
 ) -> dict[str, Any]:
     cache = file_cache if file_cache is not None else {}
     a_rounds: list[int] = []
@@ -1844,7 +1838,7 @@ def inspect_exchange_status(
             zero_findings = (not a_ids_r1) and (not b_ids_r1)
             b_analysis = {
                 "round": 1,
-                "has_blind_proof": bool(BLIND_PROOF_RE.search(head3)),
+                "has_blind_proof": _r1_b_has_blind_proof(b_text),
                 "r1_a_id_count": len(a_ids_r1),
                 "r1_b_id_count": len(b_ids_r1),
                 "r1_zero_findings": zero_findings,
@@ -1877,8 +1871,8 @@ def inspect_exchange_status(
                 # mode (F-10) has no Agent B, so the blind-proof requirement is waived.
                 new_proto = _is_new_protocol_task(task_text)
                 review_incomplete = (
-                    REVIEW_INCOMPLETE_TOKEN in a_text
-                    or REVIEW_INCOMPLETE_TOKEN in b_text
+                    _has_review_incomplete_marker(a_text)
+                    or _has_review_incomplete_marker(b_text)
                     or (
                         not single_agent
                         and not b_analysis["has_blind_proof"]
@@ -1902,8 +1896,8 @@ def inspect_exchange_status(
                 r1_a_text = round_texts.get((1, "a"), "")
                 r1_b_text = round_texts.get((1, "b"), "")
                 r1_incomplete = (
-                    REVIEW_INCOMPLETE_TOKEN in r1_a_text
-                    or REVIEW_INCOMPLETE_TOKEN in r1_b_text
+                    _has_review_incomplete_marker(r1_a_text)
+                    or _has_review_incomplete_marker(r1_b_text)
                     or (
                         not single_agent
                         and _is_new_protocol_task(task_text)
@@ -2043,8 +2037,8 @@ def inspect_exchange_status(
                 "ok": structured_ok,
             }
 
-            # F-05: max_rounds caps design-phase convergence (default 3 keeps the
-            # legacy R3 breaker; --max-rounds 2 trips USER_DECIDE at R2).
+            # F-03/F-05: max_rounds caps design-phase convergence (default 2 trips
+            # the USER_DECIDE circuit breaker at R2; the legacy R3 breaker is removed).
             circuit_breaker = False
             if k >= max_rounds and not (
                 has_consensus_hdr
@@ -2065,7 +2059,6 @@ def inspect_exchange_status(
                 "new_unfrozen_b_ids": new_b_ids,
                 "structured_signoff": structured_info,
                 "anchor_check": anchor_check,
-                "r3_circuit_breaker": circuit_breaker,
                 "circuit_breaker_triggered": circuit_breaker,
             }
             if (
@@ -2120,7 +2113,7 @@ def inspect_exchange_status(
         # report at round k must reach its own verdict instead of waiting for B.
         a_text = round_texts.get((k, "a"), "")
         a_ids_cur = _extract_ids_in_order(a_text, ref_only=True)
-        if REVIEW_INCOMPLETE_TOKEN in a_text:
+        if _has_review_incomplete_marker(a_text):
             b_analysis = {"round": k, "single_agent": True, "r1_a_id_count": len(a_ids_cur), "r1_review_incomplete": True}
             recommendation = "R1_INCOMPLETE_REVIEW"
             decision = "R1_INCOMPLETE_REVIEW"
@@ -2216,12 +2209,12 @@ def check_ledger(
     # B-02: an incomplete R1 (explicit token, or new-protocol dual mode without B's
     # blind-review self-proof) blocks the ledger even when every file exists.
     incomplete_r1: list[str] = []
-    if REVIEW_INCOMPLETE_TOKEN in r1_texts.get("r1-agent-a.md", ""):
+    if _has_review_incomplete_marker(r1_texts.get("r1-agent-a.md", "")):
         incomplete_r1.append("r1-agent-a.md")
     if not single_agent:
         r1_b_ledger_text = r1_texts.get("r1-agent-b.md", "")
         if (
-            REVIEW_INCOMPLETE_TOKEN in r1_b_ledger_text
+            _has_review_incomplete_marker(r1_b_ledger_text)
             or (new_protocol and r1_b_ledger_text and not _r1_b_has_blind_proof(r1_b_ledger_text))
         ):
             incomplete_r1.append("r1-agent-b.md")
@@ -2316,7 +2309,7 @@ def check_ledger(
     disposition_mismatches: list[dict[str, str]] = []
     missing_disposition_table = False
     if has_final and final_plan_text and not final_plan_empty:
-        fp_info = parse_final_plan_dispositions(final_plan_text, strict_header=new_protocol)
+        fp_info = parse_final_plan_dispositions(final_plan_text)
         # F-03: new-protocol final draft must carry a disposition table whenever
         # historical finding IDs exist; prose-only plans are rejected outright.
         if new_protocol and (hist_a_ids or hist_b_ids) and not fp_info["found"]:
@@ -2419,20 +2412,232 @@ def check_ledger(
     }
 
 
+# F-07: deterministic external per-project guardrails memory helpers.
+def _contains_real_email(text: str) -> bool:
+    for m in _GUARDRAIL_EMAIL_RE.finditer(text):
+        local = m.group(1)
+        domain = m.group(2).lower()
+        if "*" in local or "*" in domain:
+            continue
+        if domain == "localhost" or domain.endswith(".localhost"):
+            continue
+        if any(domain == d or domain.endswith("." + d) for d in _SAFE_EMAIL_DOMAINS):
+            continue
+        return True
+    return False
+
+
+def _contains_local_user_path(text: str) -> bool:
+    if _GUARDRAIL_USER_PATH_RE.search(text):
+        return True
+    try:
+        home_norm = os.path.normcase(str(pathlib.Path.home()))
+    except Exception:
+        return False
+    if not home_norm:
+        return False
+    return home_norm in os.path.normcase(text)
+
+
+def _validate_guardrail_point(raw: Any, *, normalize: bool) -> tuple[bool, str, str]:
+    if not isinstance(raw, str):
+        return False, "", "guardrail point must be a string"
+    if "\x00" in raw:
+        return False, "", "guardrail point contains a NUL character"
+    text = raw
+    if normalize:
+        text = text.replace("\r", " ").replace("\n", " ")
+        text = re.sub(r"[ \t]+", " ", text).strip()
+    else:
+        if "\r" in text or "\n" in text:
+            return False, "", "guardrail point must be a single line"
+        text = text.strip()
+    if not text:
+        return False, "", "guardrail point must not be empty"
+    if len(text) > MAX_GUARDRAIL_ITEM_LEN:
+        return False, "", f"guardrail point exceeds {MAX_GUARDRAIL_ITEM_LEN} characters"
+    low = text.lower()
+    for token in _GUARDRAIL_FORBIDDEN_TOKENS:
+        if token in low:
+            return False, "", f"guardrail point contains forbidden protocol token {token}"
+    if _contains_local_user_path(text):
+        return False, "", "guardrail point contains a local user path"
+    if _contains_real_email(text):
+        return False, "", "guardrail point contains a real email address"
+    return True, text, ""
+
+
+def _validate_guardrail_points(
+    points: list[Any], *, normalize: bool
+) -> tuple[bool, list[str], str]:
+    if len(points) > MAX_GUARDRAILS_ITEMS:
+        return False, [], f"at most {MAX_GUARDRAILS_ITEMS} guardrail points are allowed"
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in points:
+        ok, text, err = _validate_guardrail_point(raw, normalize=normalize)
+        if not ok:
+            return False, [], err
+        if text in seen:
+            continue
+        seen.add(text)
+        normalized.append(text)
+    return True, normalized, ""
+
+
+def _resolve_project_memory_location(
+    target_resolved: pathlib.Path,
+    memory_root: pathlib.Path,
+    git_probe: tuple[str, Optional[pathlib.Path], Optional[str]],
+) -> tuple[bool, str, Optional[pathlib.Path], Optional[pathlib.Path], str, str]:
+    """Return (ok, error, memory_dir, memory_file, project_id, slug) with fail-closed guards."""
+    norm_target = _normalize_path_key(str(target_resolved))
+    project_id = hashlib.sha256(norm_target.encode("utf-8")).hexdigest()[:12]
+    slug = sanitize_slug(target_resolved.name, fallback="project")
+    state, git_top, _reason = git_probe
+    if state == "error":
+        return False, "cannot prove project memory is outside the git root (git probe failed)", None, None, project_id, slug
+    if state not in ("git", "non-git"):
+        return False, "cannot prove project memory is outside the git root (unknown git state)", None, None, project_id, slug
+    try:
+        root_resolved = memory_root.resolve()
+    except OSError as exc:
+        return False, f"unable to resolve memory root ({exc.__class__.__name__})", None, None, project_id, slug
+    if _is_within_root(root_resolved, target_resolved):
+        return False, "project memory root must be outside the target project", None, None, project_id, slug
+    git_top_resolved: Optional[pathlib.Path] = None
+    if state == "git":
+        if git_top is None:
+            return False, "cannot prove project memory is outside the git root (missing git root)", None, None, project_id, slug
+        try:
+            git_top_resolved = git_top.resolve()
+        except OSError as exc:
+            return False, f"unable to resolve git root ({exc.__class__.__name__})", None, None, project_id, slug
+        if _is_within_root(root_resolved, git_top_resolved):
+            return False, "project memory root must be outside the git root", None, None, project_id, slug
+    mem_dir = root_resolved / PROJECT_MEMORY_DIR_NAME
+    try:
+        mem_dir_resolved = mem_dir.resolve()
+    except OSError as exc:
+        return False, f"unable to resolve memory directory ({exc.__class__.__name__})", None, None, project_id, slug
+    if _is_within_root(mem_dir_resolved, target_resolved):
+        return False, "project memory directory must be outside the target project", None, None, project_id, slug
+    if git_top_resolved is not None and _is_within_root(mem_dir_resolved, git_top_resolved):
+        return False, "project memory directory must be outside the git root", None, None, project_id, slug
+    mem_path = mem_dir_resolved / f"{slug}-{project_id}.json"
+    if mem_path.is_symlink():
+        return False, "project memory file must not be a symbolic link", None, None, project_id, slug
+    return True, "", mem_dir_resolved, mem_path, project_id, slug
+
+
+def _read_project_memory_file(
+    mem_path: pathlib.Path, project_id: str, slug: str
+) -> tuple[list[str], dict[str, Any], list[str], Optional[str]]:
+    """Read + deterministically validate a project memory file; bad data yields empty + warning."""
+    warnings: list[str] = []
+    if not mem_path.is_file():
+        return [], {}, warnings, None
+    try:
+        raw = mem_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        warnings.append(
+            f"Project guardrails memory unreadable or corrupt ({exc.__class__.__name__}); returned empty."
+        )
+        return [], {}, warnings, None
+    if not isinstance(data, dict):
+        warnings.append("Project guardrails memory corrupt: expected a JSON object; returned empty.")
+        return [], {}, warnings, None
+    required = {"schema_version", "project_id", "slug", "updated_at", "points"}
+    if set(data.keys()) != required:
+        warnings.append("Project guardrails memory corrupt: unexpected schema keys; returned empty.")
+        return [], {}, warnings, None
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != PROJECT_MEMORY_SCHEMA_VERSION:
+        warnings.append("Project guardrails memory corrupt: unsupported schema_version; returned empty.")
+        return [], {}, warnings, None
+    if data.get("project_id") != project_id:
+        warnings.append("Project guardrails memory mismatch: project_id does not match target; returned empty.")
+        return [], {}, warnings, None
+    if data.get("slug") != slug:
+        warnings.append("Project guardrails memory mismatch: slug does not match target; returned empty.")
+        return [], {}, warnings, None
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, str) or not updated_at.strip():
+        warnings.append("Project guardrails memory corrupt: invalid updated_at; returned empty.")
+        return [], {}, warnings, None
+    raw_points = data.get("points")
+    if not isinstance(raw_points, list):
+        warnings.append("Project guardrails memory corrupt: points must be a list; returned empty.")
+        return [], {}, warnings, None
+    ok, points, err = _validate_guardrail_points(raw_points, normalize=False)
+    if not ok:
+        warnings.append(f"Project guardrails memory rejected ({err}); returned empty.")
+        return [], {}, warnings, None
+    return points, data, warnings, str(mem_path)
+
+
+def _load_project_guardrails(
+    target_resolved: pathlib.Path,
+    memory_root: pathlib.Path,
+    git_probe: tuple[str, Optional[pathlib.Path], Optional[str]],
+) -> tuple[list[str], Optional[str], list[str]]:
+    ok, err, _mem_dir, mem_path, project_id, slug = _resolve_project_memory_location(
+        target_resolved, memory_root, git_probe
+    )
+    if not ok or mem_path is None:
+        return [], None, [f"Project guardrails memory skipped: {err}"]
+    points, _meta, warns, file_str = _read_project_memory_file(mem_path, project_id, slug)
+    return points, file_str, warns
+
+
+def _write_json_atomic_replace(target_path: pathlib.Path, data: Any) -> None:
+    """Atomically write UTF-8 (no BOM, strict LF) JSON, replacing an existing file."""
+    tmp_path: Optional[pathlib.Path] = None
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = pathlib.Path(fh.name)
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 # F-06: external preference (prefs) deterministic subcommand helpers.
 ENV_EXCHANGE_MODE = "RED_BLUE_AUDIT_MODE"
-_PREFS_MODE_ENUM = frozenset({"ask", "auto", "semi", "manual", "single"})
+_PREFS_MODE_ENUM = frozenset({"smart", "ask", "auto", "semi", "manual", "single"})
 _PREFS_REVIEWER_A_TOOLS = frozenset({
     "current_window",
     "subagent",
     "codexBridge",
+    "dshHeadlessBridge",
     "opencodeHeadlessBridge",
     "opencodeBridge",
     "cli",
 })
-_PREFS_REVIEWER_B_TOOLS = frozenset({"codexBridge", "opencodeHeadlessBridge", "opencodeBridge", "cli", "manual"})
+_PREFS_REVIEWER_B_TOOLS = frozenset({"codexBridge", "dshHeadlessBridge", "opencodeHeadlessBridge", "opencodeBridge", "cli", "manual"})
 _PREFS_EXECUTOR_TOOLS = frozenset({
     "opencodeHeadlessBridge",
+    "dshHeadlessBridge",
     "opencodeBridge",
     "codexBridge",
     "cli",
@@ -2442,6 +2647,76 @@ _PREFS_EXECUTOR_TOOLS = frozenset({
     "manual",
 })
 _PREFS_EFFORT_ENUM = frozenset({"xhigh", "high", "medium", "low", ""})
+# F-03: ordered executor fallback list (empty [] = default legacy downgrade chain).
+_PREFS_EXECUTOR_FALLBACK_TOKENS = _PREFS_EXECUTOR_TOOLS | frozenset({"pause"})
+_FALLBACK_ORDER_SPLIT_RE = re.compile(r"\s*(?:->|=>|→|,|>)\s*")
+
+
+def _validate_fallback_order_list(
+    items: list[Any],
+) -> tuple[bool, list[str], str]:
+    if not items:
+        return True, [], ""
+    seen: set[str] = set()
+    out: list[str] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, str) or not item:
+            return False, [], "executor.fallback_order members must be non-empty tool names"
+        if item not in _PREFS_EXECUTOR_FALLBACK_TOKENS:
+            allowed = ", ".join(sorted(_PREFS_EXECUTOR_FALLBACK_TOKENS))
+            return False, [], f"executor.fallback_order member {item!r} is invalid; allowed: {allowed}"
+        if item in seen:
+            return False, [], f"executor.fallback_order contains duplicate member: {item}"
+        if item == "pause" and idx != len(items) - 1:
+            return False, [], "executor.fallback_order only allows 'pause' as the final sentinel"
+        seen.add(item)
+        out.append(item)
+    return True, out, ""
+
+
+def _parse_fallback_order_value(raw: str) -> tuple[bool, list[str], str]:
+    text = raw.strip()
+    if not text:
+        return True, [], ""
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return False, [], "executor.fallback_order must be a valid JSON array or separator-delimited string"
+        if not isinstance(parsed, list):
+            return False, [], "executor.fallback_order must be a JSON array of tool names"
+        return _validate_fallback_order_list(parsed)
+    parts = _FALLBACK_ORDER_SPLIT_RE.split(text)
+    tokens: list[str] = []
+    for part in parts:
+        tok = part.strip()
+        if not tok:
+            return False, [], "executor.fallback_order contains an empty member"
+        tokens.append(tok)
+    return _validate_fallback_order_list(tokens)
+
+
+def _resolve_executor_fallback_order(
+    data: Optional[dict[str, Any]],
+) -> tuple[list[str], str, list[str]]:
+    warnings: list[str] = []
+    if isinstance(data, dict):
+        sec = data.get("executor")
+        if isinstance(sec, dict) and "fallback_order" in sec:
+            raw = sec.get("fallback_order")
+            if isinstance(raw, list):
+                ok, points, err = _validate_fallback_order_list(raw)
+            elif isinstance(raw, str):
+                ok, points, err = _parse_fallback_order_value(raw)
+            else:
+                ok, points, err = False, [], "executor.fallback_order must be a list of tool names"
+            if not ok:
+                warnings.append(f"Saved executor.fallback_order is invalid ({err}); fell back to default.")
+                return [], "default", warnings
+            if not points:
+                return [], "default", warnings
+            return points, "user-pref:executor.fallback_order", warnings
+    return [], "default", warnings
 
 
 def _load_prefs_file() -> tuple[Optional[dict[str, Any]], Optional[str]]:
@@ -2466,18 +2741,18 @@ def _load_prefs_file() -> tuple[Optional[dict[str, Any]], Optional[str]]:
 def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
     """F-06: return (validator, error_message) for a prefs key, or None if unknown."""
     if key == "default_mode":
-        return (lambda v: v in _PREFS_MODE_ENUM, "default_mode must be one of: ask, auto, semi, manual, single")
+        return (lambda v: v in _PREFS_MODE_ENUM, "default_mode must be one of: smart, ask, auto, semi, manual, single")
     if key == "exchange_root":
         return (lambda v: bool(v.strip()) and "\x00" not in v, "exchange_root must be a non-empty path string")
     if key == "reviewer_a.tool":
         return (
             lambda v: v in _PREFS_REVIEWER_A_TOOLS,
-            "reviewer_a.tool must be one of: current_window, subagent, codexBridge, opencodeHeadlessBridge, opencodeBridge, cli",
+            "reviewer_a.tool must be one of: current_window, subagent, codexBridge, dshHeadlessBridge, opencodeHeadlessBridge, opencodeBridge, cli",
         )
     if key == "reviewer_a.model":
         return (lambda v: "\x00" not in v, "reviewer_a.model must be a string (empty to clear)")
     if key == "reviewer_b.tool":
-        return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
+        return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, dshHeadlessBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
     if key == "reviewer_b.model":
         return (lambda v: "\x00" not in v, "reviewer_b.model must be a string (empty to clear)")
     if key in ("reviewer_a.effort", "reviewer_b.r1_effort", "reviewer_b.r2_effort", "executor.variant"):
@@ -2485,7 +2760,7 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
     if key == "executor.tool":
         return (
             lambda v: v in _PREFS_EXECUTOR_TOOLS,
-            "executor.tool must be one of: opencodeHeadlessBridge, opencodeBridge, codexBridge, cli, main_window, self_subagent, current_window, manual",
+            "executor.tool must be one of: opencodeHeadlessBridge, dshHeadlessBridge, opencodeBridge, codexBridge, cli, main_window, self_subagent, current_window, manual",
         )
     if key == "executor.model":
         return (lambda v: "\x00" not in v, "executor.model must be a string (empty to clear)")
@@ -2511,18 +2786,33 @@ def _resolve_role_pref(
     return default, "default"
 
 
+def _resolve_effective_mode(data: Optional[dict[str, Any]]) -> tuple[str, str, list[str]]:
+    """F-06: shared default_mode resolution with strict enum validation.
+
+    Returns (effective_mode, source, warnings): an invalid RED_BLUE_AUDIT_MODE is
+    ignored with a warning and falls through to saved_mode; an invalid saved_mode
+    falls back to 'smart' with a warning.
+    """
+    env_mode = os.environ.get(ENV_EXCHANGE_MODE, "").strip()
+    saved_mode = data.get("default_mode") if data else None
+    warnings: list[str] = []
+    if env_mode:
+        if env_mode in _PREFS_MODE_ENUM:
+            return env_mode, f"env:{ENV_EXCHANGE_MODE}", warnings
+        warnings.append(f"Env {ENV_EXCHANGE_MODE}={env_mode!r} is invalid; ignored.")
+    if isinstance(saved_mode, str) and saved_mode:
+        if saved_mode in _PREFS_MODE_ENUM:
+            return saved_mode, "user-pref:default_mode", warnings
+        warnings.append(f"Saved default_mode {saved_mode!r} is invalid; fell back to 'smart'.")
+    return "smart", "default", warnings
+
+
 def _cmd_prefs_show() -> int:
     """F-06: strictly read-only; never writes the prefs file."""
     data, err = _load_prefs_file()
     env_mode = os.environ.get(ENV_EXCHANGE_MODE, "").strip()
     env_root = os.environ.get(ENV_EXCHANGE_ROOT, "").strip()
-    saved_mode = data.get("default_mode") if data else None
-    if env_mode:
-        eff_mode, mode_src = env_mode, f"env:{ENV_EXCHANGE_MODE}"
-    elif isinstance(saved_mode, str) and saved_mode:
-        eff_mode, mode_src = saved_mode, "user-pref:default_mode"
-    else:
-        eff_mode, mode_src = "ask", "default"
+    eff_mode, mode_src, pref_warnings = _resolve_effective_mode(data)
     eff_root_path, eff_root_src, _root_warns = resolve_exchange_root()
     ra_tool, ra_tool_src = _resolve_role_pref(
         data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
@@ -2548,11 +2838,14 @@ def _cmd_prefs_show() -> int:
     ex_variant, ex_variant_src = _resolve_role_pref(
         data, "executor", "variant", "", allowed=_PREFS_EFFORT_ENUM
     )
+    ex_fallback_order, ex_fallback_src, fallback_warnings = _resolve_executor_fallback_order(data)
+    pref_warnings.extend(fallback_warnings)
     out = {
         "prefs_path": str(USER_PREFS_PATH),
         "file_exists": USER_PREFS_PATH.is_file(),
         "corrupt": err is not None,
         "error": err,
+        "warnings": pref_warnings,
         "saved": data,
         "env_overrides": {
             ENV_EXCHANGE_MODE: env_mode or None,
@@ -2588,6 +2881,8 @@ def _cmd_prefs_show() -> int:
                 "model_source": ex_model_src,
                 "variant": ex_variant,
                 "variant_source": ex_variant_src,
+                "fallback_order": ex_fallback_order,
+                "fallback_order_source": ex_fallback_src,
             },
         },
     }
@@ -2600,14 +2895,22 @@ def _cmd_prefs_set(key: str, value: str) -> int:
 
     Refuses to silently overwrite a corrupt prefs file.
     """
-    validator = _prefs_set_validator(key)
-    if validator is None:
-        print(f"[ERROR] Unknown prefs key: {key}", file=sys.stderr)
-        return 2
-    check, err_msg = validator
-    if not check(value):
-        print(f"[ERROR] {err_msg}", file=sys.stderr)
-        return 2
+    stored_value: Any = value
+    if key == "executor.fallback_order":
+        ok_fo, parsed_fo, err_fo = _parse_fallback_order_value(value)
+        if not ok_fo:
+            print(f"[ERROR] {err_fo}", file=sys.stderr)
+            return 2
+        stored_value = parsed_fo
+    else:
+        validator = _prefs_set_validator(key)
+        if validator is None:
+            print(f"[ERROR] Unknown prefs key: {key}", file=sys.stderr)
+            return 2
+        check, err_msg = validator
+        if not check(value):
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
+            return 2
     data, err = _load_prefs_file()
     if err is not None:
         print(f"[ERROR] Refusing to overwrite corrupt prefs file: {err}", file=sys.stderr)
@@ -2619,21 +2922,44 @@ def _cmd_prefs_set(key: str, value: str) -> int:
         sec = data.get(section)
         if not isinstance(sec, dict):
             sec = {}
-        sec[sub] = value
+        sec[sub] = stored_value
         data[section] = sec
     else:
-        data[key] = value
+        data[key] = stored_value
+    tmp_path: Optional[pathlib.Path] = None
     try:
         USER_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = USER_PREFS_PATH.parent / (USER_PREFS_PATH.name + ".tmp")
-        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, USER_PREFS_PATH)
+        try:
+            # F-02: unique temp file in the same directory + os.replace for a
+            # race-safe atomic write (no fixed .tmp path that concurrent runs clash on).
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=str(USER_PREFS_PATH.parent),
+                prefix=f".{USER_PREFS_PATH.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = pathlib.Path(fh.name)
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, USER_PREFS_PATH)
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except OSError as exc:
         print(f"[ERROR] Unable to write prefs file ({exc.__class__.__name__})", file=sys.stderr)
         return 2
-    print(json.dumps({"set": key, "value": value, "prefs_path": str(USER_PREFS_PATH)}, ensure_ascii=False))
+    print(json.dumps({"set": key, "value": stored_value, "prefs_path": str(USER_PREFS_PATH)}, ensure_ascii=False))
     return 0
 
 
@@ -2651,6 +2977,187 @@ def _cmd_prefs_reset() -> int:
          "note": "only the skill preference file is reset; MCP/account-pool config untouched"},
         ensure_ascii=False,
     ))
+    return 0
+
+
+def _cmd_prefs_memory(
+    action: str,
+    target: Optional[pathlib.Path],
+    root_arg: Optional[pathlib.Path],
+    point_args: Optional[list[str]],
+    from_stdin: bool,
+) -> int:
+    """F-07: show/set/clear external per-project guardrails memory (outside target/git root)."""
+    if target is None:
+        print("[ERROR] --target is required for prefs memory.", file=sys.stderr)
+        return 2
+    if not target.is_dir():
+        print(f"[ERROR] Target directory not found: {target}", file=sys.stderr)
+        return 2
+    try:
+        resolved = target.resolve()
+    except OSError as exc:
+        print(f"[ERROR] Unable to resolve target ({exc.__class__.__name__})", file=sys.stderr)
+        return 2
+    git_probe = _probe_git_toplevel(resolved)
+    if root_arg is not None:
+        try:
+            memory_root = root_arg.resolve()
+        except OSError as exc:
+            print(f"[ERROR] Unable to resolve --root ({exc.__class__.__name__})", file=sys.stderr)
+            return 2
+    else:
+        memory_root, root_source, _root_warns = resolve_exchange_root(resolved, _git_probe=git_probe)
+        if root_source == "unwritable-fallback" and action in ("set", "clear"):
+            print("[ERROR] No writable exchange root could be resolved; refusing memory write.", file=sys.stderr)
+            return 2
+    ok, err, _mem_dir, mem_path, project_id, slug = _resolve_project_memory_location(
+        resolved, memory_root, git_probe
+    )
+    if not ok or mem_path is None:
+        if action in ("set", "clear"):
+            print(f"[ERROR] {err}", file=sys.stderr)
+            return 2
+        print(json.dumps({
+            "project_id": project_id,
+            "slug": slug,
+            "project_guardrails": [],
+            "project_guardrails_file": None,
+            "memory_root": str(memory_root),
+            "warnings": [f"Project guardrails memory skipped: {err}"],
+            "corrupt": True,
+        }, ensure_ascii=False, indent=2))
+        return 0
+    if action == "show":
+        points, meta, warns, file_str = _read_project_memory_file(mem_path, project_id, slug)
+        print(json.dumps({
+            "project_id": project_id,
+            "slug": slug,
+            "schema_version": PROJECT_MEMORY_SCHEMA_VERSION,
+            "updated_at": meta.get("updated_at"),
+            "project_guardrails": points,
+            "project_guardrails_file": file_str,
+            "memory_root": str(memory_root),
+            "warnings": warns,
+            "corrupt": bool(warns),
+        }, ensure_ascii=False, indent=2))
+        return 0
+    if action == "set":
+        if from_stdin and point_args:
+            print("[ERROR] Use either --point or --from-stdin, not both.", file=sys.stderr)
+            return 2
+        raw_points: list[Any] = []
+        if from_stdin:
+            stdin_text = sys.stdin.read()
+            stripped = stdin_text.strip()
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    print("[ERROR] --from-stdin JSON input must be a valid JSON array of strings.", file=sys.stderr)
+                    return 2
+                if not isinstance(parsed, list):
+                    print("[ERROR] --from-stdin JSON input must be a JSON array of strings.", file=sys.stderr)
+                    return 2
+                raw_points = parsed
+            else:
+                raw_points = [ln for ln in stdin_text.splitlines() if ln.strip()]
+        elif point_args:
+            raw_points = list(point_args)
+        else:
+            print("[ERROR] prefs memory set requires at least one --point or --from-stdin.", file=sys.stderr)
+            return 2
+        ok_pts, points, err_msg = _validate_guardrail_points(raw_points, normalize=True)
+        if not ok_pts:
+            print(f"[ERROR] {err_msg}", file=sys.stderr)
+            return 2
+        if not points:
+            print("[ERROR] prefs memory set requires at least one non-empty guardrail point.", file=sys.stderr)
+            return 2
+        updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = {
+            "schema_version": PROJECT_MEMORY_SCHEMA_VERSION,
+            "project_id": project_id,
+            "slug": slug,
+            "updated_at": updated_at,
+            "points": points,
+        }
+        try:
+            _write_json_atomic_replace(mem_path, payload)
+        except OSError as exc:
+            print(f"[ERROR] Unable to write project memory ({exc.__class__.__name__})", file=sys.stderr)
+            return 2
+        print(json.dumps({
+            "set": True,
+            "project_id": project_id,
+            "slug": slug,
+            "updated_at": updated_at,
+            "project_guardrails": points,
+            "project_guardrails_file": str(mem_path),
+            "memory_root": str(memory_root),
+        }, ensure_ascii=False))
+        return 0
+    if action == "clear":
+        removed = False
+        if mem_path.exists() or mem_path.is_symlink():
+            try:
+                mem_path.unlink()
+                removed = True
+            except OSError as exc:
+                print(f"[ERROR] Unable to clear project memory ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+        print(json.dumps({
+            "cleared": True,
+            "removed": removed,
+            "project_id": project_id,
+            "slug": slug,
+            "project_guardrails": [],
+            "project_guardrails_file": None,
+            "memory_root": str(memory_root),
+        }, ensure_ascii=False))
+        return 0
+    print(f"[ERROR] Unknown memory action: {action}", file=sys.stderr)
+    return 2
+
+
+def _cmd_prefs_probe(target: Optional[pathlib.Path] = None) -> int:
+    """F-06: strictly read-only environment probe; never writes the prefs file.
+
+    Returns one JSON document with the effective prefs state (incl. default_mode),
+    local PATH CLI availability, exchange-root resolution, and a safe recommended
+    fallback for the host-side MCP probe (which this script cannot reach itself).
+    """
+    data, err = _load_prefs_file()
+    eff_mode, mode_src, pref_warnings = _resolve_effective_mode(data)
+
+    eff_root_path, eff_root_src, root_warns = resolve_exchange_root(target)
+    pref_warnings.extend(root_warns)
+
+    cli_probe = {name: shutil.which(name) for name in ("codex", "claude", "opencode")}
+    # The host (not this script) owns the online MCP probe; we only flag the need.
+    mcp_probe_required_by_host = True
+    # Safe fallback when no online MCP is available: prefer a local CLI if present.
+    recommended_fallback = "cli" if any(cli_probe.values()) else "manual"
+
+    out = {
+        "prefs_path": str(USER_PREFS_PATH),
+        "file_exists": USER_PREFS_PATH.is_file(),
+        "corrupt": err is not None,
+        "error": err,
+        "warnings": pref_warnings,
+        "effective": {
+            "default_mode": eff_mode,
+            "default_mode_source": mode_src,
+        },
+        "exchange_root": {
+            "path": str(eff_root_path),
+            "source": eff_root_src,
+        },
+        "cli_probe": cli_probe,
+        "mcp_probe_required_by_host": mcp_probe_required_by_host,
+        "recommended_fallback": recommended_fallback,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2741,62 +3248,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="F-08: exclusive baseline.json write target (must be outside the target repo; "
         "refuses to overwrite an existing baseline.json). Compact output only.",
     )
-
-    p_root = sub.add_parser("resolve-root", help="Resolve writable exchange root directory.")
-    p_root.add_argument("--target", type=pathlib.Path, default=None, help="Optional target project path.")
-
-    p_slug = sub.add_parser("slug", help="Normalize project and task slugs safely.")
-    p_slug.add_argument("project", help="Project name or slug.")
-    p_slug.add_argument("task", help="Task description or slug.")
-
-    p_base = sub.add_parser("baseline", help="Compute deterministic baseline fingerprint JSON.")
-    p_base.add_argument("target", type=pathlib.Path, help="Target project directory.")
-    p_base.add_argument(
-        "--summary-only",
-        action="store_true",
-        help="Emit compact baseline summary only (without file map).",
+    p_init.add_argument(
+        "--memory-root",
+        type=pathlib.Path,
+        default=None,
+        help="F-07: optional explicit exchange root override for reading project guardrails memory (testing isolation).",
     )
 
-    p_diff = sub.add_parser("diff-baseline", help="Check target project for drift against baseline.json/00-task.md.")
+    p_diff = sub.add_parser("diff-baseline", help="Check target project for drift against a saved baseline.json.")
     p_diff.add_argument("target", type=pathlib.Path, help="Target project directory.")
-    p_diff.add_argument("saved", type=pathlib.Path, help="Path to baseline.json or 00-task.md.")
+    p_diff.add_argument("saved", type=pathlib.Path, help="Path to the saved baseline.json.")
 
-    p_stat = sub.add_parser("status", help="Inspect exchange dir round/sign-off status or find active dir.")
-    p_stat.add_argument("exchange_dir", nargs="?", type=pathlib.Path, help="Exchange directory path.")
-    p_stat.add_argument("--find-active", type=pathlib.Path, default=None, help="Find active dir matching target project.")
-    p_stat.add_argument("--root", type=pathlib.Path, default=None, help="Override root when using --find-active.")
-    p_stat.add_argument(
-        "--expected-round",
-        type=int,
-        default=None,
-        help="Optional expected current round k; mismatch is recorded as an anomaly.",
-    )
-    p_stat.add_argument(
-        "--expected-anchor",
-        type=str,
-        default=None,
-        help="Optional expected [ID-ANCHOR] line to enforce reply binding (F-09).",
-    )
-    p_stat.add_argument(
-        "--max-rounds",
-        type=int,
-        default=3,
-        help="F-05: design-phase convergence cap; at round >= max-rounds an unconverged "
-        "state trips the USER_DECIDE circuit breaker (default 3 keeps legacy R3 behavior).",
-    )
-
-    p_led = sub.add_parser("ledger-check", help="Check that all R1 A-xx/B-xx IDs remain tracked and consistent.")
-    p_led.add_argument("exchange_dir", type=pathlib.Path, help="Exchange directory path.")
-
-    p_cr = sub.add_parser("check-round", help="Combined single-process status + ledger-check (F-14).")
-    p_cr.add_argument("exchange_dir", type=pathlib.Path, help="Exchange directory path.")
+    p_cr = sub.add_parser("check-round", help="Combined single-process status + ledger-check (F-03/F-14).")
+    p_cr.add_argument("exchange_dir", nargs="?", type=pathlib.Path, default=None, help="Exchange directory path.")
+    p_cr.add_argument("--find-active", type=pathlib.Path, default=None, help="Find the active exchange dir matching the target project instead of a direct path.")
+    p_cr.add_argument("--root", type=pathlib.Path, default=None, help="Override root when using --find-active.")
     p_cr.add_argument("--expected-round", type=int, default=None, help="Optional expected current round k.")
     p_cr.add_argument("--expected-anchor", type=str, default=None, help="Optional expected [ID-ANCHOR] line.")
     p_cr.add_argument(
         "--max-rounds",
         type=int,
-        default=3,
-        help="F-05: design-phase convergence cap (USER_DECIDE circuit breaker at round >= max-rounds).",
+        default=2,
+        help="F-03/F-05: design-phase convergence cap (USER_DECIDE circuit breaker at round >= max-rounds; default 2).",
     )
 
     p_prefs = sub.add_parser("prefs", help="Inspect and manage the external skill preference file (F-06).")
@@ -2806,6 +3279,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_prefs_set.add_argument("key", help="Preference key (e.g. default_mode, reviewer_b.tool, executor.model).")
     p_prefs_set.add_argument("value", help="New value for the key.")
     prefs_sub.add_parser("reset", help="Reset ONLY the skill preference file (MCP/account pool untouched).")
+    p_prefs_probe = prefs_sub.add_parser("probe", help="Read-only: probe prefs effective state, local CLI, exchange root & MCP fallback.")
+    p_prefs_probe.add_argument("--target", type=pathlib.Path, default=None, help="Optional target project path for exchange-root resolution.")
+    p_prefs_mem = prefs_sub.add_parser("memory", help="F-07: show/set/clear external per-project guardrails memory.")
+    mem_sub = p_prefs_mem.add_subparsers(dest="memory_action", required=True)
+    for mem_action in ("show", "set", "clear"):
+        p_mem = mem_sub.add_parser(mem_action, help=f"{mem_action.capitalize()} per-project guardrails memory.")
+        p_mem.add_argument("--target", required=True, type=pathlib.Path, help="Target project directory.")
+        p_mem.add_argument("--root", type=pathlib.Path, default=None, help="Optional explicit exchange root override.")
+        if mem_action == "set":
+            p_mem.add_argument(
+                "--point",
+                action="append",
+                default=None,
+                help="Guardrail point (repeatable; max 8 items, <=160 chars each).",
+            )
+            p_mem.add_argument(
+                "--from-stdin",
+                action="store_true",
+                help="Read guardrail points from stdin (JSON array or one per line).",
+            )
 
     args = parser.parse_args(argv)
 
@@ -2869,12 +3362,26 @@ def main(argv: Optional[list[str]] = None) -> int:
             if write_status == "exists":
                 print(f"[ERROR] baseline.json already exists; refusing to overwrite: {baseline_path}", file=sys.stderr)
                 return 2
+            if args.memory_root is not None:
+                try:
+                    mem_root = args.memory_root.resolve()
+                except OSError as exc:
+                    print(f"[ERROR] Unable to resolve --memory-root ({exc.__class__.__name__})", file=sys.stderr)
+                    return 2
+            else:
+                mem_root, _mem_source, _mem_root_warns = resolve_exchange_root(resolved, _git_probe=git_probe)
+            guardrails, guardrails_file, guard_warns = _load_project_guardrails(resolved, mem_root, git_probe)
+            for w in guard_warns:
+                print(f"[WARN] {w}", file=sys.stderr)
             print(json.dumps(
                 {
                     "exchange_dir": str(wd),
                     "slugs": slugs,
                     "baseline_summary": summary,
                     "baseline_file": str(baseline_path),
+                    "project_guardrails": guardrails,
+                    "project_guardrails_file": guardrails_file,
+                    "project_guardrails_warnings": guard_warns,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2883,6 +3390,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         root, source, warns = resolve_exchange_root(resolved, _git_probe=git_probe)
         for w in warns:
+            print(f"[WARN] {w}", file=sys.stderr)
+        if args.memory_root is not None:
+            try:
+                mem_root = args.memory_root.resolve()
+            except OSError as exc:
+                print(f"[ERROR] Unable to resolve --memory-root ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+        else:
+            mem_root = root
+        guardrails, guardrails_file, guard_warns = _load_project_guardrails(resolved, mem_root, git_probe)
+        for w in guard_warns:
             print(f"[WARN] {w}", file=sys.stderr)
         base = compute_baseline(resolved, _git_probe=git_probe)
         summary = summarize_baseline(base)
@@ -2898,37 +3416,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             "slugs": slugs,
             "baseline_summary": summary,
             "baseline": base,
+            "project_guardrails": guardrails,
+            "project_guardrails_file": guardrails_file,
+            "project_guardrails_warnings": guard_warns,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if source != "unwritable-fallback" else 2
-
-    if args.cmd == "resolve-root":
-        root, source, warns = resolve_exchange_root(args.target)
-        for w in warns:
-            print(f"[WARN] {w}", file=sys.stderr)
-        print(json.dumps({"root": str(root), "source": source, "warnings": warns}, ensure_ascii=False, indent=2))
-        return 0 if source != "unwritable-fallback" else 2
-
-    if args.cmd == "slug":
-        ps = sanitize_slug(args.project, fallback="project")
-        ts = sanitize_slug(args.task, fallback="audit")
-        print(json.dumps({"project_slug": ps, "task_slug": ts, "combined": f"{ps}-{ts}"}, ensure_ascii=False))
-        return 0
-
-    if args.cmd == "baseline":
-        if not args.target.is_dir():
-            print(f"[ERROR] Target directory not found: {args.target}", file=sys.stderr)
-            return 2
-        data = compute_baseline(args.target)
-        if not data.get("usable_for_diff", True):
-            reasons = baseline_incomplete_reasons(data)
-            print(
-                f"[WARN] Baseline is NOT usable for diff-baseline: {'; '.join(reasons)}",
-                file=sys.stderr,
-            )
-        out_obj = summarize_baseline(data) if args.summary_only else data
-        print(json.dumps(out_obj, ensure_ascii=False, indent=2))
-        return 0
 
     if args.cmd == "diff-baseline":
         if not args.target.is_dir() or not args.saved.is_file():
@@ -2980,7 +3473,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         }, ensure_ascii=False, indent=2))
         return 1 if drifts else 0
 
-    if args.cmd == "status":
+    if args.cmd == "check-round":
+        target_dir = args.exchange_dir
         if args.find_active is not None:
             if args.root is not None:
                 root = args.root
@@ -2990,41 +3484,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print("[ERROR] No writable exchange root could be resolved; refusing to scan.", file=sys.stderr)
                     return 2
             active = find_active_exchange_dirs(root, args.find_active)
-            print(json.dumps({"root": str(root), "active_dirs": [str(p) for p in active]}, ensure_ascii=False, indent=2))
-            return 0 if active else 1
-        if args.exchange_dir is None or not args.exchange_dir.is_dir():
+            if not active:
+                print(json.dumps({"root": str(root), "active_dirs": []}, ensure_ascii=False, indent=2))
+                return 1
+            target_dir = active[0]
+        if target_dir is None or not target_dir.is_dir():
             print("[ERROR] Provide an existing exchange_dir or --find-active <target>.", file=sys.stderr)
-            return 2
-        info = inspect_exchange_status(
-            args.exchange_dir,
-            expected_round=args.expected_round,
-            expected_anchor=args.expected_anchor,
-            max_rounds=args.max_rounds,
-        )
-        print(json.dumps(info, ensure_ascii=False, indent=2))
-        return 1 if info["anomalies"] else 0
-
-    if args.cmd == "ledger-check":
-        if not args.exchange_dir.is_dir():
-            print(f"[ERROR] Exchange directory not found: {args.exchange_dir}", file=sys.stderr)
-            return 2
-        res = check_ledger(args.exchange_dir)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0 if res["ok"] else 1
-
-    if args.cmd == "check-round":
-        if not args.exchange_dir.is_dir():
-            print(f"[ERROR] Exchange directory not found: {args.exchange_dir}", file=sys.stderr)
             return 2
         shared_cache: dict[pathlib.Path, Optional[str]] = {}
         st_info = inspect_exchange_status(
-            args.exchange_dir,
+            target_dir,
             expected_round=args.expected_round,
             expected_anchor=args.expected_anchor,
             file_cache=shared_cache,
             max_rounds=args.max_rounds,
         )
-        led_info = check_ledger(args.exchange_dir, file_cache=shared_cache)
+        led_info = check_ledger(target_dir, file_cache=shared_cache)
         print(json.dumps({"status": st_info, "ledger": led_info}, ensure_ascii=False, indent=2))
         return 1 if (st_info["anomalies"] or (not led_info["ok"] and led_info["status"] != "NOT_READY")) else 0
 
@@ -3035,6 +3510,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             return _cmd_prefs_set(args.key, args.value)
         if args.prefs_action == "reset":
             return _cmd_prefs_reset()
+        if args.prefs_action == "probe":
+            return _cmd_prefs_probe(args.target)
+        if args.prefs_action == "memory":
+            return _cmd_prefs_memory(
+                args.memory_action,
+                args.target,
+                args.root,
+                getattr(args, "point", None),
+                bool(getattr(args, "from_stdin", False)),
+            )
         return 2
 
     return 2

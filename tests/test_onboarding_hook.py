@@ -28,7 +28,9 @@ class TestOnboardingHook(unittest.TestCase):
             self.assertEqual(rc, 0)
             lines = out.getvalue().splitlines()
             self.assertEqual(len(lines), 1, lines)
-            self.assertIn("红蓝对抗 搭配向导", lines[0])
+            self.assertIn("一键直跑", lines[0])
+            self.assertIn("红蓝对抗 <你的任务>", lines[0])
+            self.assertIn("菜单", lines[0])
             self.assertFalse(absent.exists(), "onboarding hook must stay strictly read-only")
 
     def test_existing_prefs_stays_silent_zero_output(self) -> None:
@@ -58,7 +60,8 @@ class TestOnboardingHook(unittest.TestCase):
             )
             self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
             self.assertEqual(len(res_missing.stdout.splitlines()), 1)
-            self.assertIn("红蓝对抗 搭配向导", res_missing.stdout)
+            self.assertIn("一键直跑", res_missing.stdout)
+            self.assertIn("红蓝对抗 <你的任务>", res_missing.stdout)
             self.assertFalse(target.exists())
 
             target.write_text('{"default_mode": "ask"}\n', encoding="utf-8", newline="\n")

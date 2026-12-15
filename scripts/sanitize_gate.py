@@ -14,6 +14,7 @@ Checks (UTF-8 without BOM, strict LF line endings, and secret/IP leak rules):
   - [LEAK-PROXY-URI] Proxy share URI with embedded credential/payload
   - [LEAK-URL-CRED]  URL with embedded credentials (HTTP/SSH/DB/MQ/FTP/LDAP/SMTP)
   - [LEAK-PASSWORD]  Plaintext password/secret value or password hash
+  - [LEAK-EMAIL]     Real email address (RFC example domains & asterisk-masked forms exempt)
   - [LEAK-USER-PATH] Local OS username path (only with --block-user-paths)
 
 Exit codes (priority 2 > 1 > 0):
@@ -219,6 +220,13 @@ URL_AUTHORITY_RE = re.compile(
     r"clickhouse|nats|kafka)://([^\s/<>\"'`#?]+)"
 )
 SAFE_EXAMPLE_HOSTS = frozenset({"example.com", "example.org", "example.net"})
+SAFE_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net"})
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-*])"
+    r"([A-Za-z0-9][A-Za-z0-9._%+\-*]{0,63})@"
+    r"((?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}|localhost)"
+    r"(?![A-Za-z0-9\-])"
+)
 SAFE_URL_CRED_WORDS = frozenset({
     "",
     "user",
@@ -790,6 +798,21 @@ def has_url_cred_leak(line: str) -> bool:
     return False
 
 
+def has_real_email(line: str) -> bool:
+    for m in EMAIL_RE.finditer(line):
+        local = m.group(1)
+        domain = m.group(2).lower()
+        # Explicit asterisk masking (e.g. ab***c@domain) is considered redacted.
+        if "*" in local or "*" in domain:
+            continue
+        if domain == "localhost" or domain.endswith(".localhost"):
+            continue
+        if any(domain == d or domain.endswith("." + d) for d in SAFE_EMAIL_DOMAINS):
+            continue
+        return True
+    return False
+
+
 def is_safe_password_value(val: str, *, quoted: bool, weak_key: bool = False) -> bool:
     if PLACEHOLDER_VAL_RE.match(val):
         return True
@@ -891,6 +914,9 @@ def _scan_text_lines(
                 if tag and tag not in seen_ip_tags:
                     seen_ip_tags.add(tag)
                     findings.append(f"{path_label}:{lineno} [{tag}] Unredacted global/ULA/mapped IPv6 address detected")
+
+        if "@" in line and has_real_email(line):
+            findings.append(f"{path_label}:{lineno} [LEAK-EMAIL] Real email address detected")
 
         if line.count(".") >= 3:
             for m in IPV4_RE.finditer(line):
@@ -1003,15 +1029,16 @@ def scan_file(
     return findings, []
 
 
-def inspect_auditability(
+def _precheck_file(
     path: pathlib.Path,
     root_resolved: Optional[pathlib.Path] = None,
 ) -> tuple[str, Optional[str]]:
-    """Return ('ok'|'oversized'|'binary'|'non-regular'|'io-error', detail).
+    """F-04: single merged zero-open precheck for the batch single-open pipeline.
 
-    V2-04②: when root_resolved is given (directory-origin callers must pass it;
-    direct calls keep the compatible single-argument signature), the path is
-    re-checked to resolve inside the origin root BEFORE any read happens.
+    lstat + symlink resolve + origin-root containment re-check, S_ISREG and
+    st_size pre-check only. NUL/binary detection and the fstat (st_dev, st_ino)
+    TOCTOU identity re-check happen inside the single-open scan_file pipeline.
+    Returns ('ok'|'oversized'|'non-regular'|'io-error', detail).
     """
     try:
         lst = os.lstat(path)
@@ -1031,13 +1058,24 @@ def inspect_auditability(
             return "non-regular", "not a regular file"
         if lst.st_size > MAX_FILE_BYTES:
             return "oversized", f">{MAX_FILE_BYTES} bytes"
-        with path.open("rb") as fh:
-            head = fh.read(4096)
-        if b"\x00" in head:
-            return "binary", "NUL byte detected"
         return "ok", None
     except OSError as exc:
         return "io-error", exc.__class__.__name__
+
+
+def inspect_auditability(
+    path: pathlib.Path,
+    root_resolved: Optional[pathlib.Path] = None,
+) -> tuple[str, Optional[str]]:
+    """Return ('ok'|'oversized'|'non-regular'|'io-error', detail).
+
+    V2-04②: when root_resolved is given (directory-origin callers must pass it;
+    direct calls keep the compatible single-argument signature), the path is
+    re-checked to resolve inside the origin root BEFORE any read happens.
+    F-04: thin public wrapper over the single merged zero-open precheck; binary
+    (NUL) files are rejected at scan time by scan_file's single-open pipeline.
+    """
+    return _precheck_file(path, root_resolved)
 
 
 def _is_within_root(target_resolved: pathlib.Path, root_resolved: pathlib.Path) -> bool:
@@ -1046,32 +1084,6 @@ def _is_within_root(target_resolved: pathlib.Path, root_resolved: pathlib.Path) 
         return True
     except ValueError:
         return False
-
-
-def _inspect_stat_only(
-    path: pathlib.Path,
-    root_resolved: Optional[pathlib.Path] = None,
-) -> tuple[str, Optional[str]]:
-    """F-12: zero-open stat/containment precheck for batch single-open pipeline."""
-    try:
-        lst = os.lstat(path)
-        if stat.S_ISLNK(lst.st_mode):
-            path = path.resolve()
-            lst = os.lstat(path)
-        if root_resolved is not None:
-            try:
-                cur = path.resolve()
-            except OSError as exc:
-                return "io-error", f"resolve-{exc.__class__.__name__}"
-            if not _is_within_root(cur, root_resolved):
-                return "io-error", "outside-origin-root"
-        if not stat.S_ISREG(lst.st_mode):
-            return "non-regular", "not a regular file"
-        if lst.st_size > MAX_FILE_BYTES:
-            return "oversized", f">{MAX_FILE_BYTES} bytes"
-        return "ok", None
-    except OSError as exc:
-        return "io-error", exc.__class__.__name__
 
 
 def _collect_targets_impl(
@@ -1188,10 +1200,6 @@ def collect_targets(
     return _collect_targets_impl(paths, inspector=inspect_auditability)
 
 
-_ORIG_COLLECT_TARGETS = collect_targets
-_ORIG_INSPECT_AUDITABILITY = inspect_auditability
-
-
 def main(argv: Optional[list[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1222,13 +1230,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    # F-12: single-open batch pipeline unless tests patch collect_targets / inspect_auditability.
-    if collect_targets is _ORIG_COLLECT_TARGETS and inspect_auditability is _ORIG_INSPECT_AUDITABILITY:
-        targets, skipped, io_errors, explicit_incomplete, explicit_keys = _collect_targets_impl(
-            args.paths, inspector=_inspect_stat_only
-        )
-    else:
-        targets, skipped, io_errors, explicit_incomplete, explicit_keys = collect_targets(args.paths)
+    # F-04: single safe single-open scan pipeline for every path (no runtime mock
+    # branches); all safety defenses live in _precheck_file + scan_file.
+    targets, skipped, io_errors, explicit_incomplete, explicit_keys = collect_targets(args.paths)
 
     all_findings: list[str] = []
     all_io_errors: list[str] = list(io_errors)

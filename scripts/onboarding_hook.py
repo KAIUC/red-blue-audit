@@ -16,7 +16,7 @@ from typing import Optional
 
 ENV_PREFS_PATH = "RED_BLUE_AUDIT_PREFS_PATH"
 ONBOARDING_HINT = (
-    "[red-blue-audit] 尚未完成首次三角色搭配，发送「红蓝对抗 搭配向导」即可 4 步交互式配置（随时可在菜单修改）。"
+    "[red-blue-audit] 零配置一键直跑：直接发送「红蓝对抗 <你的任务>」即可开审；随时发送「菜单」或「设置」进行微调。"
 )
 
 
