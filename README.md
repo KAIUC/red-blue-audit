@@ -25,6 +25,12 @@
   - 仓外隔离交换目录 + `init-info --write-dir` 原子直写 `baseline.json`（stdout 仅回紧凑摘要）；MCP 支持 `wait_seconds=0` 真异步并行、`reply_file` 自动直落盘（`reply_file` 必须绑定 `<EXCHANGE_DIR>` 本轮回执文件名，禁止覆盖基线与任务单）、首查 `wait_seconds=75` 探明正常推进后穿插 `120–180s` 定时器唤醒（唤醒优先 `status(0)` 快照不叠加 75s，无定时器回退低频 75s）；多目录并发写码默认至多 2–3 个无依赖独立 `WORKSPACE` 工作根，各起单根绑定任务以 `wait_seconds=0` 并行异步派发并绑定独占回执，单批失败严禁盲杀正常推进的兄弟批次；大仓库/大文件优先派只读 `research` 子 Agent 回传 `<=30` 行线索卡；
   - R1 附客观路径与体积清单并要求单命令批量读码；`verify-v2` 纯回归或总 diff `<200` 行强制内联脱敏精简 diff 并默认自动降 `medium`（高危安全/权限或用户显式锁档除外，DSH 将 `medium` 映射为实际 `high`）；阶段 3 打包并发跑三门禁；无头写码端内建防高上下文退化纪律（大文件切片读、合批改码、按模块拆空白会话与心跳用量预警切换）；
   - **仓外写盘提前拆离**：`final-plan.md` 定稿前强制仓外写盘预检并标注 `WORKSPACE` / `PUBLISH` / `NO_WRITE`；含仓外写盘时拆为 2.1 仓内改码与单测（仅 `WORKSPACE`，派写码端，单项目根正向绑定、不扩大 `add_dirs`）与 2.2 仓外发布/迁移（仅 `PUBLISH`，严禁派写码端，留最后一步由主窗确认或给单条命令，表头严禁含「处置」）；含未完成 2.2 项时以 `pending_publish=true` / `待发布：是` 保留未完结恢复标记，发布完成或用户豁免清标前不得提前输出完成标记。
+- **三期 5 项提速能力（三档变速箱 · 秒级信号唤醒 · 结构化体检单）**：
+  - **三档审查变速箱**：`fast` 闪电 / `standard` 标准 / `heavy` 重装甲（默认 `standard`），支持设置表编号 `8` 直改、当次口令「红蓝对抗 闪电/重装甲 <任务>」或 `RED_BLUE_AUDIT_TIER` 覆盖，与运行模式 `0–4` 正交；高危安全/并发/凭据自动升 `heavy`，全档位守本窗只读锁、写前 `diff-baseline` 零漂移与脱敏门禁。
+  - **写码端自动配速**：`executor.variant` 支持 `auto`（`""`/`auto` 严禁直传桥接），派单层按 `fast`/小修/文档/单测→`low`、`standard`/常规→`medium`（DSH 映射实际 `high` 并明示）、`heavy`/高危→`high` 自动解析，显式锁档原样透传；配合阶段 3「写码端施工图纸预打包骨架」（本批根/采纳 ID/目标文件/行号+符号双锚点/改动要点/禁动保护点/生效推理档/唯一 1 条聚合最终验证命令/独占回执）。
+  - **信号文件秒级自动唤醒**：长作业首选 `wait_seconds=0` 拿 `signal_file` → 后台挂起只读 `scripts/wait_signals.py` → 完工秒级唤醒主窗 → `*_status(wait_seconds=0)` 收卷，退出码 `0/1/124/2`；无信号文件或旧桥仍完整保留 `120–180s` 定时器唤醒与 9 条低频兜底契约（`MAX_WAIT_SECONDS=75`、首次探明后穿插，收卷即取消）。
+  - **`diff-baseline --preflight` 体检单内联**：只读直出增删行统计（199/200/201 边界）、编码（BOM/CRLF/非法 UTF-8）、独立 `__pycache__`/`.pyc` 缓存扫描、脱敏汇总与 `<200` 行内联 diff；内联 diff 经内存扫描器二次脱敏校验，命中即抑制为 `None` 并标 `suppressed_due_to_sanitize_findings`；审查端无需重复敲命令核查编码/换行/文件清单与缓存扫描。
+  - **闪电档单端 B 复验与硬封顶**：`review_tier=fast` 设计期无 R1 且已落盘非空 `final-plan.md` 可跳 R1（`FAST_SKIPPED_R1`），复验期允许单端 B 直判（`fast_single_b_verify`，保留 `[REVIEW-INCOMPLETE]` 与盲审自证拦截）；`verify-v3+` 立即熔断 `VERIFY_BUDGET_EXHAUSTED`（`check-round` 退出 1），并强化「无真实触发路径不认 P0（禁 3+ 事件微秒交错静态脑补标 P0）」。
 - **抗偏见、确定性显式 ASCII 令牌与 SSOT 二元硬红线表**：
   - 对端输出严格按不可信待核验数据处理（防间接提示注入）；`E1 > E2 > E3` 证据 3 律、Steelman + YAGNI 压测、R2 单票解冻权、`[ID-ANCHOR]` 防串台与 `[USER-APPROVED]`/`[RE-SIGNED]`/`[USER-REVOKED]` 显式账本；
   - **10 项二元硬红线 + P0 真实场景准入三问**为唯一裁决权威（四维评分 `35/35/15/15` 仅作展示参考）；设计期默认 R1 直出、至多 1 轮 R2（`--max-rounds 2`）；改后盲验至多 1 次定点修复（`fix_budget=1`）+ `verify-v2` 仅核修复点与红线即强制输出三终态收口（取消 `verify-v3` 与复验追加对抗）；
@@ -81,11 +87,13 @@ red-blue-audit/
 ├── scripts/
 │   ├── audit_state.py                        # 零依赖状态机：init-info / diff-baseline / check-round / prefs 四子命令
 │   ├── onboarding_hook.py                    # 零依赖只读 SessionStart 引导钩子（<100ms，已配置静默零输出）
+│   ├── wait_signals.py                       # 零依赖只读信号文件等待器（秒级唤醒，退出码 0/1/124/2）
 │   └── sanitize_gate.py                      # 零依赖脱敏与编码门禁：单次 open() 管道、字符预筛、凭据/IP/用户路径扫描 + UTF-8 无 BOM + LF
 └── tests/
     ├── test_audit_state.py                   # audit_state.py 单元测试（CLI/JSON 契约与显式令牌回归）
     ├── test_doc_contracts.py                 # 文档与规则契约测试（个人路径/链接完整性/子命令白名单/SKILL 硬红线）
     ├── test_onboarding_hook.py               # onboarding_hook.py 离线单测（未配置 1 行提示、已配置静默、只读验证）
+    ├── test_wait_signals.py                  # wait_signals.py 离线行为单测（即时/异步/失败不早退/any/超时/非法路径）
     └── test_sanitize_gate.py                 # sanitize_gate.py 单元测试（含单次 open 与 ReDoS 线性回归）
 ```
 

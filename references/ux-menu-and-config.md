@@ -20,15 +20,15 @@
 ### 2.1 `菜单`（总控菜单，与设置/帮助实时联动）
 
 > 触发时机：**只要进入红蓝对抗（无论单发 `红蓝对抗`、带任务发 `红蓝对抗 <任务>`，还是由技能推荐承接启动），开局首条回复必先完整输出 1 次本总控菜单**，以及用户主动发 `菜单` / `重新检测` 时输出；带任务启动时输出菜单后**不暂停、直接建单开审**，随后的对抗阶段切换顶部改为固定输出动态三端战况卡（4 行骨架见 `SKILL.md` 红线 4）。固定输出要素：
-> ① **本机实时状态 1 行**：角色称呼统一为 `Agent A` / `Agent B` / `🛠️ 写码端` + 当前默认；其中 `Agent A` 为 `subagent` 时标注 `后台子代理（只读·自动带前情）`，为 `current_window` 时标注 `当前窗口（只读）`；`default_mode=smart` 时括注分流关系 `智能直跑（明说改码→1，其余→0）`；若 Codex 在线附账号摘要 1 行（含池模式、健康槽数、当前槽位余量与加速态），若有未完结审查目录附回复 `继续` 提示 1 行；
+> ① **本机实时状态 1 行**：角色称呼统一为 `Agent A` / `Agent B` / `🛠️ 写码端` + 当前默认；同步显示当前审查强度档位（三档变速箱：`fast` 闪电 / `standard` 标准 / `heavy` 重装甲，默认 `standard`，与运行模式 `0–4` 正交）；其中 `Agent A` 为 `subagent` 时标注 `后台子代理（只读·自动带前情）`，为 `current_window` 时标注 `当前窗口（只读）`；`default_mode=smart` 时括注分流关系 `智能直跑（明说改码→1，其余→0）`；若 Codex 在线附账号摘要 1 行（含池模式、健康槽数、当前槽位余量与加速态），若有未完结审查目录附回复 `继续` 提示 1 行；
 > ② **运行模式 `0–4`**：编号永久固定，仅当前最佳可用项标（推荐）；`0`=只审不改（末尾附一键复制续跑句，随时可无缝转阶段 3 改码与盲验），`1`=全自动模式，`2`=半自动模式，`3`=纯手动模式，`4`=单窗口模式（须亲口批准「在本窗口直接修改」才解锁）；
 > ③ **快捷入口 1 行**：`菜单`｜`设置`（看详情，回 `修改` 改配置）｜`帮助`（口令与配置详解）｜`退出`｜`codex账号`。
 
 ### 2.2 `设置`（先看完整详情，说「修改」再出 4 列表格直改，全程不弹窗）
 
 > 执行规则（两步分离，全程不弹 `ask_question`）：
-> 1. **发 `设置`（含 `配置` / `看配置` / `配置引导`）**：先静默只读探测本机工具并调用 `audit_state.py prefs show`，**直接以纯文本完整展示当前生效设置详情，严禁弹出 `ask_question`**：① 基础项（默认运行模式与来源，**须明示对应菜单 `0–4` 的分流关系**，如智能直跑：明说改码 → `1. 全自动模式`，带拒改词或未说要改 → `0. 只审不改`；审查报告根目录、环境变量覆写）；② `Agent A` / `Agent B` / `🛠️ 写码端` 三角色各自的当前工具、实时在线态、模型与推理深度——其中 `Agent A` 为 `subagent` 时明示「兼顾模式：自动透传主窗已拍板边界 + 继承强模型只读并行 + 带证交卷免重读」，为 `current_window` 时明示「主窗直审（大文件自动派轻量只读子代理打下手）」；`Agent B` **须明示加速模式实时状态**（核查当前生效槽位/配置 `service_tier`，标 `已开启 (priority)` 或 `未开启`）与**推理深度模式**（`source="default"` 时写明按任务自动升降规则：首轮常规 `high` / 轻量小改降 `medium` / 高危架构升 `xhigh`，常规 1 轮直出、仅硬红线分歧跑二轮按轻重选 `medium/high/xhigh`，`verify-v1` 默认 `high`、`verify-v2` 纯回归或总 diff `<200` 行默认自动降 `medium`（高危安全/权限或用户显式锁档除外；DSH 将 `medium` 映射为实际 `high`）；`source="user-pref:..."` 时写明已手动锁定不自动升降）；`🛠️ 写码端` 为 `dshHeadlessBridge` 时明示「项目会话隔离 + Windows 工作区自动按需补权」；同时展示**写码备胎顺序**（`executor.fallback_order`，默认空数组沿用默认降级链；非空为有序数组，切换/降级前必做 2 秒后端探活 `dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用，缺少 `backend_probe` 返回时不得认定后端已可用，严格按列表顺序执行，遇 `pause` 或耗尽即暂停报备，绝不静默切出列表或自动解锁模式 4 `current_window`）；③ 末尾附 1 行提示「如需调整，回复 `修改`（或 `修改设置`）打开修改表；切换 Codex 账号回复 `codex账号`；看口令与配置详解回复 `帮助`」。
-> 2. **仅在设置页回复 `修改`，或直接发 `修改设置` / `修改配置` / `改配置` / `搭配向导` / `新手引导` 时**：**严禁弹出 `ask_question`**，直接按正常 Markdown 渲染（不套代码块）输出下方 4 列纯文字直改表（当前生效值加粗、仅编号加反引号，减少反引号灰底干扰），并提示「直接回复 **编号 + 新值** 立即生效，支持一次改多项」。收到修改指令后统一调用 `audit_state.py prefs set <key> <val>` 原子落盘（`4 自动升降` 将 `reviewer_b.r1_effort`/`r2_effort` 置空，`7 默认` 将 `executor.fallback_order` 置空串清回默认降级链，`0` 走 `prefs reset`），完成后立即回显最新完整设置详情并提示菜单顶部状态条已同步联动。（脱离设置页上下文的孤立「修改」或孤立数字严禁误触。）
+> 1. **发 `设置`（含 `配置` / `看配置` / `配置引导`）**：先静默只读探测本机工具并调用 `audit_state.py prefs show`，**直接以纯文本完整展示当前生效设置详情，严禁弹出 `ask_question`**：① 基础项（默认运行模式与来源，**须明示对应菜单 `0–4` 的分流关系**，如智能直跑：明说改码 → `1. 全自动模式`，带拒改词或未说要改 → `0. 只审不改`；当前审查强度档位（`fast` 闪电 / `standard` 标准 / `heavy` 重装甲，默认 `standard`，与模式 `0–4` 正交，环境变量 `RED_BLUE_AUDIT_TIER` 可覆盖）；审查报告根目录、环境变量覆写）；② `Agent A` / `Agent B` / `🛠️ 写码端` 三角色各自的当前工具、实时在线态、模型与推理深度——其中 `Agent A` 为 `subagent` 时明示「兼顾模式：自动透传主窗已拍板边界 + 继承强模型只读并行 + 带证交卷免重读」，为 `current_window` 时明示「主窗直审（大文件自动派轻量只读子代理打下手）」；`Agent B` **须明示加速模式实时状态**（核查当前生效槽位/配置 `service_tier`，标 `已开启 (priority)` 或 `未开启`）与**推理深度模式**（`source="default"` 时写明按任务自动升降规则：首轮常规 `high` / 轻量小改降 `medium` / 高危架构升 `xhigh`，常规 1 轮直出、仅硬红线分歧跑二轮按轻重选 `medium/high/xhigh`，`verify-v1` 默认 `high`、`verify-v2` 纯回归或总 diff `<200` 行默认自动降 `medium`（高危安全/权限或用户显式锁档除外；DSH 将 `medium` 映射为实际 `high`）；`source="user-pref:..."` 时写明已手动锁定不自动升降）；`🛠️ 写码端` 为 `dshHeadlessBridge` 时明示「项目会话隔离 + Windows 工作区自动按需补权」；同时展示**写码备胎顺序**（`executor.fallback_order`，默认空数组沿用默认降级链；非空为有序数组，切换/降级前必做 2 秒后端探活 `dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用，缺少 `backend_probe` 返回时不得认定后端已可用，严格按列表顺序执行，遇 `pause` 或耗尽即暂停报备，绝不静默切出列表或自动解锁模式 4 `current_window`）与写码推理配速（`executor.variant`：`auto` 自动配速或显式锁定 `low/medium/high/xhigh`）；③ 末尾附 1 行提示「如需调整，回复 `修改`（或 `修改设置`）打开修改表；切换 Codex 账号回复 `codex账号`；看口令与配置详解回复 `帮助`」。
+> 2. **仅在设置页回复 `修改`，或直接发 `修改设置` / `修改配置` / `改配置` / `搭配向导` / `新手引导` 时**：**严禁弹出 `ask_question`**，直接按正常 Markdown 渲染（不套代码块）输出下方 4 列纯文字直改表（当前生效值加粗、仅编号加反引号，减少反引号灰底干扰），并提示「直接回复 **编号 + 新值** 立即生效，支持一次改多项」。收到修改指令后统一调用 `audit_state.py prefs set <key> <val>` 原子落盘（`4 自动升降` 将 `reviewer_b.r1_effort`/`r2_effort` 置空，`7 默认` 将 `executor.fallback_order` 置空串清回默认降级链，`8` 写 `review_tier`，`9 自动配速` 将 `executor.variant` 置为 `auto` 或显式锁档 `low/medium/high/xhigh`，`0` 走 `prefs reset`），完成后立即回显最新完整设置详情并提示菜单顶部状态条已同步联动。（脱离设置页上下文的孤立「修改」或孤立数字严禁误触。）
 
 | 编号 | 设置项 | 当前生效 | 可改为 |
 | :---: | :--- | :--- | :--- |
@@ -39,6 +39,8 @@
 | `5` | 🛠️ 写码端 | **<当前工具>** | <按在线态置顶推荐项> / DSH 无头 / 无头 OpenCode / 桌面 OpenCode / Codex 写码 / 主窗口 / 后台分身 / 本窗直改 / CLI / 纯手动 |
 | `6` | 模型 / 报告目录 | **<默认或已指定值>** | 直接说，如 `6 B模型 <模型名>`、`6 写码模型 <模型名>` 或 `6 报告目录 默认` |
 | `7` | 写码备胎顺序 | **<默认降级链 / 已配置顺序>** | 默认（清回空数组）或以 `->` / `,` 分隔的有序列表，如 `7 dshHeadlessBridge -> codexBridge -> pause`（成员仅限写码端枚举与末尾 `pause`，不许重复） |
+| `8` | 审查强度档位（变速箱） | **<当前档位>** | 标准（推荐） / 闪电 / 重装甲 |
+| `9` | 写码推理配速 | **<自动配速（推荐） / 锁定档位>** | 自动配速（推荐） / 锁定 low / 锁定 medium / 锁定 high / 锁定 xhigh |
 | `0` | 恢复默认设置 | — | 重置以上偏好（不动账号池、全局加速开关与项目保护点记忆） |
 
 > 表末附 1 行提示：加速模式跟随全局 `config.toml` 自动同步（显示当前实时态）；切换账号发 `codex账号`；查看每项详细说明发 `帮助`。
@@ -61,11 +63,12 @@
   （直接复用刚定稿方案与基线改码并盲验，不重头双审、不本窗裸改；若刚切过写码端想让旧窗口用新配置，可加一句「先重读最新设置」）
 - **单窗口模式解锁改码（仅模式 `4`）**：`在本窗口直接修改`（未亲口发这句前本窗绝不动文件）
 - **断点续跑未完结审查**：`继续`（检测到未完结审查目录时自动接回进度）
+- **审查强度档位口令（与模式 `0–4` 正交）**：`红蓝对抗 闪电 <任务>`（`fast` 闪电档）/ `红蓝对抗 重装甲 <任务>`（`heavy` 重装甲档），当次覆盖 `review_tier` 偏好；默认 `standard` 标准档，高危安全/并发/凭据自动升 `heavy`
 - **控台快捷词**：`菜单`（看实时状态与 `0–4` 模式）｜`设置`（纯文本看完整详情，不弹窗）｜`修改` / `修改设置`（打开 4 列表格，回「编号 + 新值」直改）｜`codex账号`（查 Codex 账号池余量与热切）｜`帮助`（本手册）｜`退出`（安全中止对抗并释放只读锁）
 
 ---
 
-## 二、各项配置详解（对应「修改设置」编号 `1–7` 与 `0`）
+## 二、各项配置详解（对应「修改设置」编号 `1–9` 与 `0`）
 
 - **`1` 默认运行模式**
   - **智能直跑（推荐）**：按你当次表述自动分流——明说改码走 `1. 全自动`，带拒改词或未说要改走 `0. 只审不改`。
@@ -86,6 +89,13 @@
 - **`7` 写码备胎顺序（`executor.fallback_order`）**
   - 默认空数组 `[]` 沿用默认降级链；可填以 `->` / `,` 分隔的有序列表（如 `dshHeadlessBridge -> codexBridge -> pause`），成员仅限写码端枚举与末尾终止哨兵 `pause`，重复成员、非法成员及非末尾 `pause` 一律拒收；发 `7 默认` 或空串清回默认。
   - 切换/降级写码端前必做 2 秒后端探活（`dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用；缺少 `backend_probe` 返回时不得认定后端已可用）；严格按本顺序执行，遇 `pause` 或备胎耗尽立即暂停报备，严禁静默切到列表外工具/模型，也绝不自动解锁模式 4 `current_window`；写入请求受理未知/超时/断连/回执失败时严禁切备胎重派。
+- **`8` 审查强度档位（变速箱）**
+  - **标准（推荐）**：默认 `standard`，常规双端盲审与常规复验；**闪电（`fast`）**：设计期无 R1 且已落盘非空 `final-plan.md` 可跳 R1（`FAST_SKIPPED_R1`），复验期单端 B 直判（仍保留 `[REVIEW-INCOMPLETE]` 与盲审自证拦截）；**重装甲（`heavy`）**：高危安全/并发/凭据/架构等任务自动升档并加注重装甲审查。
+  - 三档与运行模式 `0–4` 正交；支持设置表直改、当次口令「红蓝对抗 闪电/重装甲 <任务>」或环境变量 `RED_BLUE_AUDIT_TIER` 覆盖；全档位一律守本窗只读锁、写前 `diff-baseline` 零漂移与脱敏门禁。
+- **`9` 写码推理配速（`executor.variant`）**
+  - **自动配速（推荐，`auto` 或空串）**：`""`/`auto` 严禁直传桥接，由派单层按当前档位解析——`fast`/小修/文档/单测→`low`，`standard`/常规→`medium`（DSH 映射实际 `high` 并明示请求档/实际档），`heavy`/高危→`high`；**锁定档位**：显式 `low` / `medium` / `high` / `xhigh` 透传不自动升降。
+- **`0` 恢复默认设置**
+  - 一键恢复默认偏好（`review_tier=standard`、`executor.variant` 清空回自动配速），绝不动账号池、全局加速开关与项目保护点记忆。
 
 ---
 
@@ -100,4 +110,4 @@
 
 ## 三、偏好键结构（统一经 `prefs set` 写入；生效值以 `prefs show` 为准）
 
-`default_mode` / `exchange_root` / `reviewer_a.{tool,model,effort}` / `reviewer_b.{tool,model,r1_effort,r2_effort}` / `executor.{tool,model,variant,fallback_order}`。其中 `executor.fallback_order` 规范化为字符串数组（默认 `[]`，成员限写码端工具枚举与末尾 `pause`），`prefs show` 返回 `fallback_order` 与 `fallback_order_source`；跨会话项目保护点记忆经 `audit_state.py prefs memory show/set/clear --target <TARGET>` 独立管理，存于 `<EXCHANGE_ROOT>/_project-memory/`，不写入偏好文件且 `prefs reset` 不会删除。
+`default_mode` / `exchange_root` / `review_tier` / `reviewer_a.{tool,model,effort}` / `reviewer_b.{tool,model,r1_effort,r2_effort}` / `executor.{tool,model,variant,fallback_order}`。其中 `review_tier` 取 `fast | standard | heavy`（默认 `standard`，`prefs show/probe` 返回 `review_tier` 与 `review_tier_source` 并支持 `RED_BLUE_AUDIT_TIER` 环境变量覆盖）；`executor.variant` 支持 `auto`（自动配速）+ `low | medium | high | xhigh`（显式锁档）+ 空串清空，与 `reviewer_a.effort` / `reviewer_b.r1_effort` / `reviewer_b.r2_effort` 的枚举校验彼此隔离；`executor.fallback_order` 规范化为字符串数组（默认 `[]`，成员限写码端工具枚举与末尾 `pause`），`prefs show` 返回 `fallback_order` 与 `fallback_order_source`；跨会话项目保护点记忆经 `audit_state.py prefs memory show/set/clear --target <TARGET>` 独立管理，存于 `<EXCHANGE_ROOT>/_project-memory/`，不写入偏好文件且 `prefs reset` 不会删除。

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -208,6 +209,23 @@ TASK_TARGET_RE = re.compile(
 )
 TASK_PATH_DECOR_STRIP = "*：: \t`"
 VERIFY_SUBDIR_RE = re.compile(r"^verify-v[1-9]\d*$")
+MAX_VERIFY_VERSION = 2
+_VERIFY_KV_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*•][ \t]*)?[*_`]*([^:：=*\r\n]+?)[*_`]*[ \t]*[=：:][ \t]*[*_`]*(.*)$"
+)
+_VERIFY_VERSION_PREFIX_RE = re.compile(r"^verify-v([1-9]\d*)(?![0-9])")
+_VERIFY_META_VERSION_KEYS = frozenset({
+    "stage", "阶段", "改后复验轮次", "复验轮次", "verify_round",
+})
+_VERIFY_META_LAYOUT_KEYS = frozenset({
+    "stage", "阶段", "改后复验轮次", "复验轮次", "verify_round",
+    "改后复验独立目录", "复验独立目录",
+})
+_VERIFY_META_MARKER_RE = re.compile(r"改后复验(?:轮次|独立目录)")
+_TIER_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*(?:review_tier|tier|intensity|审查档位|审查强度)[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z\u4e00-\u9fff-]+)")
+_LAYOUT_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*review_layout[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z_]+)")
+_FIX_USED_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*fix_used[*_`]*[ \t]*[=：:][ \t]*[*_`]*(\d+)")
+_PREFS_TIER_ENUM = frozenset({"fast", "standard", "heavy"})
 
 
 def sanitize_slug(raw: str, *, max_len: int = 24, fallback: str = "item") -> str:
@@ -920,6 +938,83 @@ def _task_meta_area(text: str) -> str:
     if m:
         return text[: m.start()]
     return text
+
+
+def _task_review_tier(task_text: str) -> str:
+    """P3-05: parse review tier from explicit top metadata key-value line only."""
+    meta = _task_meta_area(task_text)
+    m = _TIER_META_KEY_RE.search(meta)
+    if m:
+        val = m.group(1).strip().lower()
+        aliases = {"闪电": "fast", "标准": "standard", "重装甲": "heavy"}
+        val = aliases.get(val, val)
+        if val in _PREFS_TIER_ENUM:
+            return val
+    return "standard"
+
+
+def _task_review_layout(task_text: str) -> str:
+    """P3-05: parse optional review_layout from top metadata (plan_only/b_only)."""
+    meta = _task_meta_area(task_text)
+    m = _LAYOUT_META_KEY_RE.search(meta)
+    if m:
+        val = m.group(1).strip().lower()
+        if val in ("plan_only", "b_only"):
+            return val
+    return ""
+
+
+def _task_fix_used(task_text: str) -> int:
+    """P3-05: parse fix_used counter from top metadata (default 0)."""
+    meta = _task_meta_area(task_text)
+    m = _FIX_USED_META_KEY_RE.search(meta)
+    if m:
+        try:
+            val = int(m.group(1))
+        except ValueError:
+            return 0
+        return max(0, val)
+    return 0
+
+
+def _extract_verify_version(exchange_dir: pathlib.Path, task_text: str) -> Optional[int]:
+    """P3-06: verify-vN version; directory name is authoritative when standard."""
+    m = re.fullmatch(r"verify-v([1-9]\d*)", exchange_dir.name)
+    if m:
+        return int(m.group(1))
+    meta = _task_meta_area(task_text)
+    for line in meta.splitlines():
+        km = _VERIFY_KV_LINE_RE.match(line)
+        if not km:
+            continue
+        key = km.group(1).strip().strip("*_`").strip().lower()
+        if key not in _VERIFY_META_VERSION_KEYS:
+            continue
+        val = km.group(2).strip().strip("*_`").strip()
+        vm = _VERIFY_VERSION_PREFIX_RE.match(val)
+        if vm:
+            return int(vm.group(1))
+    return None
+
+
+def _is_verify_exchange_dir(exchange_dir: pathlib.Path, task_text: str) -> bool:
+    """P3-06: deterministic verify-directory detection (directory name or explicit meta KV line)."""
+    if VERIFY_SUBDIR_RE.match(exchange_dir.name):
+        return True
+    meta = _task_meta_area(task_text)
+    for line in meta.splitlines():
+        km = _VERIFY_KV_LINE_RE.match(line)
+        if not km:
+            continue
+        key = km.group(1).strip().strip("*_`").strip().lower()
+        if key not in _VERIFY_META_LAYOUT_KEYS:
+            continue
+        val = km.group(2).strip().strip("*_`").strip()
+        if _VERIFY_VERSION_PREFIX_RE.match(val):
+            return True
+        if _VERIFY_META_MARKER_RE.search(key) or _VERIFY_META_MARKER_RE.search(val):
+            return True
+    return False
 
 
 def _is_new_protocol_task(task_text: str) -> bool:
@@ -1659,12 +1754,24 @@ def inspect_exchange_status(
 
     # F-10: single-window (single-agent) mode -- no Agent B exists by design.
     single_agent = _is_single_agent_task(task_text)
-    # F-11: verify-dir detection only from the directory name or the top metadata
-    # area of 00-task.md (before '## 本次审查目标'); task-goal prose is never scanned.
-    is_verify_dir = bool(
-        VERIFY_SUBDIR_RE.match(exchange_dir.name)
-        or VERIFY_TASK_HINT_RE.search(_task_meta_area(task_text))
+    review_tier = _task_review_tier(task_text)
+    review_layout = _task_review_layout(task_text)
+    fix_used = _task_fix_used(task_text)
+    verify_version = _extract_verify_version(exchange_dir, task_text)
+    verify_budget_exhausted = (
+        verify_version is not None and verify_version > MAX_VERIFY_VERSION
     )
+    # F-11: verify-dir detection only from the directory name or explicit top
+    # metadata key-value lines (never free prose under 目标核心维度 or '无 verify-v3').
+    is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
+    fast_single_b_exempt = bool(
+        review_tier == "fast"
+        and is_verify_dir
+        and not verify_budget_exhausted
+        and n_a == 0
+        and n_b >= 1
+    )
+    fast_single_b_verify = False
 
     if has_final:
         _fp_text = _read_cached(exchange_dir / "final-plan.md", cache)
@@ -1675,7 +1782,7 @@ def inspect_exchange_status(
 
     if not has_task:
         anomalies.append("Missing 00-task.md")
-    if n_b > n_a:
+    if n_b > n_a and not fast_single_b_exempt:
         anomalies.append(f"Agent B round (R{n_b}) exceeds Agent A round (R{n_a}); missing r{n_b}-agent-a.md")
     elif n_a - n_b > 1 and not single_agent:
         # F-10: single-window mode has no Agent B, so an A-only round is not a gap.
@@ -1683,7 +1790,9 @@ def inspect_exchange_status(
 
     present_a = set(a_rounds)
     present_b = set(b_rounds)
-    if single_agent:
+    if fast_single_b_exempt:
+        complete_before_k = sorted(n for n in present_b if 1 <= n < k)
+    elif single_agent:
         # F-10: every round below R{k} requires only the Agent A report.
         complete_before_k = sorted(n for n in present_a if 1 <= n < k)
     else:
@@ -1856,7 +1965,31 @@ def inspect_exchange_status(
                 b_analysis["verify_b"] = vb
                 b_analysis["verify_a_pass"] = va["verdict"] == "PASS"
                 b_analysis["verify_b_pass"] = vb["verdict"] == "PASS"
-                if va["verdict"] == "PASS" and vb["verdict"] == "PASS":
+                if fast_single_b_exempt:
+                    fast_single_b_verify = True
+                    b_analysis["fast_single_b_verify"] = True
+                    b_incomplete = (
+                        _has_review_incomplete_marker(b_text)
+                        or _has_review_incomplete_marker(a_text)
+                        or (bool(b_text) and not _r1_b_has_blind_proof(b_text))
+                    )
+                    if b_incomplete:
+                        b_analysis["r1_review_incomplete"] = True
+                        anomalies.append(
+                            "Verify B review incomplete ([REVIEW-INCOMPLETE] or missing blind-review proof)"
+                        )
+                        recommendation = "R1_INCOMPLETE_REVIEW"
+                        decision = "R1_INCOMPLETE_REVIEW"
+                    elif vb["verdict"] == "PASS":
+                        recommendation = "VERIFY_PASS"
+                        decision = "VERIFY_PASS"
+                    elif vb["verdict"] == "BLOCKED" or vb["p0_ids"]:
+                        recommendation = "VERIFY_BLOCKED"
+                        decision = "VERIFY_BLOCKED"
+                    else:
+                        recommendation = "VERIFY_PENDING"
+                        decision = "VERIFY_PENDING"
+                elif va["verdict"] == "PASS" and vb["verdict"] == "PASS":
                     recommendation = "VERIFY_PASS"
                     decision = "VERIFY_PASS"
                 elif va["verdict"] == "BLOCKED" or vb["verdict"] == "BLOCKED" or va["p0_ids"] or vb["p0_ids"]:
@@ -2137,9 +2270,33 @@ def inspect_exchange_status(
         recommendation = f"WAITING_FOR_AGENT_B_R{n_a}"
         decision = "VERIFY_PENDING" if is_verify_dir else "WAIT_B"
 
+    if verify_budget_exhausted:
+        anomalies.append(
+            f"VERIFY_BUDGET_EXHAUSTED: verify-v{verify_version} exceeds "
+            f"MAX_VERIFY_VERSION={MAX_VERIFY_VERSION}; auto-continuation stopped, user decision required"
+        )
+
     if anomalies:
         recommendation = "RESOLVE_ANOMALIES_FIRST"
         decision = "RESOLVE_ANOMALIES_FIRST"
+
+    auto_fix_allowed = bool(
+        not verify_budget_exhausted
+        and verify_version != 2
+        and fix_used < 1
+    )
+    if verify_budget_exhausted or verify_version == 2 or fix_used >= 1:
+        fix_budget_remaining = 0
+    else:
+        fix_budget_remaining = max(0, 1 - fix_used)
+    auto_continue = not verify_budget_exhausted
+
+    if verify_budget_exhausted:
+        recommendation = "STOP_VERIFY_BUDGET_EXHAUSTED_USER_DECIDE"
+        decision = "VERIFY_BUDGET_EXHAUSTED"
+        auto_continue = False
+        auto_fix_allowed = False
+        fix_budget_remaining = 0
 
     return {
         "exchange_dir": str(exchange_dir),
@@ -2153,6 +2310,14 @@ def inspect_exchange_status(
         "b_analysis": b_analysis,
         "decision": decision,
         "recommendation": recommendation,
+        "review_tier": review_tier,
+        "verify_version": verify_version,
+        "verify_max_version": MAX_VERIFY_VERSION,
+        "verify_budget_exhausted": verify_budget_exhausted,
+        "fix_budget_remaining": fix_budget_remaining,
+        "auto_continue": auto_continue,
+        "auto_fix_allowed": auto_fix_allowed,
+        "fast_single_b_verify": fast_single_b_verify,
     }
 
 
@@ -2189,14 +2354,47 @@ def check_ledger(
             task_text = _tt
     single_agent = _is_single_agent_task(task_text)
     new_protocol = _is_new_protocol_task(task_text)
+    review_tier = _task_review_tier(task_text)
+    review_layout = _task_review_layout(task_text)
+    verify_version = _extract_verify_version(exchange_dir, task_text)
+    verify_budget_exhausted = (
+        verify_version is not None and verify_version > MAX_VERIFY_VERSION
+    )
+    is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
+
+    max_a_round = 0
+    max_b_round = 0
+    if exchange_dir.is_dir():
+        try:
+            for _p in exchange_dir.iterdir():
+                if not _p.is_file():
+                    continue
+                _m = ROUND_FILE_RE.fullmatch(_p.name)
+                if not _m:
+                    continue
+                if _m.group(2).lower() == "a":
+                    max_a_round = max(max_a_round, int(_m.group(1)))
+                else:
+                    max_b_round = max(max_b_round, int(_m.group(1)))
+        except OSError:
+            pass
+    fast_b_only_ledger = bool(
+        review_tier == "fast"
+        and is_verify_dir
+        and not verify_budget_exhausted
+        and max_a_round == 0
+        and max_b_round >= 1
+    )
 
     missing_r1: list[str] = []
     r1_texts: dict[str, str] = {}
     for name in ("r1-agent-a.md", "r1-agent-b.md"):
-        if single_agent and name == "r1-agent-b.md":
+        if single_agent and not fast_b_only_ledger and name == "r1-agent-b.md":
             # F-10: single-window mode has no Agent B by design.
             continue
         p = exchange_dir / name
+        if name == "r1-agent-a.md" and fast_b_only_ledger and not p.is_file():
+            continue
         if not p.is_file():
             missing_r1.append(name)
             continue
@@ -2211,11 +2409,12 @@ def check_ledger(
     incomplete_r1: list[str] = []
     if _has_review_incomplete_marker(r1_texts.get("r1-agent-a.md", "")):
         incomplete_r1.append("r1-agent-a.md")
-    if not single_agent:
+    if not single_agent or fast_b_only_ledger:
         r1_b_ledger_text = r1_texts.get("r1-agent-b.md", "")
+        require_b_proof = new_protocol or fast_b_only_ledger
         if (
             _has_review_incomplete_marker(r1_b_ledger_text)
-            or (new_protocol and r1_b_ledger_text and not _r1_b_has_blind_proof(r1_b_ledger_text))
+            or (require_b_proof and r1_b_ledger_text and not _r1_b_has_blind_proof(r1_b_ledger_text))
         ):
             incomplete_r1.append("r1-agent-b.md")
 
@@ -2357,6 +2556,17 @@ def check_ledger(
     missing_a = _display_sorted(hist_a_ids - tracked_a_ids, a_display)
     missing_b = _display_sorted(hist_b_ids - tracked_b_ids, b_display)
 
+    fast_design_skip = bool(
+        review_tier == "fast"
+        and not is_verify_dir
+        and not (exchange_dir / "r1-agent-a.md").exists()
+        and not (exchange_dir / "r1-agent-b.md").exists()
+        and has_final
+        and final_plan_text is not None
+        and bool(final_plan_text.strip())
+    )
+    if fast_design_skip:
+        missing_r1 = []
     ok = bool(
         not missing_r1
         and not incomplete_r1
@@ -2370,7 +2580,10 @@ def check_ledger(
         and not missing_disposition_ids
         and not disposition_mismatches
     )
-    if read_errors:
+    if fast_design_skip and not read_errors and not incomplete_r1:
+        ok = True
+        ledger_status = "FAST_SKIPPED_R1"
+    elif read_errors:
         ledger_status = "READ_ERROR"
     elif missing_r1:
         ledger_status = "MISSING_R1"
@@ -2624,6 +2837,7 @@ def _write_json_atomic_replace(target_path: pathlib.Path, data: Any) -> None:
 
 # F-06: external preference (prefs) deterministic subcommand helpers.
 ENV_EXCHANGE_MODE = "RED_BLUE_AUDIT_MODE"
+ENV_REVIEW_TIER = "RED_BLUE_AUDIT_TIER"
 _PREFS_MODE_ENUM = frozenset({"smart", "ask", "auto", "semi", "manual", "single"})
 _PREFS_REVIEWER_A_TOOLS = frozenset({
     "current_window",
@@ -2647,6 +2861,7 @@ _PREFS_EXECUTOR_TOOLS = frozenset({
     "manual",
 })
 _PREFS_EFFORT_ENUM = frozenset({"xhigh", "high", "medium", "low", ""})
+_PREFS_EXECUTOR_VARIANT_ENUM = _PREFS_EFFORT_ENUM | frozenset({"auto"})
 # F-03: ordered executor fallback list (empty [] = default legacy downgrade chain).
 _PREFS_EXECUTOR_FALLBACK_TOKENS = _PREFS_EXECUTOR_TOOLS | frozenset({"pause"})
 _FALLBACK_ORDER_SPLIT_RE = re.compile(r"\s*(?:->|=>|→|,|>)\s*")
@@ -2744,6 +2959,8 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
         return (lambda v: v in _PREFS_MODE_ENUM, "default_mode must be one of: smart, ask, auto, semi, manual, single")
     if key == "exchange_root":
         return (lambda v: bool(v.strip()) and "\x00" not in v, "exchange_root must be a non-empty path string")
+    if key == "review_tier":
+        return (lambda v: v in _PREFS_TIER_ENUM, "review_tier must be one of: fast, standard, heavy")
     if key == "reviewer_a.tool":
         return (
             lambda v: v in _PREFS_REVIEWER_A_TOOLS,
@@ -2755,8 +2972,13 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
         return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, dshHeadlessBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
     if key == "reviewer_b.model":
         return (lambda v: "\x00" not in v, "reviewer_b.model must be a string (empty to clear)")
-    if key in ("reviewer_a.effort", "reviewer_b.r1_effort", "reviewer_b.r2_effort", "executor.variant"):
+    if key in ("reviewer_a.effort", "reviewer_b.r1_effort", "reviewer_b.r2_effort"):
         return (lambda v: v in _PREFS_EFFORT_ENUM, "effort/variant must be one of: xhigh, high, medium, low, or empty (clear)")
+    if key == "executor.variant":
+        return (
+            lambda v: v in _PREFS_EXECUTOR_VARIANT_ENUM,
+            "executor.variant must be one of: auto, xhigh, high, medium, low, or empty (clear)",
+        )
     if key == "executor.tool":
         return (
             lambda v: v in _PREFS_EXECUTOR_TOOLS,
@@ -2807,12 +3029,31 @@ def _resolve_effective_mode(data: Optional[dict[str, Any]]) -> tuple[str, str, l
     return "smart", "default", warnings
 
 
+def _resolve_effective_tier(data: Optional[dict[str, Any]]) -> tuple[str, str, list[str]]:
+    """P3-04: shared review_tier resolution with strict enum validation."""
+    env_tier = os.environ.get(ENV_REVIEW_TIER, "").strip()
+    saved_tier = data.get("review_tier") if data else None
+    warnings: list[str] = []
+    if env_tier:
+        if env_tier in _PREFS_TIER_ENUM:
+            return env_tier, f"env:{ENV_REVIEW_TIER}", warnings
+        warnings.append(f"Env {ENV_REVIEW_TIER}={env_tier!r} is invalid; ignored.")
+    if isinstance(saved_tier, str) and saved_tier:
+        if saved_tier in _PREFS_TIER_ENUM:
+            return saved_tier, "user-pref:review_tier", warnings
+        warnings.append(f"Saved review_tier {saved_tier!r} is invalid; fell back to 'standard'.")
+    return "standard", "default", warnings
+
+
 def _cmd_prefs_show() -> int:
     """F-06: strictly read-only; never writes the prefs file."""
     data, err = _load_prefs_file()
     env_mode = os.environ.get(ENV_EXCHANGE_MODE, "").strip()
     env_root = os.environ.get(ENV_EXCHANGE_ROOT, "").strip()
+    env_tier = os.environ.get(ENV_REVIEW_TIER, "").strip()
     eff_mode, mode_src, pref_warnings = _resolve_effective_mode(data)
+    eff_tier, tier_src, tier_warnings = _resolve_effective_tier(data)
+    pref_warnings.extend(tier_warnings)
     eff_root_path, eff_root_src, _root_warns = resolve_exchange_root()
     ra_tool, ra_tool_src = _resolve_role_pref(
         data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
@@ -2836,7 +3077,7 @@ def _cmd_prefs_show() -> int:
     )
     ex_model, ex_model_src = _resolve_role_pref(data, "executor", "model", "")
     ex_variant, ex_variant_src = _resolve_role_pref(
-        data, "executor", "variant", "", allowed=_PREFS_EFFORT_ENUM
+        data, "executor", "variant", "", allowed=_PREFS_EXECUTOR_VARIANT_ENUM
     )
     ex_fallback_order, ex_fallback_src, fallback_warnings = _resolve_executor_fallback_order(data)
     pref_warnings.extend(fallback_warnings)
@@ -2850,10 +3091,13 @@ def _cmd_prefs_show() -> int:
         "env_overrides": {
             ENV_EXCHANGE_MODE: env_mode or None,
             ENV_EXCHANGE_ROOT: env_root or None,
+            ENV_REVIEW_TIER: env_tier or None,
         },
         "effective": {
             "default_mode": eff_mode,
             "default_mode_source": mode_src,
+            "review_tier": eff_tier,
+            "review_tier_source": tier_src,
             "exchange_root": str(eff_root_path),
             "exchange_root_source": eff_root_src,
             "reviewer_a": {
@@ -3129,6 +3373,11 @@ def _cmd_prefs_probe(target: Optional[pathlib.Path] = None) -> int:
     """
     data, err = _load_prefs_file()
     eff_mode, mode_src, pref_warnings = _resolve_effective_mode(data)
+    eff_tier, tier_src, tier_warnings = _resolve_effective_tier(data)
+    pref_warnings.extend(tier_warnings)
+    env_mode = os.environ.get(ENV_EXCHANGE_MODE, "").strip()
+    env_root = os.environ.get(ENV_EXCHANGE_ROOT, "").strip()
+    env_tier = os.environ.get(ENV_REVIEW_TIER, "").strip()
 
     eff_root_path, eff_root_src, root_warns = resolve_exchange_root(target)
     pref_warnings.extend(root_warns)
@@ -3145,9 +3394,16 @@ def _cmd_prefs_probe(target: Optional[pathlib.Path] = None) -> int:
         "corrupt": err is not None,
         "error": err,
         "warnings": pref_warnings,
+        "env_overrides": {
+            ENV_EXCHANGE_MODE: env_mode or None,
+            ENV_EXCHANGE_ROOT: env_root or None,
+            ENV_REVIEW_TIER: env_tier or None,
+        },
         "effective": {
             "default_mode": eff_mode,
             "default_mode_source": mode_src,
+            "review_tier": eff_tier,
+            "review_tier_source": tier_src,
         },
         "exchange_root": {
             "path": str(eff_root_path),
@@ -3226,6 +3482,480 @@ def _write_json_exclusive_atomic(target_path: pathlib.Path, data: Any) -> str:
                 pass
 
 
+def _load_sanitize_gate_module() -> Any:
+    """P3-07: load sibling sanitize_gate.py without generating .pyc bytecode."""
+    gate_path = pathlib.Path(__file__).resolve().parent / "sanitize_gate.py"
+    old_flag = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("_rba_sanitize_gate", str(gate_path))
+        if spec is None or spec.loader is None:
+            raise ImportError("unable to build sanitize_gate module spec")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = old_flag
+
+
+def _count_text_lines(path: pathlib.Path) -> Optional[int]:
+    """Count lines of a readable regular text file; None when unavailable/binary."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    if not raw:
+        return 0
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+    return len(text.splitlines())
+
+
+def _parse_numstat_z(raw: str) -> tuple[int, int, bool]:
+    """Parse ``git diff --numstat -z`` output (renames/deletes/binary compatible)."""
+    added = 0
+    deleted = 0
+    complete = True
+    parts = raw.split("\0")
+    if parts and parts[-1] == "":
+        parts.pop()
+    i = 0
+    while i < len(parts):
+        rec = parts[i]
+        fields = rec.split("\t")
+        if len(fields) < 2:
+            complete = False
+            i += 1
+            continue
+        a_s, d_s = fields[0], fields[1]
+        if a_s == "-" or d_s == "-":
+            a_val, d_val = 0, 0
+        else:
+            try:
+                a_val = int(a_s)
+                d_val = int(d_s)
+            except ValueError:
+                a_val, d_val = 0, 0
+                complete = False
+        added += a_val
+        deleted += d_val
+        if len(fields) >= 3 and fields[2] != "":
+            i += 1
+        else:
+            i += 3
+    return added, deleted, complete
+
+
+def _git_numstat_totals(
+    base_root: pathlib.Path, old_head: str, paths: list[str]
+) -> tuple[int, int, bool]:
+    if not old_head:
+        return 0, 0, False
+    if not paths:
+        return 0, 0, True
+    try:
+        proc = subprocess.run(
+            [
+                "git", "--no-optional-locks", "-C", str(base_root),
+                "-c", "core.quotepath=false",
+                "diff", "--numstat", "-z", old_head, "--", *paths,
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        return 0, 0, False
+    if proc.returncode != 0:
+        return 0, 0, False
+    return _parse_numstat_z(proc.stdout or "")
+
+
+def _collect_inline_diff_text(
+    current_mode: str,
+    base_root: pathlib.Path,
+    old_head: str,
+    changed_files: list[dict[str, Any]],
+    untracked_paths: set[str],
+) -> Optional[str]:
+    chunks: list[str] = []
+    if current_mode == "git" and old_head:
+        tracked_paths: set[str] = set()
+        for entry in changed_files:
+            p = entry.get("path")
+            if not isinstance(p, str) or not p:
+                continue
+            if p in untracked_paths:
+                continue
+            tracked_paths.add(p)
+            old_p = entry.get("old_path")
+            if isinstance(old_p, str) and old_p:
+                tracked_paths.add(old_p)
+        if tracked_paths:
+            try:
+                proc = subprocess.run(
+                    [
+                        "git", "--no-optional-locks", "-C", str(base_root),
+                        "-c", "core.quotepath=false",
+                        "diff", "--no-color", "--unified=3", old_head, "--",
+                        *sorted(tracked_paths),
+                    ],
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                return None
+            if proc.returncode != 0:
+                return None
+            if proc.stdout:
+                chunks.append(proc.stdout)
+    for entry in changed_files:
+        p = entry.get("path")
+        if not isinstance(p, str) or not p:
+            continue
+        is_untracked = p in untracked_paths
+        is_added_non_git = current_mode != "git" and entry.get("status") == "added"
+        if not (is_untracked or is_added_non_git):
+            continue
+        fp = base_root / p
+        try:
+            lst = os.lstat(fp)
+        except OSError:
+            continue
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            continue
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        chunk = [f"--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{len(lines)} @@\n"]
+        for ln in lines:
+            chunk.append(f"+{ln}\n")
+        chunks.append("".join(chunk))
+    return "".join(chunks)
+
+
+def _build_diff_preflight(
+    args: Any,
+    saved: dict[str, Any],
+    current: dict[str, Any],
+    resolved_target: pathlib.Path,
+    changed_files: list[dict[str, Any]],
+    diff_complete: bool,
+) -> dict[str, Any]:
+    """P3-07: read-only structured preflight for diff-baseline."""
+    current_mode = current.get("mode")
+    if current_mode == "git" and isinstance(current.get("git_root"), str) and current.get("git_root"):
+        try:
+            base_root = pathlib.Path(current["git_root"]).resolve()
+        except OSError:
+            base_root = resolved_target
+    else:
+        base_root = resolved_target
+
+    baseline_status_map = _parse_porcelain_display_lines(current.get("status_porcelain") or [])
+    untracked_paths = {
+        p for p, (xy, _old) in baseline_status_map.items() if "?" in xy
+    }
+
+    lines_added = 0
+    lines_deleted = 0
+    stats_complete = True
+    if current_mode == "git":
+        saved_dirty = saved.get("dirty_count")
+        if isinstance(saved_dirty, bool) or not isinstance(saved_dirty, int):
+            saved_dirty = len(saved.get("status_porcelain") or [])
+        if saved_dirty > 0:
+            stats_complete = False
+        else:
+            old_head = saved.get("head_full") or ""
+            tracked_paths: set[str] = set()
+            for entry in changed_files:
+                p = entry.get("path")
+                if not isinstance(p, str) or not p:
+                    continue
+                if p in untracked_paths:
+                    continue
+                if entry.get("status") == "worktree_cleared":
+                    continue
+                tracked_paths.add(p)
+                old_p = entry.get("old_path")
+                if isinstance(old_p, str) and old_p:
+                    tracked_paths.add(old_p)
+            a_n, d_n, ok_diff = _git_numstat_totals(base_root, old_head, sorted(tracked_paths))
+            lines_added += a_n
+            lines_deleted += d_n
+            if not ok_diff:
+                stats_complete = False
+            for entry in changed_files:
+                p = entry.get("path")
+                if not isinstance(p, str) or not p or p not in untracked_paths:
+                    continue
+                cnt = _count_text_lines(base_root / p)
+                if cnt is None:
+                    stats_complete = False
+                else:
+                    lines_added += cnt
+    else:
+        for entry in changed_files:
+            p = entry.get("path")
+            if not isinstance(p, str) or not p:
+                continue
+            status = entry.get("status")
+            if status == "added":
+                cnt = _count_text_lines(base_root / p)
+                if cnt is None:
+                    stats_complete = False
+                else:
+                    lines_added += cnt
+            else:
+                # Non-git modified/removed files cannot reconstruct old text -> never fake 0 lines.
+                stats_complete = False
+    changed_lines = lines_added + lines_deleted
+
+    gate = _load_sanitize_gate_module()
+    encoding = {
+        "ok": True,
+        "utf8": True,
+        "bom_files": [],
+        "crlf_files": [],
+        "invalid_utf8_files": [],
+    }
+    sanitize_findings: list[dict[str, Any]] = []
+    scanned_files = 0
+    skipped_count = 0
+    io_errors_count = 0
+    seen_paths: set[str] = set()
+    for entry in changed_files:
+        rel = entry.get("path")
+        if not isinstance(rel, str) or not rel or rel in seen_paths:
+            continue
+        seen_paths.add(rel)
+        fp = base_root / rel
+        try:
+            lst = os.lstat(fp)
+        except OSError:
+            continue
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            skipped_count += 1
+            continue
+        f_list, e_list = gate.scan_file(
+            fp,
+            allow_private_ip=bool(args.allow_private_ip),
+            block_user_paths=bool(args.block_user_paths),
+        )
+        file_skips = sum(1 for e in e_list if e.startswith("[SCAN-SKIP] "))
+        file_io_errors = len(e_list) - file_skips
+        skipped_count += file_skips
+        io_errors_count += file_io_errors
+        if not e_list:
+            scanned_files += 1
+        for finding in f_list:
+            rule_m = re.search(r"\[([A-Za-z0-9_-]+)\]", finding)
+            rule = rule_m.group(1) if rule_m else "UNKNOWN"
+            line_m = re.search(r":(\d+) \[", finding)
+            line_no = int(line_m.group(1)) if line_m else 1
+            if rule == "ENC-BOM":
+                if rel not in encoding["bom_files"]:
+                    encoding["bom_files"].append(rel)
+            elif rule == "ENC-CRLF":
+                if rel not in encoding["crlf_files"]:
+                    encoding["crlf_files"].append(rel)
+            elif rule == "ENC-UTF8":
+                if rel not in encoding["invalid_utf8_files"]:
+                    encoding["invalid_utf8_files"].append(rel)
+            else:
+                sanitize_findings.append({"path": rel, "rule": rule, "line": line_no})
+    encoding["utf8"] = len(encoding["invalid_utf8_files"]) == 0
+    encoding["ok"] = bool(
+        encoding["utf8"]
+        and not encoding["bom_files"]
+        and not encoding["crlf_files"]
+    )
+    sanitize_exit_code = (
+        2 if (io_errors_count > 0 or skipped_count > 0)
+        else (1 if sanitize_findings else 0)
+    )
+    sanitize = {
+        "ok": sanitize_exit_code == 0 and len(sanitize_findings) == 0,
+        "exit_code": sanitize_exit_code,
+        "scanned_files": scanned_files,
+        "skipped_count": skipped_count,
+        "io_errors_count": io_errors_count,
+        "findings_count": len(sanitize_findings),
+        "findings": sanitize_findings,
+    }
+
+    pycache_skip_dirs = frozenset({
+        ".git", "node_modules", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
+    })
+    pycache_dirs = 0
+    pyc_files = 0
+    artifacts: list[str] = []
+    scan_complete = True
+
+    def _add_artifact(rel_path: str) -> None:
+        if len(artifacts) < 50:
+            artifacts.append(rel_path)
+
+    def _on_scan_error(_exc: OSError) -> None:
+        nonlocal scan_complete
+        scan_complete = False
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(
+            resolved_target, topdown=True, followlinks=False, onerror=_on_scan_error
+        ):
+            cur = pathlib.Path(dirpath)
+            kept: list[str] = []
+            for dname in sorted(dirnames):
+                sub = cur / dname
+                if sub.is_symlink():
+                    continue
+                if dname in pycache_skip_dirs:
+                    continue
+                if dname == "__pycache__":
+                    try:
+                        rel_d = sub.relative_to(resolved_target).as_posix()
+                    except ValueError:
+                        rel_d = dname
+                    pycache_dirs += 1
+                    _add_artifact(rel_d)
+                    kept.append(dname)
+                    continue
+                kept.append(dname)
+            dirnames[:] = kept
+            for fname in sorted(filenames):
+                if not fname.endswith(".pyc"):
+                    continue
+                fp = cur / fname
+                try:
+                    lst = os.lstat(fp)
+                except OSError:
+                    scan_complete = False
+                    continue
+                if stat.S_ISLNK(lst.st_mode):
+                    continue
+                try:
+                    rel_f = fp.relative_to(resolved_target).as_posix()
+                except ValueError:
+                    rel_f = fname
+                pyc_files += 1
+                _add_artifact(rel_f)
+    except OSError:
+        scan_complete = False
+    pycache = {
+        "ok": bool(scan_complete and pycache_dirs == 0 and pyc_files == 0),
+        "scan_complete": scan_complete,
+        "pycache_dirs": pycache_dirs,
+        "pyc_files": pyc_files,
+        "artifacts": artifacts,
+    }
+
+    inline_diff: Optional[str] = None
+    inline_omitted_reason: Optional[str] = None
+    if not diff_complete:
+        inline_omitted_reason = "diff_incomplete"
+    elif not stats_complete:
+        inline_omitted_reason = "stats_incomplete"
+    elif not sanitize["ok"]:
+        inline_omitted_reason = "sanitize_not_ok"
+    elif changed_lines >= 200:
+        inline_omitted_reason = "changed_lines_gte_200"
+    else:
+        old_head = saved.get("head_full") or ""
+        collected = _collect_inline_diff_text(
+            current_mode if isinstance(current_mode, str) else "",
+            base_root,
+            old_head if current_mode == "git" else "",
+            changed_files,
+            untracked_paths,
+        )
+        if collected is None:
+            inline_omitted_reason = "inline_diff_collection_failed"
+        elif collected == "":
+            inline_omitted_reason = "empty_diff"
+        else:
+            candidate = collected[:16000]
+            mem_findings = gate._scan_text_lines(
+                candidate,
+                "inline_diff",
+                allow_private_ip=bool(args.allow_private_ip),
+                block_user_paths=bool(args.block_user_paths),
+            )
+            if not mem_findings:
+                # Unified diff prefixes add/del lines with '+'/'-', which would
+                # hide 'key=value' anchors from the line scanner; scan a marker
+                # stripped view as well so deleted/added secrets are caught.
+                unprefixed = []
+                for ln in candidate.split("\n"):
+                    if ln.startswith(("+++", "---")):
+                        unprefixed.append(ln)
+                    elif ln.startswith(("+", "-")):
+                        unprefixed.append(ln[1:])
+                    else:
+                        unprefixed.append(ln)
+                mem_findings = gate._scan_text_lines(
+                    "\n".join(unprefixed),
+                    "inline_diff",
+                    allow_private_ip=bool(args.allow_private_ip),
+                    block_user_paths=bool(args.block_user_paths),
+                )
+            if mem_findings:
+                inline_diff = None
+                inline_omitted_reason = "suppressed_due_to_sanitize_findings"
+            else:
+                inline_diff = candidate
+
+    complete = bool(
+        diff_complete
+        and stats_complete
+        and pycache["scan_complete"]
+        and sanitize["io_errors_count"] == 0
+        and sanitize["skipped_count"] == 0
+    )
+    return {
+        "stats_complete": stats_complete,
+        "lines_added": lines_added,
+        "lines_deleted": lines_deleted,
+        "changed_lines": changed_lines,
+        "encoding": encoding,
+        "pycache": pycache,
+        "sanitize": sanitize,
+        "inline_diff": inline_diff,
+        "inline_diff_omitted_reason": inline_omitted_reason,
+        "complete": complete,
+        "ok": bool(
+            complete
+            and encoding["ok"]
+            and pycache["ok"]
+            and sanitize["ok"]
+        ),
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -3258,6 +3988,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_diff = sub.add_parser("diff-baseline", help="Check target project for drift against a saved baseline.json.")
     p_diff.add_argument("target", type=pathlib.Path, help="Target project directory.")
     p_diff.add_argument("saved", type=pathlib.Path, help="Path to the saved baseline.json.")
+    p_diff.add_argument(
+        "--preflight",
+        action="store_true",
+        help="P3-07: attach structured read-only preflight (stats/encoding/pycache/sanitize/inline_diff).",
+    )
+    p_diff.add_argument(
+        "--block-user-paths",
+        action="store_true",
+        help="P3-07: preflight sanitize scan blocks local OS username paths.",
+    )
+    p_diff.add_argument(
+        "--allow-private-ip",
+        action="store_true",
+        help="P3-07: preflight sanitize scan allows private/CGNAT IPv4 and ULA IPv6.",
+    )
 
     p_cr = sub.add_parser("check-round", help="Combined single-process status + ledger-check (F-03/F-14).")
     p_cr.add_argument("exchange_dir", nargs="?", type=pathlib.Path, default=None, help="Exchange directory path.")
@@ -3454,23 +4199,33 @@ def main(argv: Optional[list[str]] = None) -> int:
             incomplete_reasons.extend(baseline_incomplete_reasons(data, label=label))
 
         if incomplete_reasons:
-            print(json.dumps({
+            payload = {
                 "drifted": None,
                 "drifts": [],
                 "changed_files": [],
                 "diff_complete": False,
                 "incomplete": incomplete_reasons,
-            }, ensure_ascii=False, indent=2))
+            }
+            if args.preflight:
+                payload["preflight"] = _build_diff_preflight(
+                    args, saved, current, resolved_target, [], False
+                )
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 2
         drifts = diff_baselines(saved, current)
         changed_files, diff_complete, diff_warnings = compute_changed_files(saved, current, target=resolved_target)
-        print(json.dumps({
+        payload = {
             "drifted": bool(drifts),
             "drifts": drifts,
             "changed_files": changed_files,
             "diff_complete": diff_complete,
             "diff_warnings": diff_warnings,
-        }, ensure_ascii=False, indent=2))
+        }
+        if args.preflight:
+            payload["preflight"] = _build_diff_preflight(
+                args, saved, current, resolved_target, changed_files, diff_complete
+            )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1 if drifts else 0
 
     if args.cmd == "check-round":

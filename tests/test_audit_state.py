@@ -1162,5 +1162,625 @@ class TestRemovedSubcommands(unittest.TestCase):
                 self.assertIn("invalid choice", err)
 
 
+class TestPrefsReviewTierAndExecutorVariant(unittest.TestCase):
+    def _prefs(self, td: pathlib.Path) -> pathlib.Path:
+        return td / "red-blue-audit.user.json"
+
+    def test_review_tier_show_set_reset_env_priority_and_invalid_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = self._prefs(pathlib.Path(td))
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                with mock.patch.dict(os.environ, {st.ENV_REVIEW_TIER: ""}):
+                    rc, out, _err = _run_main(["prefs", "show"])
+                    data = json.loads(out)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(data["effective"]["review_tier"], "standard")
+                    self.assertEqual(data["effective"]["review_tier_source"], "default")
+                    self.assertIn(st.ENV_REVIEW_TIER, data["env_overrides"])
+
+                    rc_set, out_set, err_set = _run_main(["prefs", "set", "review_tier", "fast"])
+                    self.assertEqual(rc_set, 0, out_set + err_set)
+                    rc_show, out_show, _err_show = _run_main(["prefs", "show"])
+                    shown = json.loads(out_show)
+                    self.assertEqual(rc_show, 0)
+                    self.assertEqual(shown["effective"]["review_tier"], "fast")
+                    self.assertEqual(shown["effective"]["review_tier_source"], "user-pref:review_tier")
+
+                    rc_bad, _out_bad, err_bad = _run_main(["prefs", "set", "review_tier", "bogus"])
+                    self.assertEqual(rc_bad, 2)
+                    self.assertIn("review_tier", err_bad)
+
+                with mock.patch.dict(os.environ, {st.ENV_REVIEW_TIER: "heavy"}):
+                    rc_env, out_env, _err_env = _run_main(["prefs", "show"])
+                    env_data = json.loads(out_env)
+                    self.assertEqual(rc_env, 0)
+                    self.assertEqual(env_data["effective"]["review_tier"], "heavy")
+                    self.assertEqual(env_data["effective"]["review_tier_source"], "env:RED_BLUE_AUDIT_TIER")
+                    rc_probe, out_probe, _err_probe = _run_main(["prefs", "probe"])
+                    probe_data = json.loads(out_probe)
+                    self.assertEqual(rc_probe, 0)
+                    self.assertEqual(probe_data["effective"]["review_tier"], "heavy")
+                    self.assertEqual(probe_data["effective"]["review_tier_source"], "env:RED_BLUE_AUDIT_TIER")
+                    self.assertIn(st.ENV_REVIEW_TIER, probe_data["env_overrides"])
+
+                with mock.patch.dict(os.environ, {st.ENV_REVIEW_TIER: "bogus"}):
+                    rc_inv, out_inv, _err_inv = _run_main(["prefs", "show"])
+                    inv_data = json.loads(out_inv)
+                    self.assertEqual(rc_inv, 0)
+                    self.assertTrue(any("RED_BLUE_AUDIT_TIER" in w for w in inv_data["warnings"]))
+                    self.assertIn(inv_data["effective"]["review_tier"], ("standard", "fast"))
+
+                rc_reset, out_reset, _err_reset = _run_main(["prefs", "reset"])
+                self.assertEqual(rc_reset, 0, out_reset)
+                self.assertFalse(prefs.exists())
+
+        with tempfile.TemporaryDirectory() as td:
+            prefs = self._prefs(pathlib.Path(td))
+            _write_lf(prefs, json.dumps({"review_tier": "bogus"}))
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                with mock.patch.dict(os.environ, {st.ENV_REVIEW_TIER: ""}):
+                    rc, out, _err = _run_main(["prefs", "show"])
+                    data = json.loads(out)
+            self.assertEqual(rc, 0)
+            self.assertEqual(data["effective"]["review_tier"], "standard")
+            self.assertEqual(data["effective"]["review_tier_source"], "default")
+            self.assertTrue(any("review_tier" in w for w in data["warnings"]))
+
+    def test_executor_variant_auto_allowed_but_effort_enums_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs = self._prefs(pathlib.Path(td))
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                rc, out, err = _run_main(["prefs", "set", "executor.variant", "auto"])
+                self.assertEqual(rc, 0, out + err)
+                saved = json.loads(prefs.read_text(encoding="utf-8"))
+                self.assertEqual(saved["executor"]["variant"], "auto")
+                rc_show, out_show, _err_show = _run_main(["prefs", "show"])
+                shown = json.loads(out_show)
+                self.assertEqual(rc_show, 0)
+                self.assertEqual(shown["effective"]["executor"]["variant"], "auto")
+                self.assertEqual(shown["effective"]["executor"]["variant_source"], "user-pref:executor.variant")
+                for key, value in (
+                    ("reviewer_a.effort", "auto"),
+                    ("reviewer_b.r1_effort", "auto"),
+                    ("reviewer_b.r2_effort", "auto"),
+                    ("reviewer_a.effort", "bogus"),
+                ):
+                    with self.subTest(key=key, value=value):
+                        rc_bad, _out_bad, err_bad = _run_main(["prefs", "set", key, value])
+                        self.assertEqual(rc_bad, 2)
+                        self.assertIn("effort", err_bad)
+
+
+class TestReviewTierFastAndVerifyBudget(unittest.TestCase):
+    def test_fast_design_skips_r1_when_final_plan_nonempty_and_no_r1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\nreview_tier=fast\nfix_used=0\n")
+            _write_lf(ex / "final-plan.md", "# final\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["status"]["review_tier"], "fast")
+        self.assertEqual(data["ledger"]["status"], "FAST_SKIPPED_R1")
+        self.assertTrue(data["ledger"]["ok"])
+        self.assertEqual(data["ledger"]["missing_r1"], [])
+
+    def test_fast_design_with_existing_r1_keeps_ledger_id_tracking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\nreview_tier=fast\n")
+            _write_lf(ex / "r1-agent-a.md", "A-01 high\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：未读取对端目录。\nB-01 high\n")
+            _write_lf(ex / "final-plan.md", "# final\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["ledger"]["status"], "FAST_SKIPPED_R1")
+        self.assertIn("A-01", data["ledger"]["missing_a_ids"])
+        self.assertIn("B-01", data["ledger"]["missing_b_ids"])
+
+    def test_fast_verify_single_b_pass_blocked_and_incomplete(self) -> None:
+        cases = (
+            (
+                "pass",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            ),
+            (
+                "blocked",
+                "盲审自证：未读取对端目录。\n改后复验不通过（发现 1 项 P0 阻断，60/100）\n",
+            ),
+            (
+                "incomplete",
+                "[REVIEW-INCOMPLETE] 无法读取源码\n改后复验通过（0 阻断，90/100）\n盲审自证：未读取对端目录。\n",
+            ),
+        )
+        for label, b_text in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "verify-v1"
+                    ex.mkdir()
+                    _write_lf(ex / "00-task.md", "protocol=v2\nreview_tier=fast\n")
+                    _write_lf(ex / "r1-agent-b.md", b_text)
+                    rc, data, _out, _err = _check_round(ex)
+                self.assertEqual(data["status"]["review_tier"], "fast")
+                self.assertTrue(data["status"]["fast_single_b_verify"])
+                self.assertNotIn("r1-agent-a.md", data["ledger"]["missing_r1"])
+                if label == "pass":
+                    self.assertEqual(rc, 0, data)
+                    self.assertEqual(data["status"]["decision"], "VERIFY_PASS")
+                    self.assertEqual(data["ledger"]["incomplete_r1"], [])
+                elif label == "blocked":
+                    self.assertEqual(data["status"]["decision"], "VERIFY_BLOCKED")
+                else:
+                    self.assertEqual(rc, 1, data)
+                    self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+                    self.assertIn("r1-agent-b.md", data["ledger"]["incomplete_r1"])
+                    self.assertEqual(data["ledger"]["status"], "INCOMPLETE_R1")
+
+    def test_fast_verify_single_b_missing_blind_proof_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\nreview_tier=fast\n")
+            _write_lf(ex / "r1-agent-b.md", "改后复验通过（0 阻断，90/100）\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertIn("r1-agent-b.md", data["ledger"]["incomplete_r1"])
+
+    def test_verify_v1_v2_and_verify_v3_v10_hard_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "# task\n")
+            _write_lf(ex / "r1-agent-a.md", "改后复验通过\n")
+            _write_lf(ex / "r1-agent-b.md", "改后复验通过\n")
+            rc1, data1, _out1, _err1 = _check_round(ex)
+        self.assertEqual(rc1, 0)
+        self.assertEqual(data1["status"]["decision"], "VERIFY_PASS")
+        self.assertEqual(data1["status"]["verify_version"], 1)
+        self.assertEqual(data1["status"]["verify_max_version"], 2)
+        self.assertFalse(data1["status"]["verify_budget_exhausted"])
+        self.assertTrue(data1["status"]["auto_fix_allowed"])
+        self.assertEqual(data1["status"]["fix_budget_remaining"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v2"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\n- **目标核心维度**：无 verify-v3 自由描述\n")
+            _write_lf(ex / "r1-agent-a.md", "改后复验通过\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：未读取对端目录。\n改后复验通过\n")
+            rc2, data2, _out2, _err2 = _check_round(ex)
+        self.assertEqual(data2["status"]["verify_version"], 2)
+        self.assertFalse(data2["status"]["verify_budget_exhausted"])
+        self.assertFalse(data2["status"]["auto_fix_allowed"])
+        self.assertEqual(data2["status"]["fix_budget_remaining"], 0)
+        self.assertEqual(data2["status"]["decision"], "VERIFY_PASS")
+
+        for dir_name, ver in (("verify-v3", 3), ("verify-v10", 10)):
+            with self.subTest(dir_name=dir_name):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / dir_name
+                    ex.mkdir()
+                    _write_lf(ex / "00-task.md", "# task\n")
+                    _write_lf(ex / "r1-agent-a.md", "改后复验通过\n")
+                    _write_lf(ex / "r1-agent-b.md", "改后复验通过\n")
+                    _write_lf(ex / "final-plan.md", "改后复验通过\n")
+                    rc, data, _out, _err = _check_round(ex)
+                self.assertEqual(rc, 1, data)
+                self.assertEqual(data["status"]["verify_version"], ver)
+                self.assertTrue(data["status"]["verify_budget_exhausted"])
+                self.assertEqual(data["status"]["decision"], "VERIFY_BUDGET_EXHAUSTED")
+                self.assertEqual(
+                    data["status"]["recommendation"],
+                    "STOP_VERIFY_BUDGET_EXHAUSTED_USER_DECIDE",
+                )
+                self.assertFalse(data["status"]["auto_continue"])
+                self.assertFalse(data["status"]["auto_fix_allowed"])
+                self.assertEqual(data["status"]["fix_budget_remaining"], 0)
+                self.assertTrue(any("VERIFY_BUDGET_EXHAUSTED" in a for a in data["status"]["anomalies"]))
+
+    def test_design_metadata_prose_verify_v3_not_misdetected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "protocol=v2\n- **目标核心维度**：无 verify-v3 自由描述文字\n",
+            )
+            _write_lf(ex / "r1-agent-a.md", "A-01 high\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：未读取对端目录。\nB-01 high\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertFalse(data["status"]["is_verify_dir"])
+        self.assertIsNone(data["status"]["verify_version"])
+        self.assertFalse(data["status"]["verify_budget_exhausted"])
+        self.assertEqual(rc, 0, data)
+
+    def test_nonstandard_dir_explicit_verify_stage_kv_meta_is_capped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "review-round"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\nstage: verify-v3\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertTrue(data["status"]["is_verify_dir"])
+        self.assertEqual(data["status"]["verify_version"], 3)
+        self.assertTrue(data["status"]["verify_budget_exhausted"])
+        self.assertEqual(data["status"]["decision"], "VERIFY_BUDGET_EXHAUSTED")
+        self.assertEqual(rc, 1, data)
+
+
+class TestDiffBaselinePreflight(unittest.TestCase):
+    @staticmethod
+    def _git_available() -> bool:
+        try:
+            proc = subprocess.run(
+                ["git", "--version"], capture_output=True, text=True, check=False, timeout=5
+            )
+        except OSError:
+            return False
+        return proc.returncode == 0
+
+    def _git(self, repo: pathlib.Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            self.skipTest(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+
+    def _init_repo(self, repo: pathlib.Path) -> None:
+        if not self._git_available():
+            self.skipTest("git not available")
+        repo.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "init", "-q")
+        self._git(repo, "config", "user.email", "tester@example.org")
+        self._git(repo, "config", "user.name", "tester")
+        self._git(repo, "config", "core.autocrlf", "false")
+
+    def _make_baseline(self, td: pathlib.Path, repo: pathlib.Path) -> pathlib.Path:
+        wdir = td / "wdir"
+        rc, out, err = _run_main(
+            ["init-info", "--target", str(repo), "--project", "p", "--task", "t",
+             "--write-dir", str(wdir)]
+        )
+        self.assertEqual(rc, 0, out + err)
+        return wdir / "baseline.json"
+
+    def _preflight(self, repo: pathlib.Path, saved: pathlib.Path, *extra: str):
+        rc, out, err = _run_main(
+            ["diff-baseline", str(repo), str(saved), "--preflight", *extra]
+        )
+        return rc, json.loads(out), err, out
+
+    def test_git_clean_then_add_delete_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "a.txt", "a\nb\nc\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+
+            rc0, data0, _err0, _out0 = self._preflight(repo, saved)
+            self.assertEqual(rc0, 0, data0)
+            self.assertFalse(data0["drifted"])
+            self.assertTrue(data0["diff_complete"])
+            pf0 = data0["preflight"]
+            self.assertTrue(pf0["stats_complete"])
+            self.assertEqual(pf0["lines_added"], 0)
+            self.assertEqual(pf0["lines_deleted"], 0)
+            self.assertEqual(pf0["changed_lines"], 0)
+            self.assertTrue(pf0["complete"])
+            self.assertTrue(pf0["ok"])
+
+            _write_lf(repo / "a.txt", "a\nc\nd\n")
+            _write_lf(repo / "u.txt", "x\ny\n")
+            rc1, data1, _err1, out1 = self._preflight(repo, saved)
+            self.assertEqual(rc1, 1, data1)
+            pf = data1["preflight"]
+            self.assertTrue(pf["stats_complete"])
+            self.assertEqual(pf["lines_added"], 3)
+            self.assertEqual(pf["lines_deleted"], 1)
+            self.assertEqual(pf["changed_lines"], 4)
+            self.assertTrue(pf["encoding"]["ok"])
+            self.assertTrue(pf["sanitize"]["ok"])
+            self.assertEqual(pf["sanitize"]["exit_code"], 0)
+            self.assertIsNotNone(pf["inline_diff"])
+            self.assertIn("+d", pf["inline_diff"])
+            self.assertNotIn(str(repo), out1)
+
+    def test_changed_lines_199_200_201_boundaries(self) -> None:
+        for n in (199, 200, 201):
+            with self.subTest(lines=n):
+                with tempfile.TemporaryDirectory() as td:
+                    td = pathlib.Path(td)
+                    repo = td / "repo"
+                    self._init_repo(repo)
+                    _write_lf(repo / "base.txt", "base\n")
+                    self._git(repo, "add", "-A")
+                    self._git(repo, "commit", "-q", "-m", "init")
+                    saved = self._make_baseline(td, repo)
+                    new_text = "".join(f"line{i:03d}\n" for i in range(n))
+                    _write_lf(repo / "new.txt", new_text)
+                    rc, data, _err, _out = self._preflight(repo, saved)
+                    self.assertEqual(rc, 1, data)
+                    pf = data["preflight"]
+                    self.assertTrue(pf["stats_complete"])
+                    self.assertEqual(pf["changed_lines"], n)
+                    if n == 199:
+                        self.assertIsNotNone(pf["inline_diff"])
+                        self.assertIn("line000", pf["inline_diff"])
+                    else:
+                        self.assertIsNone(pf["inline_diff"])
+                        self.assertEqual(pf["inline_diff_omitted_reason"], "changed_lines_gte_200")
+
+    def test_delete_rename_binary_and_untracked_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "del.txt", "d1\nd2\n")
+            _write_lf(repo / "old.txt", "r1\nr2\n")
+            (repo / "bin.dat").write_bytes(b"\x00\x01\x02")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            (repo / "del.txt").unlink()
+            self._git(repo, "mv", "old.txt", "new.txt")
+            (repo / "bin.dat").write_bytes(b"\x00\x09\x09")
+            _write_lf(repo / "u.txt", "u1\nu2\nu3\n")
+            rc, data, _err, out = self._preflight(repo, saved)
+            self.assertEqual(rc, 1, data)
+            self.assertTrue(data["diff_complete"])
+            pf = data["preflight"]
+            self.assertTrue(pf["stats_complete"])
+            self.assertEqual(pf["lines_added"], 3)
+            self.assertEqual(pf["lines_deleted"], 2)
+            self.assertEqual(pf["changed_lines"], 5)
+            self.assertEqual(pf["sanitize"]["exit_code"], 2)
+            self.assertTrue((repo / "new.txt").is_file())
+            self.assertTrue((repo / "bin.dat").is_file())
+            self.assertNotIn(str(repo), out)
+
+    def test_encoding_bom_crlf_invalid_utf8_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            (repo / "bom.txt").write_bytes(b"\xef\xbb\xbfok\n")
+            (repo / "crlf.txt").write_bytes(b"a\r\nb\r\n")
+            (repo / "bad.txt").write_bytes(b"\xff\xfe\n")
+            rc, data, _err, _out = self._preflight(repo, saved)
+            self.assertEqual(rc, 1, data)
+            pf = data["preflight"]
+            enc = pf["encoding"]
+            self.assertIn("bom.txt", enc["bom_files"])
+            self.assertIn("crlf.txt", enc["crlf_files"])
+            self.assertIn("bad.txt", enc["invalid_utf8_files"])
+            self.assertFalse(enc["utf8"])
+            self.assertFalse(enc["ok"])
+            self.assertFalse(pf["ok"])
+
+    def test_pycache_scan_independent_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / ".gitignore", "__pycache__/\n*.pyc\n")
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            cache_dir = repo / "pkg" / "__pycache__"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "x.cpython-311.pyc").write_bytes(b"\x00\x01")
+            (repo / "stray.pyc").write_bytes(b"\x00\x02")
+            rc, data, _err, _out = self._preflight(repo, saved)
+            self.assertEqual(rc, 0, data)
+            pf = data["preflight"]
+            pyc = pf["pycache"]
+            self.assertTrue(pyc["scan_complete"])
+            self.assertEqual(pyc["pycache_dirs"], 1)
+            self.assertEqual(pyc["pyc_files"], 2)
+            self.assertIn("pkg/__pycache__", pyc["artifacts"])
+            self.assertIn("stray.pyc", pyc["artifacts"])
+            self.assertFalse(pyc["ok"])
+            self.assertFalse(pf["ok"])
+            self.assertTrue((cache_dir / "x.cpython-311.pyc").is_file())
+            self.assertTrue((repo / "stray.pyc").is_file())
+
+    def test_sanitize_findings_relative_and_deleted_secret_suppresses_inline(self) -> None:
+        probe_value = "FakeUnitTestSecret#123"
+        pwd_prefix = "pass" + "word" + " = "
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            _write_lf(repo / "secret.txt", f"{pwd_prefix}{probe_value}\n")
+            rc, data, _err, out = self._preflight(repo, saved, "--block-user-paths")
+            self.assertEqual(rc, 1, data)
+            san = data["preflight"]["sanitize"]
+            self.assertEqual(san["exit_code"], 1)
+            self.assertFalse(san["ok"])
+            self.assertGreaterEqual(san["findings_count"], 1)
+            self.assertTrue(any(f["rule"] == "LEAK-PASSWORD" for f in san["findings"]))
+            for f in san["findings"]:
+                self.assertEqual(set(f.keys()), {"path", "rule", "line"})
+                self.assertFalse(pathlib.Path(f["path"]).is_absolute())
+            self.assertNotIn(probe_value, out)
+            self.assertEqual(data["preflight"]["inline_diff_omitted_reason"], "sanitize_not_ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "cfg.txt", f"{pwd_prefix}{probe_value}\nsafe = 1\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            _write_lf(repo / "cfg.txt", "safe = 1\n")
+            rc, data, _err, out = self._preflight(repo, saved)
+            self.assertEqual(rc, 1, data)
+            pf = data["preflight"]
+            self.assertTrue(pf["sanitize"]["ok"])
+            self.assertIsNone(pf["inline_diff"])
+            self.assertEqual(
+                pf["inline_diff_omitted_reason"], "suppressed_due_to_sanitize_findings"
+            )
+            self.assertNotIn(probe_value, out)
+
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            _write_lf(repo / "secret.txt", f"{pwd_prefix}{probe_value}\n")
+            (repo / "data.bin").write_bytes(b"\x00\x01\x02")
+            rc, data, _err, _out = self._preflight(repo, saved)
+            self.assertEqual(rc, 1, data)
+            san = data["preflight"]["sanitize"]
+            self.assertGreaterEqual(san["findings_count"], 1)
+            self.assertGreaterEqual(san["skipped_count"], 1)
+            self.assertEqual(san["exit_code"], 2)
+
+    def test_non_git_modified_stats_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            target = td / "target"
+            target.mkdir()
+            _write_lf(target / "a.txt", "one\ntwo\n")
+            saved = self._make_baseline(td, target)
+            _write_lf(target / "a.txt", "one\nthree\n")
+            rc, data, _err, _out = self._preflight(target, saved)
+            self.assertEqual(rc, 1, data)
+            self.assertTrue(data["diff_complete"])
+            pf = data["preflight"]
+            self.assertFalse(pf["stats_complete"])
+            self.assertFalse(pf["complete"])
+            self.assertFalse(pf["ok"])
+
+    def test_outer_exit_codes_compatible_and_zero_pyc_generated(self) -> None:
+        scripts_before = sorted(p.relative_to(SCRIPTS_DIR).as_posix() for p in SCRIPTS_DIR.rglob("*.pyc"))
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+
+            rc_plain, out_plain, _err_plain = _run_main(
+                ["diff-baseline", str(repo), str(saved)]
+            )
+            self.assertEqual(rc_plain, 0)
+            self.assertNotIn("preflight", json.loads(out_plain))
+
+            rc_ok, data_ok, _err_ok, _out_ok = self._preflight(repo, saved)
+            self.assertEqual(rc_ok, 0, data_ok)
+            self.assertTrue(data_ok["preflight"]["ok"])
+
+            _write_lf(repo / "base.txt", "changed\n")
+            rc_drift, data_drift, _err_drift, _out_drift = self._preflight(repo, saved)
+            self.assertEqual(rc_drift, 1, data_drift)
+
+            bad_saved = td / "bad-baseline.json"
+            payload = json.loads(saved.read_text(encoding="utf-8"))
+            payload["truncated"] = True
+            _write_lf(bad_saved, json.dumps(payload))
+            rc_bad, data_bad, _err_bad, _out_bad = self._preflight(repo, bad_saved)
+            self.assertEqual(rc_bad, 2, data_bad)
+            self.assertFalse(data_bad["diff_complete"])
+            self.assertIn("preflight", data_bad)
+
+        scripts_after = sorted(p.relative_to(SCRIPTS_DIR).as_posix() for p in SCRIPTS_DIR.rglob("*.pyc"))
+        self.assertEqual(scripts_before, scripts_after)
+        self.assertFalse((SCRIPTS_DIR / "__pycache__").exists())
+
+
+class TestFastSingleBRegression(unittest.TestCase):
+    def test_fast_single_b_missing_blind_proof_blocked_for_simplified_task(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "review_tier=fast\n")
+            _write_lf(ex / "r1-agent-b.md", "改后复验通过（0 阻断，90/100）\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertEqual(data["ledger"]["status"], "INCOMPLETE_R1")
+
+    def test_fast_b_only_declared_with_single_window_still_requires_b_blind_proof(self) -> None:
+        task = "protocol=v2\nreview_tier=fast\nreview_layout=b_only\n审查端数：1\n"
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", task)
+            _write_lf(ex / "r1-agent-b.md", "改后复验通过（0 阻断，90/100）\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertEqual(data["ledger"]["status"], "INCOMPLETE_R1")
+
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", task)
+            _write_lf(
+                ex / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertTrue(data["status"]["fast_single_b_verify"])
+
+    def test_fast_b_only_layout_with_actual_a_report_restores_dual_adjudication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\nreview_tier=fast\nreview_layout=b_only\n")
+            _write_lf(ex / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断，60/100）\n")
+            _write_lf(
+                ex / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，95/100）\n",
+            )
+            rc, data, _out, _err = _check_round(ex)
+        self.assertFalse(data["status"]["fast_single_b_verify"])
+        self.assertEqual(data["status"]["decision"], "VERIFY_BLOCKED")
+        self.assertFalse(data["status"]["b_analysis"]["verify_a_pass"])
+        self.assertTrue(data["status"]["b_analysis"]["verify_b_pass"])
+
+    def test_mode4_pure_a_single_window_verify_still_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(ex / "00-task.md", "protocol=v2\n审查端数：1\n")
+            _write_lf(ex / "r1-agent-a.md", "改后复验通过（0 阻断，96/100）\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertFalse(data["status"]["fast_single_b_verify"])
+        self.assertEqual(data["ledger"]["incomplete_r1"], [])
+        self.assertTrue(data["status"]["single_agent"])
+
+
 if __name__ == "__main__":
     unittest.main()

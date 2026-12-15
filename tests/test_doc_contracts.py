@@ -404,6 +404,135 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
             self.assertIn("强制内联脱敏精简 diff 并默认自动降 `medium`", readme)
 
 
+class TestBatchW3Contracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        cls.ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
+        cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
+        readme_path = ROOT / "README.md"
+        cls.readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
+
+    def test_signal_wake_preferred_with_timer_fallback(self) -> None:
+        self.assertIn("**信号文件秒级自动唤醒（长作业首选）**", self.ch)
+        self.assertIn("scripts/wait_signals.py", self.ch)
+        self.assertIn("**低频等待与定时器穿插（无信号文件/旧桥/无后台唤醒兜底）**", self.ch)
+        self.assertIn("wait_seconds=0", self.ch)
+        if self.readme is not None:
+            self.assertIn("信号文件秒级自动唤醒", self.readme)
+            self.assertIn("120–180s", self.readme)
+            self.assertIn("定时器唤醒", self.readme)
+
+    def test_settings_table_rows_eight_and_nine(self) -> None:
+        self.assertRegex(self.ux, r"\| `8` \| 审查强度档位（变速箱） \|")
+        self.assertRegex(self.ux, r"\| `9` \| 写码推理配速 \|")
+        self.assertIn("标准（推荐） / 闪电 / 重装甲", self.ux)
+        self.assertIn(
+            "自动配速（推荐） / 锁定 low / 锁定 medium / 锁定 high / 锁定 xhigh",
+            self.ux,
+        )
+        self.assertRegex(self.ux, r"\| `7` \| 写码备胎顺序 \|")
+        self.assertRegex(self.ux, r"\| `0` \| 恢复默认设置 \|")
+        self.assertIn("`8` 审查强度档位（变速箱）", self.ux)
+        self.assertIn("`9` 写码推理配速", self.ux)
+        self.assertIn("`review_tier`", self.ux)
+        self.assertIn("executor.variant", self.ux)
+        self.assertIn("支持 `auto`", self.ux)
+
+    def test_three_tier_gearbox_docs(self) -> None:
+        for literal in (
+            "三档变速箱",
+            "`fast` 闪电 / `standard` 标准 / `heavy` 重装甲",
+            "与运行模式 `0–4` 正交",
+            "红蓝对抗 闪电/重装甲 <任务>",
+            "RED_BLUE_AUDIT_TIER",
+        ):
+            with self.subTest(doc="skill", literal=literal):
+                self.assertIn(literal, self.skill)
+        self.assertIn("审查强度档位（变速箱）", self.ux)
+        self.assertIn("三档变速箱", self.ch)
+        self.assertIn("闪电", self.ux)
+        self.assertIn("重装甲", self.ux)
+        if self.readme is not None:
+            self.assertIn("三档审查变速箱", self.readme)
+
+    def test_write_auto_effort_and_construction_drawing(self) -> None:
+        for literal in (
+            "写码端自动配速映射",
+            "`\"\"`/`auto`",
+            "严禁直传桥接",
+            "小修 / 文档 / 单测→`low`",
+            "`standard` 标准档 / 常规→`medium`",
+            "DSH 映射实际 `high`",
+            "`heavy` 重装甲档 / 高危",
+            "显式锁定 `low`/`medium`/`high`/`xhigh` 时原样透传",
+            "施工图纸预打包硬纪律",
+            "精准派单要素",
+            "唯一 1 条聚合最终验证命令",
+        ):
+            with self.subTest(doc="channel", literal=literal):
+                self.assertIn(literal, self.ch)
+        for literal in (
+            "review_tier=standard",
+            "fix_used=0",
+            "写码端施工图纸预打包骨架",
+            "行号+符号双锚点",
+            "唯一 1 条聚合最终验证命令",
+            "本批次独占回执",
+        ):
+            with self.subTest(doc="templates-debate", literal=literal):
+                self.assertIn(literal, self.tpl)
+        for literal in (
+            "写码端施工图纸要素",
+            "本批根（`WORKSPACE` 单项目根）",
+            "行号+符号双锚点",
+            "唯一 1 条聚合最终验证命令",
+        ):
+            with self.subTest(doc="manual-handoff", literal=literal):
+                self.assertIn(literal, self.hand)
+
+    def test_no_real_trigger_no_p0_contract(self) -> None:
+        for doc_label, text in (
+            ("skill", self.skill),
+            ("channel", self.ch),
+            ("manual", self.hand),
+        ):
+            with self.subTest(doc=doc_label):
+                self.assertIn("无真实触发路径不认 P0", text)
+                self.assertIn("`>=3` 个独立事件微秒级同刻交错", text)
+                self.assertIn("剩余风险备忘", text)
+        self.assertIn("剩余风险列表禁写 `[P0]`", self.hand)
+        if self.readme is not None:
+            self.assertIn("无真实触发路径不认 P0", self.readme)
+
+    def test_preflight_inline_guidance_contract(self) -> None:
+        for doc_label, text in (
+            ("skill", self.skill),
+            ("channel", self.ch),
+            ("manual", self.hand),
+        ):
+            with self.subTest(doc=doc_label):
+                self.assertIn("diff-baseline --preflight", text)
+        self.assertIn("无需重复敲命令核查编码/换行/文件清单与缓存扫描", self.ch)
+        self.assertIn("无需重复敲命令核查编码/换行/文件清单与缓存扫描", self.hand)
+        self.assertIn("VERIFY_BUDGET_EXHAUSTED", self.skill)
+        self.assertIn("fast_single_b_verify", self.ch)
+        if self.readme is not None:
+            self.assertIn("diff-baseline --preflight", self.readme)
+            self.assertIn("suppressed_due_to_sanitize_findings", self.readme)
+            self.assertIn("三期 5 项提速能力", self.readme)
+
+    def test_audit_state_top_level_four_subcommands_only(self) -> None:
+        src = (ROOT / "scripts" / "audit_state.py").read_text(encoding="utf-8")
+        top_level = set(re.findall(r'(?<![A-Za-z0-9_])sub\.add_parser\("([^"]+)"', src))
+        self.assertEqual(top_level, VALID_SUBCOMMANDS)
+        self.assertIn('"--preflight"', src)
+        self.assertIn('"--block-user-paths"', src)
+        self.assertIn('"--allow-private-ip"', src)
+
+
 class TestSanitizeGateIntegration(unittest.TestCase):
     def test_gate_exits_zero_on_repo_docs_and_scripts(self) -> None:
         args = [sys.executable, "-B", "scripts/sanitize_gate.py", "--block-user-paths", "SKILL.md"]

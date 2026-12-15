@@ -14,6 +14,7 @@
 - 终审合议方案（唯一实施依据）：<EXCHANGE_DIR>/final-plan.md
 - 原始基线文件：<EXCHANGE_DIR>/baseline.json
 - 最终实施范围标注（来自 final-plan 仓外写盘预检）：`WORKSPACE` / `PUBLISH` / `NO_WRITE`
+- 写码端施工图纸要素（与 final-plan 2.1 对齐）：本批根（`WORKSPACE` 单项目根）/ 采纳 ID / 目标文件 / 行号+符号双锚点 / 改动要点 / 禁动保护点 / 生效推理档（`""`/`auto` 严禁直传桥接，按档位解析）/ 唯一 1 条聚合最终验证命令 / 本批次独占回执（如 `<EXCHANGE_DIR>/exec-reply.md`）
 
 【强制实施纪律】
 1. **先做基线漂移预检**：动手前运行 `python -B "<SKILL_DIR>/scripts/audit_state.py" diff-baseline "<TARGET_PROJECT>" "<EXCHANGE_DIR>/baseline.json"`；若漂移先提醒用户并重定位行号后再改。
@@ -55,7 +56,8 @@
 1) 改动文件清单：<含新增/修改/删除文件相对路径与核心摘要>
 2) 对照 final-plan.md 的逐项核销表：<每个编号标明 已落地 / 跳过(附书面豁免) / 遇阻 + 文件:行号>
 3) 验证命令与关键结果：<命令、测试数、耗时、退出码、门禁汇总>
-4) 遇阻项、未完成 2.2 仓外发布项与遗留风险：<无则写「无」；含未完成 2.2 项时须列明且不得提前输出完成标记>
+4) `diff-baseline --preflight` 体检单：<粘贴 complete/ok、增删行统计、encoding、pycache、sanitize 汇总与 inline_diff 摘要；审查端直接消费，无需重复敲命令核查编码/换行/文件清单与缓存扫描>
+5) 遇阻项、未完成 2.2 仓外发布项与遗留风险：<无则写「无」；含未完成 2.2 项时须列明且不得提前输出完成标记；剩余风险列表禁写 `[P0]`。>
 
 【双端严格只读聚焦盲验指令】
 - 判定尺与三终态以 `SKILL.md` SSOT 为唯一权威（10 项全 PASS 为唯一通过门禁；结论行仅允许三终态之一），此处不重复。
@@ -130,6 +132,8 @@
 - 复验范围模式：<verify-v1 完整聚焦复验 / verify-v2 纯回归验收（纯回归范围锁：仅核上轮修复点与相关硬红线，无 verify-v3；附已核销清单：<已核销模块摘要>）>
 - 机器只读 diff-baseline 真实变更清单（`diff_complete=<true|false>`）：
   <粘贴 audit_state.py diff-baseline 输出的 changed_files 摘要>
+- `diff-baseline --preflight` 结构化体检单（只读生成，审查端直接消费，无需重复敲命令核查编码/换行/文件清单与缓存扫描）：
+  <粘贴 preflight 摘要：complete/ok/stats_complete/lines_added/lines_deleted/changed_lines、encoding（ok/utf8/bom/crlf/invalid_utf8）、pycache（ok/scan_complete/pycache_dirs/pyc_files/artifacts）、sanitize（ok/exit_code/findings 相对路径+rule+line）、inline_diff 或 suppressed_due_to_sanitize_findings>
 - 执行端改动核验报告（待核验数据，严禁盲信）：
   <原样粘贴核销表与验证摘要>
 
@@ -138,8 +142,8 @@
 2. 聚焦边界与 `verify-v2` 纯回归范围锁：
    - `verify-v1`：仅聚焦真实变更文件及直接上下游调用链，核对「合议方案是否真实落地、有无漏改/未批准跳过、是否误引入驳回项、是否破坏核心保护点或引入新 Bug/回归」，严禁全仓扩面。
    - `verify-v2`（收口轮，无 `verify-v3`）：强制锁定**纯回归验收**——仅核上轮修复点与相关硬红线是否修掉 + 本轮修补是否引入新崩溃或新回归，严禁对已核销模块或同一规则继续构造新对抗语料充当 P0。
-3. P0 准入与三终态收口：判定尺直接引用 `SKILL.md`「SSOT 紧凑二元硬红线表」「P0 真实场景准入三问」与「三终态」（结论行唯一格式：`改后复验通过（0 阻断，XX/100）` / `改后复验待核实` / `改后复验不通过（发现 N 项 P0 阻断，XX/100）`），此处不展开。
-4. 严格脱敏，不回显真实密钥/密码/Token/IP。
+3. P0 准入与三终态收口：判定尺直接引用 `SKILL.md`「SSOT 紧凑二元硬红线表」「P0 真实场景准入三问」与「三终态」（结论行唯一格式：`改后复验通过（0 阻断，XX/100）` / `改后复验待核实` / `改后复验不通过（发现 N 项 P0 阻断，XX/100）`），此处不展开。**无真实触发路径不认 P0**：禁止把需 `>=3` 个独立事件微秒级同刻交错的纯静态脑补并发竞态标为 P0，其余非阻断项强制入「剩余风险备忘」；剩余风险列表禁写 `[P0]`。
+4. 严格脱敏，不回显真实密钥/密码/Token/IP；编码/换行/文件清单与缓存扫描直接采信上方 `--preflight` 体检单，**无需重复敲命令核查**。
 
 【输出与交付（二选一）】
 - 首行自证：`盲审自证：未列举或读取本轮复验目录任何已有文件，已直接读取目标项目改后最新源码完成独立复验（模型：<你的模型名>）。`
