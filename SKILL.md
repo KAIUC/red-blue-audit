@@ -15,13 +15,14 @@ description: >-
 3. **实施盲验**：写前 `diff-baseline` + 前置注入硬红线自检表 → 实施 1 次并自测全绿 → `verify-v1` 独立盲验 1 次。
 4. **定案收口**：按「一、SSOT 硬红线表」预算与三终态收口（「通过」末行输出 `✅✅✅已完成修改✅✅✅`）。
 
-## 按需分片路由（严禁无条件整读无关分片）
+## 按需分片路由（严禁无条件整读无关分片；全自动带任务直跑热路径免预读 `ux-menu-and-config.md`、`templates-manual-handoff.md` 与 `channel-fallback-and-cli.md`）
 
-- 显性入口 `菜单 / 设置 / 帮助 / 退出` 与开局总控菜单（旧别名静默兼容不上首屏）→ [`ux-menu-and-config.md`](./references/ux-menu-and-config.md)（按节读取）
+- 显性入口 `菜单 / 设置 / 帮助 / 退出` 与完整菜单/直改表（旧别名静默兼容不上首屏；全自动直跑直接输出 `init-info` 返回的 3 行 `startup_menu`，无需预读本分片）→ [`ux-menu-and-config.md`](./references/ux-menu-and-config.md)（按节读取）
 - `codex账号` 及其变体 → [`codex-accounts.md`](./references/codex-accounts.md)（仅触发时加载）
 - 阶段 1–3 模板（任务单/R1/R2 提示词/签收表/final-plan 骨架）→ [`templates-debate.md`](./references/templates-debate.md)
-- MCP 通道（模式 1 / 2）与本机异构 CLI 隔离只读中继 → [`channel-mcp.md`](./references/channel-mcp.md)
-- 手动（模式 3）/ 半自动（模式 2）/ 模式 4 转主窗（实施/修正/拍板与盲验模板）→ [`templates-manual-handoff.md`](./references/templates-manual-handoff.md)
+- MCP 全自动热路径派单协议（模式 1 铁三角）→ [`channel-mcp.md`](./references/channel-mcp.md)
+- 低频冷分片（正交视角、多目录并发与冷备选写码端、通道 A 半自动、定时器兜底、本机异构 CLI 隔离只读中继；全自动热路径免预读）→ [`channel-fallback-and-cli.md`](./references/channel-fallback-and-cli.md)
+- 手动（模式 3）/ 半自动（模式 2）/ 模式 4 转主窗（实施/修正/拍板与盲验模板；全自动热路径免预读）→ [`templates-manual-handoff.md`](./references/templates-manual-handoff.md)
 - 可选宿主 `SessionStart` 引导钩子（一键直跑下为可选兼容项）→ [`onboarding-hook.md`](./references/onboarding-hook.md)
 
 ---
@@ -45,7 +46,7 @@ description: >-
 
 **三终态**：**通过**（10 项全 PASS → 最末行输出 `✅✅✅已完成修改✅✅✅`）；**待核实**（无已证实真实 P0，但缺验证证据/未批跳过/双端证据冲突）；**不通过**（真硬红线 FAIL 且 1 次定点修复后仍 FAIL）。E3 仅触发补充验证，严禁单独作 P0。**防放水底线**：存在任意已证实真实 P0 或必跑验证未通过时，即使口头评分 `>= 90` 亦绝不放行。
 
-**P0 真实场景准入三问**（硬红线真实触发判定尺，须同时全答「是」；任一答「否」立即降级为非阻断「剩余风险备忘」，禁触发返工）：① 正常真实使用（非刻意构造对抗语料/极端 mock）能否稳定触发？② 会否致主流程崩溃、核心方案漏改/阳奉阴违、数据损坏、安全/脱敏漏报或既有单测/保护点回归？③ 是否为独立新问题，而非上轮同规则/正则/词库补丁的「换说法变体」？**无真实可触发阻塞 Bug 即放行（无真实触发路径不认 P0 铁律）**：仅当正常真实业务路径可稳定触发，且导致主流程崩溃、核心业务计算或状态错误、数据损坏/丢失、越权/脱敏泄漏、核心定稿项漏改或阳奉阴违、或既有单测/核心保护点回归时，方可标为阻塞并阻断；以下三类强制降级为非阻断「剩余风险备忘」（禁阻断、禁写 `[P0]`、禁编 `A-/B-` ID）：(a) 须靠人工硬拼矛盾入参或真实外部接口/上游数据根本不存在的内部哨兵字段组合才能复现的极端理论边界；(b) 需 `>=3` 个独立事件微秒级同刻交错的纯静态脑补并发竞态；(c) 纯代码风格、命名偏好、未要求的额外测试覆盖挑刺。无真实阻塞时极简签过（须保留机器校验必填结构），有真阻塞精炼写清位置、触发路径与最小改法。
+**P0 真实场景准入三问**（硬红线真实触发判定尺，须同时全答「是」；任一答「否」立即降级为非阻断「剩余风险备忘」，禁触发返工）：① 正常真实使用（非刻意构造对抗语料/极端 mock）能否稳定触发？② 会否致主流程崩溃、核心方案漏改/阳奉阴违、数据损坏、安全/脱敏漏报或既有单测/保护点回归？③ 是否为独立新问题，而非上轮同规则/正则/词库补丁的「换说法变体」？**无真实可触发阻塞 Bug 即放行（无真实触发路径不认 P0 铁律，A 含后台子代理 A 与 B 对称执行）**：仅当正常真实业务路径可稳定触发，且导致主流程崩溃、核心业务计算或状态错误、数据损坏/丢失、越权/脱敏泄漏、核心定稿项漏改或阳奉阴违、或既有单测/核心保护点回归时，方可标为阻塞并阻断；以下三类强制降级为非阻断「剩余风险备忘」（禁阻断、禁写 `[P0]`、禁编 `A-/B-` ID）：(a) 须靠人工硬拼矛盾入参或真实外部接口/上游数据根本不存在的内部哨兵字段组合才能复现的极端理论边界；(b) 需 `>=3` 个独立事件微秒级同刻交错的纯静态脑补并发竞态；(c) 纯代码风格、命名偏好、未要求的额外测试覆盖挑刺。无真实阻塞时极简签过（5 行内，保机器校验必填结构），有真阻塞精炼写清位置、触发路径、最小摘录与最小改法（每条 3–4 行）；A/B 读码（1–2 条命令）与 E1 隔离只读内存实测（1–2 个统一只读脚本）均须合批并守单轮软上限（R1 `<=12` 推 `6–10` / R2 `<=6` 推 `3–5`）。
 
 ---
 
@@ -54,7 +55,7 @@ description: >-
 1. **仓外基线建单**：`<TARGET_PROJECT>` → `audit_state.py init-info --write-dir "<EXCHANGE_DIR>"` 直写 `baseline.json`，仅收紧凑摘要；`<EXCHANGE_ROOT>` 由脚本按优先级自动解析。`usable_for_diff=false` 时首轮前披露边界。
 2. **外置偏好与三角色全自由搭配**：仅读写 `~/.gemini/red-blue-audit.user.json`（禁写技能/目标项目；零个人路径/私有模型名；向后兼容缺字段按默认补齐），统一走 `audit_state.py prefs show/set/reset`；无该文件首次启动零配置智能一键直跑（随时发 `菜单`/`设置` 微调，旧别名静默兼容）。三角色全开放：`审查 A`（默认 `current_window` 只读，可外派只读工具/子代理）、`独立审查 B`（无硬只读锁拦阻、同族温和提醒）、`写码端`（9 项全开放；与 B 同源温和提醒并强制阶段 4 新会话隔离；任何偏好严禁解除本窗只读锁或代替模式 4 批准）。**三档审查变速箱与写码配速**：`review_tier` 支持 `fast` 闪电 / `standard` 标准 / `heavy` 重装甲（默认 `standard`，环境变量 `RED_BLUE_AUDIT_TIER` 覆盖优先级高于偏好），写码端 `executor.variant` 支持 `auto` 自动配速与显式锁档（`""`/`auto` 严禁直传桥接，由派单层按档位解析）；高危安全/并发/凭据任务自动升 `heavy`；全档位仍守本窗只读锁、写前 `diff-baseline` 零漂移与脱敏门禁。**可控写码备胎与 2 秒探活**：切换/降级写码端前必做 2 秒后端探活（`dsh_info(check_backend=True)` / `och_info(check_backend=True)` / `codex_info(check_backend=True)`，超时或 `reachable=false` 直接跳过，零账号刷新副作用；缺少 `backend_probe` 返回时不得认定后端已可用），严格按 `executor.fallback_order`（默认空数组沿用默认降级链，非空为有序数组，成员限写码端枚举与末尾 `pause`）顺序执行，遇 `pause` 或耗尽立即暂停报备，严禁静默切出列表或自动解锁模式 4 `current_window`；写入受理未知/超时/断连/回执失败严禁切备胎重派。
 3. **默认模式（`smart` 智能默认 ↔ `ask` ↔ 固定）**：`default_mode` 支持 `smart | ask | auto | semi | manual | single`，无偏好文件默认 `smart`（意图分流见核心闭环）。`ask` 时发「红蓝对抗 <任务>」（未指定模式）先弹选单且**不覆盖 `ask`**：有 `ask_question` 优先原生点选，无则简洁文本退化；固定模式零弹窗直跑。当次口令含「只审不改 / 不改 / 别改 / 只出建议 / 只看方案」等明确拒绝改码表述时，最高优先级强制锁定只审不改（`codexBridge` 在线跳过写码探测，出 `final-plan.md` 即停）。优先级：**当次口令 > `RED_BLUE_AUDIT_MODE` > `user.json` > 智能默认**（严禁解除只读或代替「在本窗口直接修改」当次批准）。审查档位优先级：**当次口令（`红蓝对抗 闪电/重装甲 <任务>`）> `RED_BLUE_AUDIT_TIER` > `review_tier` 偏好 > 默认 `standard`**；写码推理配速 `executor.variant` 显式锁档透传，`auto`/空串由派单层按 `fast→low`、`standard→medium`（DSH 映射实际 `high` 并明示）、`heavy→high` 自动解析。
-4. **本窗只读闸门、防中途误跳过硬锁与开局菜单/动态战况卡**：除模式 4 获明确肯定指令「在本窗口直接修改」外，本窗全程严禁修改 `<TARGET_PROJECT>` 或跑带副作用命令。对抗启动后，在正式结案或收到退出口令（`退出红蓝对抗` 及其变体）前，中途收到任何新改码/执行指令**一律严禁擅自中断或跳过对抗、严禁解除本窗只读锁**，必须先暂停反问「当前正在红蓝对抗中，是否退出当前对抗改做新任务？」，仅获明确肯定后才中止（不输出完成标记，安全中断并报备，保留进度并释放只读锁）。**只要进入红蓝对抗（含带任务直跑、单发或由技能推荐承接），开局首条回复必先完整展示 1 次「⚔️ 红蓝对抗 · 总控菜单」（格式见 `ux-menu-and-config.md` 2.1）；带任务启动时展示后不停顿、直接建单开审**。随后的阶段切换、派单、收卷汇报顶部改为固定输出动态「三端战况卡」（严禁改码阶段仍笼统显示「红蓝对抗进行中」；`Agent A` 永远排第 1 行并同步 `update_focus`；常规热路径直接套用下方 4 行骨架，保留「只审不改」隐藏第 4 行例外；除纯等待心跳豁免外，阶段切换、每次子批次派单、单批次独立收卷与异常排查/权限处置顶部均必须重打下方 4 行动态三端战况卡）：
+4. **本窗只读闸门、防中途误跳过硬锁与开局菜单/动态战况卡**：除模式 4 获明确肯定指令「在本窗口直接修改」外，本窗全程严禁修改 `<TARGET_PROJECT>` 或跑带副作用命令。对抗启动后，在正式结案或收到退出口令（`退出红蓝对抗` 及其变体）前，中途收到任何新改码/执行指令**一律严禁擅自中断或跳过对抗、严禁解除本窗只读锁**，必须先暂停反问「当前正在红蓝对抗中，是否退出当前对抗改做新任务？」，仅获明确肯定后才中止（不输出完成标记，安全中断并报备，保留进度并释放只读锁）。**只要进入红蓝对抗（含带任务直跑、单发或由技能推荐承接），开局首条回复必先完整展示 1 次「⚔️ 红蓝对抗 · 总控菜单」（带任务直跑直接输出 `init-info` 返回的 3 行 `startup_menu`，无需预读 `ux-menu-and-config.md`，完整细则见 `ux-menu-and-config.md` 2.1）；带任务启动时展示后不停顿、直接建单开审**。随后的阶段切换、派单、收卷汇报顶部改为固定输出动态「三端战况卡」（严禁改码阶段仍笼统显示「红蓝对抗进行中」；`Agent A` 永远排第 1 行并同步 `update_focus`；常规热路径直接套用下方 4 行骨架，保留「只审不改」隐藏第 4 行例外；除纯等待心跳豁免外，阶段切换、每次子批次派单、单批次独立收卷与异常排查/权限处置顶部均必须重打下方 4 行动态三端战况卡）：
    ```text
    <⚔️双审 / ⚖️合议 / 🛠️写码端正在改代码 / 🔍改后盲验 / 🔁定点返工(1/1) / ✅已结案>｜<未完成进度条>｜本窗：🔒只读
    - Agent A：<🔴执行中 / ⏳监工等待 / ✅已完成 / 💤待命> — <具体动作>
@@ -73,7 +74,7 @@ description: >-
 ## 三、四阶段精简执行流程
 
 ### 阶段 1：建单分流 → 并行 R1 盲审（R1 直出）
-按红线 1–4 确认模式并在开局首条回复完整输出 1 次总控菜单（带任务直跑不停顿），随即跑 `init-info --write-dir "<EXCHANGE_DIR>"` 写 `baseline.json` 并写零泄题 `00-task.md`（顶部元数据 `protocol=v2`、`审查端数：2`（单窗 `1`）、`阶段：design`；主窗已有用户拍板约束时提炼 3–6 条客观边界同步写入）。`init-info` 返回的 `project_guardrails` 若存在自动带入 `00-task.md` 目标标题后的可选「历史项目保护点备忘」区（至多 8 条，仅作历史防回归参考、不替代当前源码实证），向 A/B 对称透传，严禁夹带 A 本轮诊断。立即并行起跑 B（MCP 派单与后台子代理 A 前情透传/带证交卷纪律见 `channel-mcp.md`），A 同步独立落盘 `r1-agent-a.md`（落盘前绝不读 B）再收卷。
+按红线 1–4 确认模式，跑 `init-info --write-dir "<EXCHANGE_DIR>"`（可选 `--whitelist-files` 获白名单行号/字节摘要）直写 `baseline.json` 并直接取回 3 行 `startup_menu` 在开局首条回复完整输出 1 次总控菜单（带任务直跑不停顿，热路径免预读 `ux-menu-and-config.md` / `templates-manual-handoff.md` / `channel-fallback-and-cli.md`），随即写零泄题 `00-task.md`（顶部元数据 `protocol=v2`、`审查端数：2`（单窗 `1`）、`阶段：design`；主窗已有用户拍板约束时提炼 3–6 条客观边界同步写入）。`init-info` 返回的 `project_guardrails` 若存在自动带入 `00-task.md` 目标标题后的可选「历史项目保护点备忘」区（至多 8 条，仅作历史防回归参考、不替代当前源码实证），向 A/B 对称透传，严禁夹带 A 本轮诊断。**设计期 R1 死守 A + B 异构双盲**：立即并行起跑 B 与 A（含后台子代理 A，双方对称执行无真实阻塞即放行、三类强制降级、5 行签过/3–4 行真阻塞、读码与 E1 实测合批及调用软上限 R1 `<=12` 推 `6–10` / R2 `<=6` 推 `3–5`，模型档位与带证交卷见 `channel-mcp.md`），A 独立落盘 `r1-agent-a.md`（落盘前绝不读 B）再收卷。
 
 ### 阶段 2：确定性恢复 → 设计期收敛封顶（至多 R2）
 1. **恢复与核验**：找回目录用 `check-round --find-active <TARGET>`；同阶段跑 `check-round "<EXCHANGE_DIR>" --expected-round <k> --max-rounds 2`（状态机 + 内置账本校验）。先精读 `r{k}-agent-b.md` 并核源码/E1，再对照 `r{k}-agent-a.md` 合并。
@@ -86,6 +87,6 @@ description: >-
 ```
 
 ### 阶段 4：改后真变更锚定 → 独立盲验 → 强制三终态收口
-- **通道 4A / MCP 铁三角**：自测全绿后跑 `diff-baseline` 得 `changed_files` 与 `diff_complete`（`false` 时禁局部清单放行，须核全量或转「待核实」），写 `verify-v{V}/00-task.md`（`V` 从 1 递增），**省略 `session_id` 强开全新只读会话**盲验 B（派单细节见 `channel-mcp.md`）：`verify-v1` 聚焦核验全量真实改动及调用链（注硬红线表与 P0 三问）；仅真硬红线 FAIL 按 SSOT「自动修复预算」复用写码端定点修复 1 次 → `verify-v2` 仅核修复点与红线（回归范围锁，禁构新对抗样本充 P0；纯回归或净增删 `<200` 行强制内联精简 diff 且默认自动降 `medium`，高危安全/权限或用户显式锁档除外）后按 SSOT「三终态」强制收口。**体检单内联与复验硬封顶**：改后优先跑 `diff-baseline --preflight` 得结构化体检单（增删行统计、编码/换行、缓存扫描、脱敏汇总与 `<200` 行内联 diff），审查端直接消费体检单、无需重复敲命令核查编码/换行/文件清单与缓存扫描；脚本级 `MAX_VERIFY_VERSION=2` 硬封顶，任何 `verify-v3+` 或超预算复验立即熔断为 `VERIFY_BUDGET_EXHAUSTED` / `STOP_VERIFY_BUDGET_EXHAUSTED_USER_DECIDE`（`check-round` 退出 1，交用户拍板）。`fast` 闪电档复验期允许单端 B 直判（`fast_single_b_verify`），仍保留 `[REVIEW-INCOMPLETE]` 与盲审自证拦截。
+- **通道 4A / MCP 铁三角**：自测全绿后优先一次跑 `diff-baseline --preflight --block-user-paths --write-verify-task "<EXCHANGE_DIR>/verify-v{V}"`（`<1s` 原子落盘 `verify-v{V}/00-task.md`，含结构化体检单、脱敏白名单、`<200` 行内联精简 diff 与元数据头；`diff_complete=false` 禁局部放行，遇 `review_tier=heavy` 或 `diff_complete=false` 自动强覆写 `verify_mode=dual`），**省略 `session_id` 强开全新只读会话**盲验 B（派单细节见 `channel-mcp.md`）：`verify-v1` 聚焦核验全量真实改动及调用链（注硬红线表与 P0 三问）；仅真硬红线 FAIL 按 SSOT「自动修复预算」复用写码端定点修复 1 次 → `verify-v2` 仅核修复点与红线（回归范围锁，禁构新对抗样本充 P0；纯回归或净增删 `<200` 行强制内联精简 diff 且默认自动降 `medium`，高危安全/权限或用户显式锁档除外）后按 SSOT「三终态」强制收口。审查端直接消费体检单、无需重复敲命令核查编码/换行/文件清单与缓存扫描；脚本级 `MAX_VERIFY_VERSION=2` 硬封顶，任何 `verify-v3+` 立即熔断为 `VERIFY_BUDGET_EXHAUSTED` / `STOP_VERIFY_BUDGET_EXHAUSTED_USER_DECIDE`（`check-round` 退出 1）。**改后智能分流与脚本级硬锁**：设计期 R1 死守 A + B 异构双盲；改后 `standard`（及 `fast`）默认走主机全量离线单测 + 体检单 + 全新只读单 B 盲验（`verify_mode=single_b`、`fast_single_b_verify`，仍强拦 `[REVIEW-INCOMPLETE]` 与盲审自证；A 仅在 B 报真实阻塞或机器门禁异常时按行号点读复核，存在真实 `r1-agent-a.md` 自动恢复双端裁决）；命中以下 3 条红线必须升回 `verify_mode=dual` 双端复验：① 高危安全/鉴权/凭据/并发锁/资金或数据迁移或 `review_tier=heavy`；② 目标项目缺乏离线单测基线或本次无单测验证证据；③ `diff_complete=false` 改动范围不完整——其中 ①（`review_tier=heavy`）与 ③（`diff_complete=false`）受 `audit_state.py` 脚本级硬拦截（`SINGLE_B_VERIFY_DENIED`，拒认单 B 放行）。
 - **裁决**：10 项 PASS → **通过**，落盘 `verify-v{V}/final-plan.md`、声明零污染并末行输出 `✅✅✅已完成修改✅✅✅`（`VERIFY_PASS_NO_FIX_NEEDED` 直通）；含未完成 2.2 仓外发布项（`pending_publish=true` 或 `待发布：是`）时，仓内盲验 PASS 仅代表仓内通过，**不得在仓内盲验后提前输出 `✅✅✅已完成修改✅✅✅`**，须待 2.2 发布确认执行或用户书面豁免并清标后再收口（清标前 `find_active` 仍保留该任务为未完结）；缺证/未批跳过/冲突 → **待核实**；修复后仍 FAIL → **不通过**。通过后可经 `audit_state.py prefs memory set --target <TARGET> --point "<条>"` 将本次确认的客观保护点（至多 8 条、单条 <=160 字，禁协议令牌/本机路径/真实邮箱）沉淀为跨会话项目记忆。
 - **通道 4B（仅获「在本窗口直接修改」）**：`diff-baseline` 零漂移（有增删记 `## 用户终审修订`）→ 手术式实施守保护点 → 全量验证 → 独立复验（或书面免复验）达标后末行输出 `✅✅✅已完成修改✅✅✅`。

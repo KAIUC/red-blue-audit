@@ -1782,5 +1782,745 @@ class TestFastSingleBRegression(unittest.TestCase):
         self.assertTrue(data["status"]["single_agent"])
 
 
+class TestVerifySmartRoutingAndHardBlock(unittest.TestCase):
+    """P4-04: standard verify_mode=single_b routing & script-level hard-block tests."""
+
+    def test_standard_verify_mode_single_b_pass_blocked_and_incomplete(self) -> None:
+        cases = (
+            (
+                "pass",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            ),
+            (
+                "blocked",
+                "盲审自证：未读取对端目录。\n改后复验不通过（发现 1 项 P0 阻断，58/100）\n",
+            ),
+            (
+                "incomplete",
+                "[REVIEW-INCOMPLETE] 无法读取源码\n改后复验通过（0 阻断，90/100）\n盲审自证：未读取对端目录。\n",
+            ),
+        )
+        for label, b_text in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "verify-v1"
+                    ex.mkdir()
+                    _write_lf(
+                        ex / "00-task.md",
+                        "protocol=v2\nreview_tier=standard\nverify_mode=single_b\ndiff_complete=true\n",
+                    )
+                    _write_lf(ex / "r1-agent-b.md", b_text)
+                    rc, data, _out, _err = _check_round(ex)
+                self.assertEqual(data["status"]["review_tier"], "standard")
+                self.assertEqual(data["status"]["verify_mode"], "single_b")
+                self.assertTrue(data["status"]["verify_diff_complete"])
+                self.assertFalse(data["status"]["single_b_denied"])
+                self.assertTrue(data["status"]["fast_single_b_verify"])
+                self.assertNotIn("r1-agent-a.md", data["ledger"]["missing_r1"])
+                if label == "pass":
+                    self.assertEqual(rc, 0, data)
+                    self.assertEqual(data["status"]["decision"], "VERIFY_PASS")
+                    self.assertEqual(data["ledger"]["incomplete_r1"], [])
+                elif label == "blocked":
+                    self.assertEqual(data["status"]["decision"], "VERIFY_BLOCKED")
+                else:
+                    self.assertEqual(rc, 1, data)
+                    self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+                    self.assertEqual(data["ledger"]["status"], "INCOMPLETE_R1")
+                    self.assertIn("r1-agent-b.md", data["ledger"]["incomplete_r1"])
+
+    def test_standard_verify_mode_single_b_missing_blind_proof_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "protocol=v2\nreview_tier=standard\nverify_mode=single_b\n",
+            )
+            _write_lf(ex / "r1-agent-b.md", "改后复验通过（0 阻断，95/100）\n")
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertEqual(data["ledger"]["status"], "INCOMPLETE_R1")
+        self.assertIn("r1-agent-b.md", data["ledger"]["incomplete_r1"])
+
+    def test_heavy_tier_mislabelled_single_b_hard_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "protocol=v2\nreview_tier=heavy\nverify_mode=single_b\ndiff_complete=true\n",
+            )
+            _write_lf(
+                ex / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，98/100）\n",
+            )
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertEqual(data["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+        self.assertEqual(data["status"]["recommendation"], "RESOLVE_ANOMALIES_FIRST")
+        self.assertFalse(data["status"]["fast_single_b_verify"])
+        self.assertTrue(data["status"]["single_b_denied"])
+        self.assertTrue(
+            any("SINGLE_B_BLOCKED_HEAVY_TIER" in r for r in data["status"]["single_b_block_reasons"])
+        )
+        self.assertTrue(
+            any("SINGLE_B_VERIFY_DENIED" in a for a in data["status"]["anomalies"])
+        )
+        self.assertEqual(data["ledger"]["status"], "MISSING_R1")
+        self.assertFalse(data["ledger"]["ok"])
+        self.assertIn("r1-agent-a.md", data["ledger"]["missing_r1"])
+
+    def test_diff_complete_false_in_task_hard_blocks_single_b(self) -> None:
+        for tier in ("standard", "fast"):
+            with self.subTest(tier=tier):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "verify-v1"
+                    ex.mkdir()
+                    _write_lf(
+                        ex / "00-task.md",
+                        f"protocol=v2\nreview_tier={tier}\nverify_mode=single_b\ndiff_complete=false\n",
+                    )
+                    _write_lf(
+                        ex / "r1-agent-b.md",
+                        "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，97/100）\n",
+                    )
+                    rc, data, _out, _err = _check_round(ex)
+                self.assertEqual(rc, 1, data)
+                self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+                self.assertTrue(data["status"]["single_b_denied"])
+                self.assertFalse(data["status"]["verify_diff_complete"])
+                self.assertTrue(
+                    any(
+                        "SINGLE_B_BLOCKED_DIFF_INCOMPLETE" in r
+                        for r in data["status"]["single_b_block_reasons"]
+                    )
+                )
+                self.assertEqual(data["ledger"]["status"], "MISSING_R1")
+                self.assertFalse(data["ledger"]["ok"])
+
+    def test_incomplete_baseline_json_in_parent_or_sibling_hard_blocks_single_b(self) -> None:
+        # Case 1: parent/baseline.json truncated=True overrides tampered diff_complete=true in task.
+        with tempfile.TemporaryDirectory() as td:
+            root_ex = pathlib.Path(td) / "ex"
+            ver = root_ex / "verify-v1"
+            ver.mkdir(parents=True)
+            _write_lf(
+                root_ex / "baseline.json",
+                json.dumps({
+                    "mode": "non-git",
+                    "target": str(td),
+                    "files": {},
+                    "truncated": True,
+                    "usable_for_diff": False,
+                }),
+            )
+            _write_lf(
+                ver / "00-task.md",
+                "protocol=v2\nreview_tier=standard\nverify_mode=single_b\ndiff_complete=true\n",
+            )
+            _write_lf(
+                ver / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc, data, _out, _err = _check_round(ver)
+        self.assertEqual(rc, 1, data)
+        self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+        self.assertTrue(data["status"]["single_b_denied"])
+        self.assertFalse(data["status"]["verify_diff_complete"])
+        self.assertEqual(data["ledger"]["status"], "MISSING_R1")
+
+        # Case 2: sibling verify-v1/baseline.json corrupt JSON hard blocks single_b.
+        with tempfile.TemporaryDirectory() as td:
+            ver = pathlib.Path(td) / "verify-v1"
+            ver.mkdir()
+            _write_lf(ver / "baseline.json", "{corrupt json")
+            _write_lf(
+                ver / "00-task.md",
+                "protocol=v2\nreview_tier=standard\nverify_mode=single_b\n",
+            )
+            _write_lf(
+                ver / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc2, data2, _out2, _err2 = _check_round(ver)
+        self.assertEqual(rc2, 1, data2)
+        self.assertTrue(data2["status"]["single_b_denied"])
+        self.assertFalse(data2["status"]["verify_diff_complete"])
+        self.assertNotEqual(data2["status"]["decision"], "VERIFY_PASS")
+
+        # Case 3: valid parent/baseline.json allows standard + verify_mode=single_b.
+        with tempfile.TemporaryDirectory() as td:
+            root_ex = pathlib.Path(td) / "ex"
+            ver = root_ex / "verify-v1"
+            ver.mkdir(parents=True)
+            _write_lf(
+                root_ex / "baseline.json",
+                json.dumps({
+                    "mode": "non-git",
+                    "target": str(td),
+                    "files": {"a.txt": {"sha256": "0" * 64, "size": 2}},
+                    "usable_for_diff": True,
+                }),
+            )
+            _write_lf(
+                ver / "00-task.md",
+                "protocol=v2\nreview_tier=standard\nverify_mode=single_b\n",
+            )
+            _write_lf(
+                ver / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc3, data3, _out3, _err3 = _check_round(ver)
+        self.assertEqual(rc3, 0, data3)
+        self.assertEqual(data3["status"]["decision"], "VERIFY_PASS")
+        self.assertTrue(data3["status"]["verify_diff_complete"])
+        self.assertFalse(data3["status"]["single_b_denied"])
+        self.assertTrue(data3["status"]["fast_single_b_verify"])
+
+        # Case 4: valid sibling verify-v1/baseline.json CANNOT mask corrupt/truncated parent/baseline.json.
+        with tempfile.TemporaryDirectory() as td:
+            root_ex = pathlib.Path(td) / "ex"
+            ver = root_ex / "verify-v1"
+            ver.mkdir(parents=True)
+            _write_lf(
+                root_ex / "baseline.json",
+                json.dumps({
+                    "mode": "non-git",
+                    "target": str(td),
+                    "files": {},
+                    "truncated": True,
+                    "usable_for_diff": False,
+                }),
+            )
+            _write_lf(
+                ver / "baseline.json",
+                json.dumps({
+                    "mode": "non-git",
+                    "target": str(td),
+                    "files": {"a.txt": {"sha256": "0" * 64, "size": 2}},
+                    "usable_for_diff": True,
+                }),
+            )
+            _write_lf(
+                ver / "00-task.md",
+                "protocol=v2\nreview_tier=standard\nverify_mode=single_b\ndiff_complete=true\n",
+            )
+            _write_lf(
+                ver / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc4, data4, _out4, _err4 = _check_round(ver)
+        self.assertEqual(rc4, 1, data4)
+        self.assertNotEqual(data4["status"]["decision"], "VERIFY_PASS")
+        self.assertTrue(data4["status"]["single_b_denied"])
+        self.assertFalse(data4["status"]["verify_diff_complete"])
+        self.assertEqual(data4["ledger"]["status"], "MISSING_R1")
+
+    def test_parent_heavy_tier_cannot_be_bypassed_by_child_omission_or_tampering(self) -> None:
+        # Both omitting review_tier and tampering review_tier=standard in verify-v1/00-task.md
+        # must still lock heavy tier from parent 00-task.md and hard-block single_b.
+        for label, child_task in (
+            ("omitted", "protocol=v2\nverify_mode=single_b\ndiff_complete=true\n"),
+            ("tampered_standard", "protocol=v2\nreview_tier=standard\nverify_mode=single_b\ndiff_complete=true\n"),
+            ("tampered_fast", "protocol=v2\nreview_tier=fast\nverify_mode=single_b\ndiff_complete=true\n"),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    root_ex = pathlib.Path(td) / "ex"
+                    ver = root_ex / "verify-v1"
+                    ver.mkdir(parents=True)
+                    _write_lf(root_ex / "00-task.md", "protocol=v2\nreview_tier=heavy\n")
+                    _write_lf(ver / "00-task.md", child_task)
+                    _write_lf(
+                        ver / "r1-agent-b.md",
+                        "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，98/100）\n",
+                    )
+                    rc, data, _out, _err = _check_round(ver)
+                self.assertEqual(rc, 1, data)
+                self.assertEqual(data["status"]["review_tier"], "heavy")
+                self.assertEqual(data["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+                self.assertNotEqual(data["status"]["decision"], "VERIFY_PASS")
+                self.assertTrue(data["status"]["single_b_denied"])
+                self.assertTrue(
+                    any("SINGLE_B_BLOCKED_HEAVY_TIER" in r for r in data["status"]["single_b_block_reasons"])
+                )
+                self.assertEqual(data["ledger"]["status"], "MISSING_R1")
+                self.assertFalse(data["ledger"]["ok"])
+
+        # Child omitting review_tier inherits non-heavy explicit parent tier (e.g. fast).
+        with tempfile.TemporaryDirectory() as td:
+            root_ex = pathlib.Path(td) / "ex"
+            ver = root_ex / "verify-v1"
+            ver.mkdir(parents=True)
+            _write_lf(root_ex / "00-task.md", "protocol=v2\nreview_tier=fast\n")
+            _write_lf(ver / "00-task.md", "protocol=v2\n")
+            _write_lf(
+                ver / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc_inh, data_inh, _out_inh, _err_inh = _check_round(ver)
+        self.assertEqual(rc_inh, 0, data_inh)
+        self.assertEqual(data_inh["status"]["review_tier"], "fast")
+        self.assertEqual(data_inh["status"]["decision"], "VERIFY_PASS")
+        self.assertTrue(data_inh["status"]["fast_single_b_verify"])
+
+    def test_standard_single_b_with_real_agent_a_restores_dual_adjudication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v1"
+            ex.mkdir()
+            _write_lf(
+                ex / "00-task.md",
+                "protocol=v2\nreview_tier=standard\nverify_mode=single_b\ndiff_complete=true\n",
+            )
+            _write_lf(ex / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断，55/100）\n")
+            _write_lf(
+                ex / "r1-agent-b.md",
+                "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n",
+            )
+            rc, data, _out, _err = _check_round(ex)
+        self.assertEqual(rc, 0, data)
+        self.assertFalse(data["status"]["fast_single_b_verify"])
+        self.assertFalse(data["status"]["single_b_denied"])
+        self.assertEqual(data["status"]["decision"], "VERIFY_BLOCKED")
+        self.assertFalse(data["status"]["b_analysis"]["verify_a_pass"])
+        self.assertTrue(data["status"]["b_analysis"]["verify_b_pass"])
+
+
+class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
+    """P4-05: diff-baseline --write-verify-task & init-info 3-line menu + whitelist summary."""
+
+    @staticmethod
+    def _git(repo: pathlib.Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def _init_repo(self, repo: pathlib.Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        self._git(repo, "init", "-q")
+        self._git(repo, "config", "user.email", "tester@example.org")
+        self._git(repo, "config", "user.name", "Tester")
+        self._git(repo, "config", "core.autocrlf", "false")
+
+    def _make_baseline(self, td: pathlib.Path, repo: pathlib.Path) -> pathlib.Path:
+        ex = td / "exchange"
+        rc, out, err = _run_main([
+            "init-info", "--target", str(repo), "--project", "p", "--task", "t",
+            "--write-dir", str(ex),
+        ])
+        self.assertEqual(rc, 0, err + out)
+        return ex / "baseline.json"
+
+    def test_write_verify_task_199_vs_200_boundary_utf8_lf_and_perf(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "line0\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+
+            # 199 lines added -> inline_diff included, <1s elapsed, UTF-8 no BOM strict LF.
+            _write_lf(repo / "add199.txt", "".join(f"row-{i}\n" for i in range(199)))
+            ver1 = td / "exchange" / "verify-v1"
+            t0 = time.perf_counter()
+            rc, out, err = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--preflight", "--block-user-paths",
+                "--write-verify-task", str(ver1),
+                "--review-tier", "standard",
+                "--verify-mode", "single_b",
+            ])
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(rc, 1, err + out)
+            self.assertLess(elapsed, 1.0, f"one-shot verify task took {elapsed:.3f}s")
+            data = json.loads(out)
+            vt = data["verify_task"]
+            self.assertTrue(vt["written"])
+            self.assertEqual(vt["verify_version"], 1)
+            self.assertEqual(vt["review_tier"], "standard")
+            self.assertEqual(vt["requested_verify_mode"], "single_b")
+            self.assertEqual(vt["effective_verify_mode"], "single_b")
+            self.assertFalse(vt["verify_mode_overridden"])
+            self.assertTrue(vt["diff_complete"])
+            self.assertTrue(vt["inline_diff_included"])
+            self.assertIsNone(vt["inline_diff_omitted_reason"])
+            self.assertEqual(vt["changed_files_count"], 1)
+
+            task_file = ver1 / "00-task.md"
+            raw = task_file.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r", raw)
+            text = raw.decode("utf-8")
+            self.assertIn("protocol=v2", text)
+            self.assertIn("阶段：verify-v1", text)
+            self.assertIn("review_tier=standard", text)
+            self.assertIn("verify_mode=single_b", text)
+            self.assertIn("diff_complete=true", text)
+            self.assertIn("add199.txt", text)
+            self.assertIn("```diff", text)
+            self.assertNotIn(str(repo), text)
+
+            # Generated 00-task.md must pass sanitize_gate.py --block-user-paths with 0 findings.
+            sg_proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "sanitize_gate.py"), "--block-user-paths", str(task_file)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(sg_proc.returncode, 0, sg_proc.stdout + sg_proc.stderr)
+
+            # Second write to same verify-v1 refuses overwrite (exit 2).
+            rc_dup, _out_dup, err_dup = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--write-verify-task", str(ver1),
+            ])
+            self.assertEqual(rc_dup, 2, err_dup)
+
+            # 200 lines added -> inline_diff omitted (changed_lines_gte_200).
+            _write_lf(repo / "add199.txt", "".join(f"row-{i}\n" for i in range(200)))
+            ver2 = td / "exchange" / "verify-v2"
+            rc2, out2, err2 = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--preflight", "--block-user-paths",
+                "--write-verify-task", str(ver2),
+                "--review-tier", "standard",
+                "--verify-mode", "single_b",
+            ])
+            self.assertEqual(rc2, 1, err2 + out2)
+            vt2 = json.loads(out2)["verify_task"]
+            self.assertTrue(vt2["written"])
+            self.assertEqual(vt2["verify_version"], 2)
+            self.assertFalse(vt2["inline_diff_included"])
+            self.assertEqual(vt2["inline_diff_omitted_reason"], "changed_lines_gte_200")
+            self.assertNotIn("```diff", (ver2 / "00-task.md").read_text(encoding="utf-8"))
+
+    def test_write_verify_task_sanitize_suppresses_inline_diff(self) -> None:
+        probe_value = "FakeUnitTestSecret#456"
+        pwd_prefix = "pass" + "word" + " = "
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "cfg.txt", f"{pwd_prefix}{probe_value}\nsafe = 1\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            _write_lf(repo / "cfg.txt", "safe = 1\n")
+            ver1 = td / "exchange" / "verify-v1"
+            rc, out, err = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--preflight", "--block-user-paths",
+                "--write-verify-task", str(ver1),
+            ])
+            self.assertEqual(rc, 1, err + out)
+            vt = json.loads(out)["verify_task"]
+            self.assertTrue(vt["written"])
+            self.assertFalse(vt["inline_diff_included"])
+            self.assertEqual(vt["inline_diff_omitted_reason"], "suppressed_due_to_sanitize_findings")
+            task_text = (ver1 / "00-task.md").read_text(encoding="utf-8")
+            self.assertNotIn(probe_value, task_text)
+            self.assertNotIn(probe_value, out)
+            self.assertIn("suppressed_due_to_sanitize_findings", task_text)
+
+    def test_write_verify_task_heavy_and_incomplete_force_dual_and_rejects_bad_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            _write_lf(repo / "base.txt", "changed\n")
+
+            # Heavy tier forces verify_mode=dual even when single_b requested.
+            ver_heavy = td / "exchange" / "verify-v1"
+            rc_h, out_h, err_h = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--preflight", "--block-user-paths",
+                "--write-verify-task", str(ver_heavy),
+                "--review-tier", "heavy",
+                "--verify-mode", "single_b",
+            ])
+            self.assertEqual(rc_h, 1, err_h + out_h)
+            vth = json.loads(out_h)["verify_task"]
+            self.assertTrue(vth["written"])
+            self.assertEqual(vth["requested_verify_mode"], "single_b")
+            self.assertEqual(vth["effective_verify_mode"], "dual")
+            self.assertTrue(vth["verify_mode_overridden"])
+            self.assertTrue(any("SINGLE_B_BLOCKED_HEAVY_TIER" in r for r in vth["override_reasons"]))
+            self.assertIn("verify_mode=dual", (ver_heavy / "00-task.md").read_text(encoding="utf-8"))
+
+            # diff_complete=false (missing old head commit) forces verify_mode=dual.
+            fake_head_saved = td / "fake-head-baseline.json"
+            base_obj = json.loads(saved.read_text(encoding="utf-8"))
+            base_obj["head_full"] = "0" * 40
+            _write_lf(fake_head_saved, json.dumps(base_obj))
+            ver_dc = td / "exchange" / "verify-v2"
+            rc_dc, out_dc, err_dc = _run_main([
+                "diff-baseline", str(repo), str(fake_head_saved),
+                "--preflight", "--block-user-paths",
+                "--write-verify-task", str(ver_dc),
+                "--review-tier", "standard",
+                "--verify-mode", "single_b",
+            ])
+            self.assertEqual(rc_dc, 1, err_dc + out_dc)
+            vtdc = json.loads(out_dc)["verify_task"]
+            self.assertTrue(vtdc["written"])
+            self.assertFalse(vtdc["diff_complete"])
+            self.assertEqual(vtdc["effective_verify_mode"], "dual")
+            self.assertTrue(vtdc["verify_mode_overridden"])
+            self.assertTrue(any("SINGLE_B_BLOCKED_DIFF_INCOMPLETE" in r for r in vtdc["override_reasons"]))
+            dc_text = (ver_dc / "00-task.md").read_text(encoding="utf-8")
+            self.assertIn("verify_mode=dual", dc_text)
+            self.assertIn("diff_complete=false", dc_text)
+
+            # Unusable baseline (truncated=True) refuses to write task and exits 2.
+            bad_saved = td / "bad-baseline.json"
+            bad_obj = json.loads(saved.read_text(encoding="utf-8"))
+            bad_obj["truncated"] = True
+            _write_lf(bad_saved, json.dumps(bad_obj))
+            ver_bad = td / "exchange-bad" / "verify-v1"
+            rc_b, out_b, _err_b = _run_main([
+                "diff-baseline", str(repo), str(bad_saved),
+                "--write-verify-task", str(ver_bad),
+            ])
+            self.assertEqual(rc_b, 2, out_b)
+            self.assertFalse(json.loads(out_b)["verify_task"]["written"])
+            self.assertFalse((ver_bad / "00-task.md").exists())
+
+            # In-repo path rejected (exit 2).
+            rc_in, _out_in, err_in = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--write-verify-task", str(repo / "verify-v1"),
+            ])
+            self.assertEqual(rc_in, 2, err_in)
+            self.assertFalse((repo / "verify-v1" / "00-task.md").exists())
+
+            # verify-v3 exceeds MAX_VERIFY_VERSION=2 (exit 2).
+            rc_v3, _out_v3, err_v3 = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--write-verify-task", str(td / "exchange" / "verify-v3"),
+            ])
+            self.assertEqual(rc_v3, 2, err_v3)
+
+            # Without --write-verify-task, verify_task key is absent (full compatibility).
+            rc_plain, out_plain, _err_plain = _run_main([
+                "diff-baseline", str(repo), str(saved),
+            ])
+            self.assertEqual(rc_plain, 1)
+            self.assertNotIn("verify_task", json.loads(out_plain))
+
+    def test_write_verify_task_locks_parent_heavy_tier_and_enforces_sanitize_gate(self) -> None:
+        # 1. Parent 00-task.md review_tier=heavy cannot be downgraded by CLI --review-tier standard.
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo)
+            _write_lf(repo / "base.txt", "base\n")
+            self._git(repo, "add", "-A")
+            self._git(repo, "commit", "-q", "-m", "init")
+            saved = self._make_baseline(td, repo)
+            _write_lf(td / "exchange" / "00-task.md", "protocol=v2\nreview_tier=heavy\n")
+            _write_lf(repo / "base.txt", "changed\n")
+
+            ver1 = td / "exchange" / "verify-v1"
+            rc, out, err = _run_main([
+                "diff-baseline", str(repo), str(saved),
+                "--write-verify-task", str(ver1),
+                "--review-tier", "standard",
+                "--verify-mode", "single_b",
+            ])
+            self.assertEqual(rc, 1, err + out)
+            vt = json.loads(out)["verify_task"]
+            self.assertTrue(vt["written"])
+            self.assertEqual(vt["review_tier"], "heavy")
+            self.assertEqual(vt["requested_verify_mode"], "single_b")
+            self.assertEqual(vt["effective_verify_mode"], "dual")
+            self.assertTrue(vt["verify_mode_overridden"])
+            self.assertTrue(any("SINGLE_B_BLOCKED_HEAVY_TIER" in r for r in vt["override_reasons"]))
+            txt = (ver1 / "00-task.md").read_text(encoding="utf-8")
+            self.assertIn("review_tier=heavy", txt)
+            self.assertIn("verify_mode=dual", txt)
+
+        # 2. Omitting --block-user-paths with --write-verify-task still blocks local OS user paths in inline_diff,
+        # while pure --preflight without --write-verify-task retains its original non-forced behavior.
+        home_user = pathlib.Path.home().name
+        if home_user and home_user.lower() not in {"user", "username", "admin", "runner", "root"}:
+            user_path_sample = f"/Users/{home_user}/private_workspace/demo.txt"
+            with tempfile.TemporaryDirectory() as td:
+                td = pathlib.Path(td)
+                repo = td / "repo"
+                self._init_repo(repo)
+                _write_lf(repo / "note.txt", "clean\n")
+                self._git(repo, "add", "-A")
+                self._git(repo, "commit", "-q", "-m", "init")
+                saved = self._make_baseline(td, repo)
+                _write_lf(repo / "note.txt", f"ref = {user_path_sample}\n")
+
+                # Pure --preflight without --block-user-paths preserves existing non-forced behavior.
+                rc_pf, out_pf, err_pf = _run_main([
+                    "diff-baseline", str(repo), str(saved), "--preflight",
+                ])
+                self.assertEqual(rc_pf, 1, err_pf + out_pf)
+                self.assertIsNotNone(json.loads(out_pf)["preflight"]["inline_diff"])
+
+                # With --write-verify-task (even without --block-user-paths), local user path is suppressed.
+                ver_u = td / "exchange" / "verify-v1"
+                rc_w, out_w, err_w = _run_main([
+                    "diff-baseline", str(repo), str(saved),
+                    "--write-verify-task", str(ver_u),
+                ])
+                self.assertEqual(rc_w, 1, err_w + out_w)
+                vt_w = json.loads(out_w)["verify_task"]
+                self.assertTrue(vt_w["written"])
+                self.assertFalse(vt_w["inline_diff_included"])
+                self.assertEqual(
+                    vt_w["inline_diff_omitted_reason"],
+                    "suppressed_due_to_sanitize_findings",
+                )
+                task_file = ver_u / "00-task.md"
+                task_body = task_file.read_text(encoding="utf-8")
+                self.assertNotIn(user_path_sample, task_body)
+                sg_proc = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPTS_DIR / "sanitize_gate.py"), "--block-user-paths", str(task_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertEqual(sg_proc.returncode, 0, sg_proc.stdout + sg_proc.stderr)
+
+        # 3. Non-diff sanitize findings (e.g. email in changed filename) must refuse to write 00-task.md
+        # and exit 2 both when inline_diff is initially present (<200 lines) and when absent (>=200 lines).
+        bad_email_name = "notify_admin@" + "realcorp.io.txt"
+        for label, line_count in (("with_inline_diff", 2), ("without_inline_diff", 205)):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    td = pathlib.Path(td)
+                    repo = td / "repo"
+                    self._init_repo(repo)
+                    _write_lf(repo / "base.txt", "base\n")
+                    self._git(repo, "add", "-A")
+                    self._git(repo, "commit", "-q", "-m", "init")
+                    saved = self._make_baseline(td, repo)
+                    _write_lf(
+                        repo / bad_email_name,
+                        "".join(f"safe-{i}\n" for i in range(line_count)),
+                    )
+                    ver_dirty = td / "exchange" / "verify-v1"
+                    rc_d, _out_d, err_d = _run_main([
+                        "diff-baseline", str(repo), str(saved),
+                        "--preflight", "--block-user-paths",
+                        "--write-verify-task", str(ver_dirty),
+                    ])
+                    self.assertEqual(rc_d, 2, err_d)
+                    self.assertIn("LEAK-EMAIL", err_d)
+                    self.assertNotIn("realcorp.io", err_d)
+                    self.assertFalse((ver_dirty / "00-task.md").exists())
+
+    def test_init_info_startup_menu_and_whitelist_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            repo.mkdir()
+            _write_lf(repo / "a.py", "x = 1\ny = 2\n")
+            _write_lf(repo / "b.py", "z = 3\n")
+            (repo / "bin.dat").write_bytes(b"\x00\x01\x02\x03")
+            outside = td / "secret_outside.txt"
+            _write_lf(outside, "top secret\n")
+
+            fake_prefs = td / "fake-prefs.json"
+            _write_lf(
+                fake_prefs,
+                json.dumps({
+                    "default_mode": "smart",
+                    "review_tier": "standard",
+                    "reviewer_a": {"tool": "subagent"},
+                    "reviewer_b": {"tool": "codexBridge"},
+                    "executor": {"tool": "dshHeadlessBridge", "variant": "auto"},
+                }),
+            )
+            old_prefs = st.USER_PREFS_PATH
+            try:
+                st.USER_PREFS_PATH = fake_prefs
+                ex = td / "ex"
+                rc, out, err = _run_main([
+                    "init-info",
+                    "--target", str(repo),
+                    "--project", "demo",
+                    "--task", "menu",
+                    "--write-dir", str(ex),
+                    "--whitelist-files", "a.py,b.py,bin.dat,missing.py",
+                    "--whitelist-files", "../secret_outside.txt",
+                    "--whitelist-files", str(outside),
+                ])
+            finally:
+                st.USER_PREFS_PATH = old_prefs
+
+            self.assertEqual(rc, 0, err + out)
+            data = json.loads(out)
+            menu = data["startup_menu"]
+            menu_lines = menu.splitlines()
+            self.assertEqual(len(menu_lines), 3, menu)
+            self.assertIn("⚔️ 红蓝对抗", menu_lines[0])
+            self.assertIn("后台子代理（只读·自动带前情）", menu_lines[0])
+            self.assertIn("配速：自动", menu_lines[0])
+            self.assertIn("0 只审不改", menu_lines[1])
+            self.assertIn("4 单窗口", menu_lines[1])
+            self.assertIn("codex账号", menu_lines[2])
+            self.assertNotIn(str(td), menu)
+            self.assertNotIn(str(pathlib.Path.home()), menu)
+
+            meta = data["startup_menu_meta"]
+            self.assertEqual(meta["default_mode"], "smart")
+            self.assertEqual(meta["review_tier"], "standard")
+            self.assertEqual(meta["reviewer_a"], "subagent")
+            self.assertEqual(meta["reviewer_b"], "codexBridge")
+            self.assertEqual(meta["executor"], "dshHeadlessBridge")
+            self.assertEqual(meta["executor_variant"], "auto")
+
+            wl = data["whitelist_summary"]
+            self.assertFalse(wl["truncated"])
+            self.assertFalse(wl["bytes_truncated"])
+            by_rel = [(it["rel_path"], it["status"], it["lines"], it["binary"]) for it in wl["items"]]
+            self.assertIn(("a.py", "ok", 2, False), by_rel)
+            self.assertIn(("b.py", "ok", 1, False), by_rel)
+            self.assertIn(("bin.dat", "binary", None, True), by_rel)
+            self.assertIn(("missing.py", "missing", None, False), by_rel)
+            out_items = [it for it in wl["items"] if it["status"] == "out_of_scope"]
+            self.assertEqual(len(out_items), 2)
+            for oit in out_items:
+                self.assertEqual(oit["rel_path"], "<out_of_scope>")
+            self.assertNotIn("secret_outside.txt", json.dumps(wl, ensure_ascii=False))
+
+            # >MAX_WHITELIST_ITEMS triggers truncated=True and caps items.
+            many = ",".join(f"f{i}.txt" for i in range(25))
+            rc2, out2, err2 = _run_main([
+                "init-info",
+                "--target", str(repo),
+                "--project", "demo",
+                "--task", "many",
+                "--whitelist-files", many,
+            ])
+            self.assertEqual(rc2, 0, err2 + out2)
+            data2 = json.loads(out2)
+            self.assertIn("startup_menu", data2)
+            self.assertEqual(len(data2["startup_menu"].splitlines()), 3)
+            self.assertTrue(data2["whitelist_summary"]["truncated"])
+            self.assertEqual(len(data2["whitelist_summary"]["items"]), 20)
+
+
 if __name__ == "__main__":
     unittest.main()

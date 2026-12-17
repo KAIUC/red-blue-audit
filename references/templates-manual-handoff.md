@@ -61,7 +61,7 @@
 
 【双端严格只读聚焦盲验指令】
 - 判定尺与三终态以 `SKILL.md` SSOT 为唯一权威（10 项全 PASS 为唯一通过门禁；结论行仅允许三终态之一），此处不重复。
-- 【侧边窗 Agent A】：严禁改码；先跑只读 `diff-baseline` 将 `changed_files`/`diff_complete` 写入 `verify-v1/00-task.md`，聚焦本次改动及直接调用链独立复验落盘 `verify-v1/r1-agent-a.md`；如未发给 B，顺手吐出给 B 的改后盲验提示词（禁夹带 A 线索）。
+- 【侧边窗 Agent A】：严禁改码；先跑只读 `diff-baseline --preflight --block-user-paths --write-verify-task "<EXCHANGE_DIR>/verify-v1"` 一次落盘 `verify-v1/00-task.md`；`standard`（及 `fast`）默认走主机全量离线单测 + 体检单 + 全新只读单 B 盲验（`verify_mode=single_b`，A 仅在 B 报真实阻塞或机器门禁异常时按行号点读复核）；命中 3 条防漏红线（① 高危安全/鉴权/凭据/并发锁/资金或数据迁移或 `review_tier=heavy`；② 缺离线单测基线或本次无单测证据；③ `diff_complete=false`）时强制 `verify_mode=dual` 并同步独立落盘 `verify-v1/r1-agent-a.md`（其中 ① 与 ③ 受 `audit_state.py` 脚本级硬拦截 `SINGLE_B_VERIFY_DENIED`）；如未发给 B，顺手吐出给 B 的改后盲验提示词（禁夹带 A 线索）。
 - 【外部端 Agent B】：执行细节按第四节改后盲验提示词（严格只读，严禁列举或读取 `verify-v1/` 已有文件，聚焦本次改动及直接调用链对照终审方案独立复验；有写盘权限写 `verify-v1/r1-agent-b.md`（UTF-8 无 BOM + LF，首行盲审自证）后仅回确认句；无写盘权限直接完整输出正文）。
 ```
 ````
@@ -120,7 +120,7 @@
 
 ## 四、阶段 4A 侧边窗 A 给【外部端 Agent B】的专用改后盲验提示词
 
-> **防泄题铁律**：仅原样透传机器 `diff-baseline` 变更清单、执行端核验报告与终审方案路径，严禁夹带 A 在本轮复验中发现的任何线索！
+> **防泄题铁律与智能分流**：仅原样透传机器 `diff-baseline --preflight --write-verify-task` 变更清单、体检单、执行端核验报告与终审方案路径，严禁夹带 A 线索！`standard`（及 `fast`）默认走单 B 盲验（`verify_mode=single_b`），命中高危/`review_tier=heavy`、无离线单测基线/证据或 `diff_complete=false` 强制升回 `verify_mode=dual` 双端复验（脚本硬锁 `SINGLE_B_VERIFY_DENIED`）。
 
 ````text
 请你担任【Agent B（独立改后盲验专家）】，围绕本次改动对最新落地代码执行聚焦、务实的改后只读盲验——**核心原则：无真实可触发阻塞 Bug 即放行**，绝不为凑项扩面深挖。

@@ -326,6 +326,7 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
     def test_phase2_speedup_contracts(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
         ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
         readme_path = ROOT / "README.md"
         readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
@@ -347,7 +348,7 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
                 with self.subTest(doc="skill", group=group, literal=literal):
                     self.assertIn(literal, skill)
 
-        channel_contracts = {
+        cold_channel_contracts = {
             "timer_interleaving": (
                 "低频等待与定时器穿插",
                 "MAX_WAIT_SECONDS=75",
@@ -370,6 +371,13 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
                 "全部收卷后统一汇总处置",
                 "每次子批次派单/单批次收卷/异常排查必重打 4 行战况卡",
             ),
+        }
+        for group, literals in cold_channel_contracts.items():
+            for literal in literals:
+                with self.subTest(doc="channel-fallback-and-cli", group=group, literal=literal):
+                    self.assertIn(literal, ch_fb)
+
+        channel_contracts = {
             "precise_dispatch": (
                 "精准派单要素",
                 "精确目标文件路径",
@@ -410,6 +418,7 @@ class TestBatchW3Contracts(unittest.TestCase):
         cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         cls.ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
         cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
         cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
         cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
         readme_path = ROOT / "README.md"
@@ -418,7 +427,7 @@ class TestBatchW3Contracts(unittest.TestCase):
     def test_signal_wake_preferred_with_timer_fallback(self) -> None:
         self.assertIn("**信号文件秒级自动唤醒（长作业首选）**", self.ch)
         self.assertIn("scripts/wait_signals.py", self.ch)
-        self.assertIn("**低频等待与定时器穿插（无信号文件/旧桥/无后台唤醒兜底）**", self.ch)
+        self.assertIn("**低频等待与定时器穿插（无信号文件/旧桥/无后台唤醒兜底）**", self.ch_fb)
         self.assertIn("wait_seconds=0", self.ch)
         if self.readme is not None:
             self.assertIn("信号文件秒级自动唤醒", self.readme)
@@ -673,6 +682,106 @@ class TestSanitizeGateIntegration(unittest.TestCase):
             errors="replace",
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
+    """P4 contracts: hot-path byte cap, Agent A symmetry, smart verify routing, one-shot pack, cold shard."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
+        cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
+        cls.src = (ROOT / "scripts" / "audit_state.py").read_text(encoding="utf-8")
+
+    def test_hot_path_byte_budget_locks_at_least_40_percent_reduction(self) -> None:
+        # Strip optional global-only Section 6 so both source repo and global copy share a uniform cap.
+        sec6_idx = self.ch.find("\n## 六、")
+        ch_core = self.ch[:sec6_idx] if sec6_idx > 0 else self.ch
+        hot_core_bytes = len(ch_core.encode("utf-8")) + len(self.tpl.encode("utf-8"))
+        # Source 3-piece baseline is 60,018 B; <= 36,010 B guarantees >= 40.0% reduction.
+        self.assertLessEqual(
+            hot_core_bytes,
+            36010,
+            f"hot-path core docs (channel-mcp sans optional ## 六 + templates-debate) = {hot_core_bytes} B > 36010 B",
+        )
+        # If optional global-only Section 6 is present, full 3-piece must also be <= 39,616 B (>= 40% vs 66,028 B).
+        if sec6_idx > 0:
+            hot_full_bytes = len(self.ch.encode("utf-8")) + len(self.tpl.encode("utf-8"))
+            self.assertLessEqual(
+                hot_full_bytes,
+                39616,
+                f"global hot-path full docs = {hot_full_bytes} B > 39616 B",
+            )
+
+    def test_agent_a_symmetric_slimming_and_subagent_tier_contract(self) -> None:
+        self.assertIn("A 含后台子代理 A 与 B 对称执行", self.skill)
+        self.assertIn("标准高档只读模型", self.ch)
+        self.assertIn('Model="inherit"', self.ch)
+        self.assertIn("A/B 对称瘦身", self.ch)
+        self.assertIn("R1/R2 热路径 A/B 双端对称硬约束", self.ch)
+        self.assertIn("A（本窗/后台子代理）与 B 对称执行", self.tpl)
+        self.assertIn("后台子代理 A 复用同等铁律", self.tpl)
+
+    def test_post_fix_smart_verify_routing_and_hard_block_contract(self) -> None:
+        for label, text in (
+            ("skill", self.skill),
+            ("channel", self.ch),
+            ("manual", self.hand),
+        ):
+            for literal in (
+                "verify_mode=single_b",
+                "verify_mode=dual",
+                "review_tier=heavy",
+                "diff_complete=false",
+                "SINGLE_B_VERIFY_DENIED",
+            ):
+                with self.subTest(doc=label, literal=literal):
+                    self.assertIn(literal, text)
+        for label, text in (("skill", self.skill), ("channel", self.ch)):
+            self.assertIn("设计期 R1 死守 A + B", text, label)
+            self.assertIn("r1-agent-a.md", text, label)
+            self.assertIn("离线单测基线", text, label)
+
+    def test_oneshot_verify_task_and_three_line_startup_menu_contract(self) -> None:
+        for label, text in (("skill", self.skill), ("channel", self.ch)):
+            for literal in (
+                "--write-verify-task",
+                "startup_menu",
+                "--whitelist-files",
+                "ux-menu-and-config.md",
+                "templates-manual-handoff.md",
+                "channel-fallback-and-cli.md",
+            ):
+                with self.subTest(doc=label, literal=literal):
+                    self.assertIn(literal, text)
+        self.assertIn('"--write-verify-task"', self.src)
+        self.assertIn('"--verify-mode"', self.src)
+        self.assertIn('"--whitelist-files"', self.src)
+        self.assertIn("startup_menu", self.src)
+        self.assertIn("SINGLE_B_VERIFY_DENIED", self.src)
+        top_level = set(re.findall(r'(?<![A-Za-z0-9_])sub\.add_parser\("([^"]+)"', self.src))
+        self.assertEqual(top_level, VALID_SUBCOMMANDS)
+
+    def test_cold_shard_routing_and_preserved_section_numbers(self) -> None:
+        # channel-mcp.md must preserve sections 一..五 in exact order without renumbering.
+        headings = [
+            "## 一、4 类正交审查视角清单",
+            "## 二、通道 0：",
+            "## 三、通道 A：",
+            "## 四、MCP 进展心跳治理",
+            "## 五、通道 B：",
+        ]
+        positions = [self.ch.find(h) for h in headings]
+        for h, pos in zip(headings, positions):
+            self.assertGreaterEqual(pos, 0, f"missing preserved section heading: {h}")
+        self.assertEqual(positions, sorted(positions), "section numbers reordered in channel-mcp.md")
+        self.assertIn("channel-fallback-and-cli.md", self.ch)
+        self.assertIn("channel-fallback-and-cli.md", self.skill)
+        for cold_h in ("## 一、", "## 二、", "## 三、", "## 四、", "## 五、"):
+            self.assertIn(cold_h, self.ch_fb)
 
 
 if __name__ == "__main__":

@@ -225,7 +225,13 @@ _VERIFY_META_MARKER_RE = re.compile(r"改后复验(?:轮次|独立目录)")
 _TIER_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*(?:review_tier|tier|intensity|审查档位|审查强度)[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z\u4e00-\u9fff-]+)")
 _LAYOUT_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*review_layout[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z_]+)")
 _FIX_USED_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*fix_used[*_`]*[ \t]*[=：:][ \t]*[*_`]*(\d+)")
+_VERIFY_MODE_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*(?:verify_mode|复验模式)[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z_]+)")
+_DIFF_COMPLETE_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*(?:diff_complete|变更完整|差异完整)[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z0-9]+)")
 _PREFS_TIER_ENUM = frozenset({"fast", "standard", "heavy"})
+_VERIFY_MODE_ENUM = frozenset({"single_b", "dual"})
+MAX_WHITELIST_ITEMS = 20
+MAX_WHITELIST_SUMMARY_BYTES = 4096
+MAX_WHITELIST_FILE_BYTES = 5 * 1024 * 1024
 
 
 def sanitize_slug(raw: str, *, max_len: int = 24, fallback: str = "item") -> str:
@@ -975,6 +981,170 @@ def _task_fix_used(task_text: str) -> int:
             return 0
         return max(0, val)
     return 0
+
+
+def _task_verify_mode(task_text: str) -> str:
+    """P4-04: parse verify_mode (single_b | dual) from top metadata only."""
+    meta = _task_meta_area(task_text)
+    m = _VERIFY_MODE_META_KEY_RE.search(meta)
+    if m:
+        val = m.group(1).strip().lower()
+        if val in _VERIFY_MODE_ENUM:
+            return val
+    return ""
+
+
+def _task_diff_complete(task_text: str) -> Optional[bool]:
+    """P4-04: parse diff_complete boolean from top metadata only."""
+    meta = _task_meta_area(task_text)
+    m = _DIFF_COMPLETE_META_KEY_RE.search(meta)
+    if m:
+        val = m.group(1).strip().lower()
+        if val in ("true", "1", "yes"):
+            return True
+        if val in ("false", "0", "no"):
+            return False
+    return None
+
+
+def _resolve_verify_review_tier(
+    exchange_dir: pathlib.Path,
+    task_text: str,
+    *,
+    explicit_override: Optional[str] = None,
+    default_fallback: str = "standard",
+    force_check_parent: bool = False,
+    file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
+) -> str:
+    """P4-04: resolve effective review_tier for verify subdirs, locking parent heavy tier.
+
+    When exchange_dir is a verify-vN subdir (or force_check_parent=True for
+    --write-verify-task) and parent 00-task.md exists:
+      1. If parent declares heavy, always lock 'heavy' (cannot be omitted,
+         tampered in child 00-task.md, or downgraded by CLI --review-tier).
+      2. Otherwise honor explicit_override (CLI --review-tier), then explicit
+         child metadata, then explicit parent metadata, else default_fallback.
+    """
+    parent_has_explicit_tier = False
+    parent_tier = ""
+    if force_check_parent or VERIFY_SUBDIR_RE.match(exchange_dir.name):
+        parent_task_file = exchange_dir.parent / "00-task.md"
+        if parent_task_file.is_file():
+            parent_text: Optional[str]
+            if file_cache is not None:
+                parent_text = _read_cached(parent_task_file, file_cache)
+            else:
+                try:
+                    parent_text = parent_task_file.read_text(encoding="utf-8-sig", errors="replace")
+                except OSError:
+                    parent_text = None
+            if parent_text and _TIER_META_KEY_RE.search(_task_meta_area(parent_text)):
+                parent_has_explicit_tier = True
+                parent_tier = _task_review_tier(parent_text)
+
+    if parent_tier == "heavy":
+        return "heavy"
+    if explicit_override:
+        return explicit_override
+    if task_text and _TIER_META_KEY_RE.search(_task_meta_area(task_text)):
+        return _task_review_tier(task_text)
+    if parent_has_explicit_tier:
+        return parent_tier
+    return default_fallback
+
+
+def _resolve_verify_diff_complete(
+    exchange_dir: pathlib.Path, task_text: str
+) -> Optional[bool]:
+    """P4-04: combine 00-task.md diff_complete metadata with ALL existing sibling/parent baseline.json.
+
+    Checks both exchange_dir/baseline.json and (for verify-vN subdirs) parent/baseline.json
+    without short-circuiting so a sibling baseline cannot mask a corrupt/incomplete parent baseline.
+    If any existing baseline fails parsing, has usable_for_diff=False, or has incomplete reasons,
+    returns False. If neither baseline.json nor task metadata exists, returns None for compatibility.
+    """
+    task_dc = _task_diff_complete(task_text)
+    candidates: list[pathlib.Path] = []
+    cand_local = exchange_dir / "baseline.json"
+    if cand_local.exists() or cand_local.is_symlink():
+        candidates.append(cand_local)
+    if VERIFY_SUBDIR_RE.match(exchange_dir.name):
+        cand_parent = exchange_dir.parent / "baseline.json"
+        if (cand_parent.exists() or cand_parent.is_symlink()) and cand_parent != cand_local:
+            candidates.append(cand_parent)
+
+    baseline_ok: Optional[bool] = None
+    if candidates:
+        baseline_ok = True
+        for bp in candidates:
+            try:
+                bdata = load_saved_baseline(bp)
+            except Exception:
+                baseline_ok = False
+                break
+            if bdata.get("usable_for_diff") is False or baseline_incomplete_reasons(
+                bdata, label="saved"
+            ):
+                baseline_ok = False
+                break
+
+    if task_dc is False or baseline_ok is False:
+        return False
+    if task_dc is True:
+        return True
+    if baseline_ok is True:
+        return True
+    return None
+
+
+def _resolve_single_b_verify_policy(
+    *,
+    is_verify_dir: bool,
+    verify_budget_exhausted: bool,
+    review_tier: str,
+    verify_mode: str,
+    diff_complete: Optional[bool],
+    n_a: int,
+    n_b: int,
+) -> dict[str, Any]:
+    """P4-04: single source of truth for single-B verify allowance & hard-block guard."""
+    single_b_requested = bool(
+        is_verify_dir
+        and not verify_budget_exhausted
+        and (review_tier == "fast" or verify_mode == "single_b")
+    )
+    raw_reasons: list[str] = []
+    if review_tier == "heavy":
+        raw_reasons.append(
+            "SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification"
+        )
+    if diff_complete is False:
+        raw_reasons.append(
+            "SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification"
+        )
+    block_reasons = raw_reasons if single_b_requested else []
+
+    if n_a >= 1:
+        return {
+            "single_b_requested": single_b_requested,
+            "fast_single_b_exempt": False,
+            "single_b_denied": False,
+            "single_b_block_reasons": block_reasons,
+        }
+    if single_b_requested and block_reasons:
+        return {
+            "single_b_requested": True,
+            "fast_single_b_exempt": False,
+            "single_b_denied": True,
+            "single_b_block_reasons": block_reasons,
+        }
+    fast_single_b_exempt = bool(single_b_requested and not block_reasons and n_a == 0 and n_b >= 1)
+    return {
+        "single_b_requested": single_b_requested,
+        "fast_single_b_exempt": fast_single_b_exempt,
+        "single_b_denied": False,
+        "single_b_block_reasons": block_reasons,
+    }
 
 
 def _extract_verify_version(exchange_dir: pathlib.Path, task_text: str) -> Optional[int]:
@@ -1754,7 +1924,7 @@ def inspect_exchange_status(
 
     # F-10: single-window (single-agent) mode -- no Agent B exists by design.
     single_agent = _is_single_agent_task(task_text)
-    review_tier = _task_review_tier(task_text)
+    review_tier = _resolve_verify_review_tier(exchange_dir, task_text, file_cache=cache)
     review_layout = _task_review_layout(task_text)
     fix_used = _task_fix_used(task_text)
     verify_version = _extract_verify_version(exchange_dir, task_text)
@@ -1764,13 +1934,24 @@ def inspect_exchange_status(
     # F-11: verify-dir detection only from the directory name or explicit top
     # metadata key-value lines (never free prose under 目标核心维度 or '无 verify-v3').
     is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
-    fast_single_b_exempt = bool(
-        review_tier == "fast"
-        and is_verify_dir
-        and not verify_budget_exhausted
-        and n_a == 0
-        and n_b >= 1
+    verify_mode = _task_verify_mode(task_text)
+    verify_diff_complete = (
+        _resolve_verify_diff_complete(exchange_dir, task_text)
+        if is_verify_dir
+        else None
     )
+    sb_policy = _resolve_single_b_verify_policy(
+        is_verify_dir=is_verify_dir,
+        verify_budget_exhausted=verify_budget_exhausted,
+        review_tier=review_tier,
+        verify_mode=verify_mode,
+        diff_complete=verify_diff_complete,
+        n_a=n_a,
+        n_b=n_b,
+    )
+    fast_single_b_exempt = sb_policy["fast_single_b_exempt"]
+    single_b_denied = sb_policy["single_b_denied"]
+    single_b_block_reasons = sb_policy["single_b_block_reasons"]
     fast_single_b_verify = False
 
     if has_final:
@@ -1782,6 +1963,10 @@ def inspect_exchange_status(
 
     if not has_task:
         anomalies.append("Missing 00-task.md")
+    if single_b_denied:
+        anomalies.append(
+            f"SINGLE_B_VERIFY_DENIED: {'; '.join(single_b_block_reasons)}"
+        )
     if n_b > n_a and not fast_single_b_exempt:
         anomalies.append(f"Agent B round (R{n_b}) exceeds Agent A round (R{n_a}); missing r{n_b}-agent-a.md")
     elif n_a - n_b > 1 and not single_agent:
@@ -2318,6 +2503,10 @@ def inspect_exchange_status(
         "auto_continue": auto_continue,
         "auto_fix_allowed": auto_fix_allowed,
         "fast_single_b_verify": fast_single_b_verify,
+        "verify_mode": verify_mode,
+        "verify_diff_complete": verify_diff_complete,
+        "single_b_denied": single_b_denied,
+        "single_b_block_reasons": single_b_block_reasons,
     }
 
 
@@ -2354,7 +2543,7 @@ def check_ledger(
             task_text = _tt
     single_agent = _is_single_agent_task(task_text)
     new_protocol = _is_new_protocol_task(task_text)
-    review_tier = _task_review_tier(task_text)
+    review_tier = _resolve_verify_review_tier(exchange_dir, task_text, file_cache=cache)
     review_layout = _task_review_layout(task_text)
     verify_version = _extract_verify_version(exchange_dir, task_text)
     verify_budget_exhausted = (
@@ -2378,13 +2567,24 @@ def check_ledger(
                     max_b_round = max(max_b_round, int(_m.group(1)))
         except OSError:
             pass
-    fast_b_only_ledger = bool(
-        review_tier == "fast"
-        and is_verify_dir
-        and not verify_budget_exhausted
-        and max_a_round == 0
-        and max_b_round >= 1
+    verify_mode = _task_verify_mode(task_text)
+    verify_diff_complete = (
+        _resolve_verify_diff_complete(exchange_dir, task_text)
+        if is_verify_dir
+        else None
     )
+    sb_policy = _resolve_single_b_verify_policy(
+        is_verify_dir=is_verify_dir,
+        verify_budget_exhausted=verify_budget_exhausted,
+        review_tier=review_tier,
+        verify_mode=verify_mode,
+        diff_complete=verify_diff_complete,
+        n_a=max_a_round,
+        n_b=max_b_round,
+    )
+    fast_b_only_ledger = sb_policy["fast_single_b_exempt"]
+    single_b_denied = sb_policy["single_b_denied"]
+    single_b_block_reasons = sb_policy["single_b_block_reasons"]
 
     missing_r1: list[str] = []
     r1_texts: dict[str, str] = {}
@@ -2621,6 +2821,10 @@ def check_ledger(
         "disposition_mismatches": disposition_mismatches,
         "read_errors": read_errors,
         "empty_final_plan": final_plan_empty,
+        "verify_mode": verify_mode,
+        "verify_diff_complete": verify_diff_complete,
+        "single_b_denied": single_b_denied,
+        "single_b_block_reasons": single_b_block_reasons,
         "ok": ok,
     }
 
@@ -3043,6 +3247,111 @@ def _resolve_effective_tier(data: Optional[dict[str, Any]]) -> tuple[str, str, l
             return saved_tier, "user-pref:review_tier", warnings
         warnings.append(f"Saved review_tier {saved_tier!r} is invalid; fell back to 'standard'.")
     return "standard", "default", warnings
+
+
+def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
+    """P4-05: pure-local effective prefs snapshot (zero subprocesses / zero which / zero network)."""
+    data, _err = _load_prefs_file()
+    eff_mode, mode_src, _mw = _resolve_effective_mode(data)
+    eff_tier, tier_src, _tw = _resolve_effective_tier(data)
+    ra_tool, _ = _resolve_role_pref(
+        data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
+    )
+    rb_tool, _ = _resolve_role_pref(
+        data, "reviewer_b", "tool", "", allowed=_PREFS_REVIEWER_B_TOOLS
+    )
+    ex_tool, _ = _resolve_role_pref(
+        data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
+    )
+    ex_variant, _ = _resolve_role_pref(
+        data, "executor", "variant", "", allowed=_PREFS_EXECUTOR_VARIANT_ENUM
+    )
+    return {
+        "default_mode": eff_mode,
+        "default_mode_source": mode_src,
+        "review_tier": eff_tier,
+        "review_tier_source": tier_src,
+        "reviewer_a": ra_tool,
+        "reviewer_b": rb_tool,
+        "executor": ex_tool,
+        "executor_variant": ex_variant,
+    }
+
+
+def _build_startup_menu() -> tuple[str, dict[str, str]]:
+    """P4-05: render compact 3-line startup control menu from pure-local prefs (zero paths/secrets)."""
+    snap = _resolve_effective_prefs_snapshot()
+    ra_labels = {
+        "current_window": "当前窗口（只读）",
+        "subagent": "后台子代理（只读·自动带前情）",
+        "codexBridge": "Codex 只读",
+        "dshHeadlessBridge": "DSH 无头只读",
+        "opencodeHeadlessBridge": "无头 OpenCode 只读",
+        "opencodeBridge": "桌面 OpenCode 只读",
+        "cli": "CLI 只读",
+    }
+    rb_labels = {
+        "": "自动探测",
+        "codexBridge": "Codex 无头",
+        "dshHeadlessBridge": "DSH 无头",
+        "opencodeHeadlessBridge": "无头 OpenCode",
+        "opencodeBridge": "桌面 OpenCode",
+        "cli": "CLI",
+        "manual": "纯手动",
+    }
+    ex_labels = {
+        "": "自动探测",
+        "dshHeadlessBridge": "DSH 无头",
+        "opencodeHeadlessBridge": "无头 OpenCode",
+        "opencodeBridge": "桌面 OpenCode",
+        "codexBridge": "Codex 写码",
+        "main_window": "主窗口",
+        "self_subagent": "后台分身",
+        "current_window": "本窗直改",
+        "cli": "CLI",
+        "manual": "纯手动",
+    }
+    mode_labels = {
+        "smart": "智能直跑（明说改码→1，其余→0）",
+        "ask": "每次询问",
+        "auto": "全自动（1）",
+        "semi": "半自动（2）",
+        "manual": "纯手动（3）",
+        "single": "单窗口（4）",
+    }
+    tier_labels = {
+        "fast": "闪电（fast）",
+        "standard": "标准（standard）",
+        "heavy": "重装甲（heavy）",
+    }
+    ra_raw = snap["reviewer_a"]
+    rb_raw = snap["reviewer_b"]
+    ex_raw = snap["executor"]
+    var_raw = snap["executor_variant"]
+    mode_raw = snap["default_mode"]
+    tier_raw = snap["review_tier"]
+
+    ra_lbl = ra_labels.get(ra_raw, ra_raw or "当前窗口（只读）")
+    rb_lbl = rb_labels.get(rb_raw, rb_raw or "自动探测")
+    ex_lbl = ex_labels.get(ex_raw, ex_raw or "自动探测")
+    var_lbl = "自动" if var_raw in ("", "auto") else f"锁定 {var_raw}"
+    mode_lbl = mode_labels.get(mode_raw, mode_raw)
+    tier_lbl = tier_labels.get(tier_raw, tier_raw)
+
+    lines = [
+        f"⚔️ 红蓝对抗｜Agent A：{ra_lbl}｜Agent B：{rb_lbl}｜🛠️ 写码端：{ex_lbl}（配速：{var_lbl}）｜默认：{mode_lbl}｜档位：{tier_lbl}",
+        "模式：0 只审不改｜1 全自动（推荐）｜2 半自动｜3 纯手动｜4 单窗口（须亲口批「在本窗口直接修改」解锁）",
+        "入口：菜单｜设置（看详情，回「修改」改配置）｜帮助｜退出｜codex账号",
+    ]
+    meta = {
+        "default_mode": mode_raw,
+        "review_tier": tier_raw,
+        "reviewer_a": ra_raw,
+        "reviewer_b": rb_raw or "auto",
+        "executor": ex_raw or "auto",
+        "executor_variant": var_raw or "auto",
+    }
+    return "\n".join(lines), meta
 
 
 def _cmd_prefs_show() -> int:
@@ -3482,6 +3791,68 @@ def _write_json_exclusive_atomic(target_path: pathlib.Path, data: Any) -> str:
                 pass
 
 
+def _write_text_exclusive_atomic(target_path: pathlib.Path, content: str) -> str:
+    """P4-05: atomically write UTF-8 (no BOM, strict LF) text without overwriting an existing file.
+
+    Returns "ok" on success or "exists" if target_path already exists (including races).
+    """
+    if target_path.exists() or target_path.is_symlink():
+        return "exists"
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    tmp_path: Optional[pathlib.Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = pathlib.Path(fh.name)
+            fh.write(normalized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.link(tmp_path, target_path)
+            return "ok"
+        except FileExistsError:
+            return "exists"
+        except (OSError, NotImplementedError) as link_exc:
+            if target_path.exists() or target_path.is_symlink():
+                return "exists"
+            created_x = False
+            try:
+                with target_path.open("x", encoding="utf-8", newline="\n") as xfh:
+                    created_x = True
+                    xfh.write(normalized)
+                    xfh.flush()
+                    try:
+                        os.fsync(xfh.fileno())
+                    except OSError:
+                        pass
+                return "ok"
+            except FileExistsError:
+                return "exists"
+            except OSError as x_exc:
+                if created_x:
+                    try:
+                        target_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise x_exc from link_exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _load_sanitize_gate_module() -> Any:
     """P3-07: load sibling sanitize_gate.py without generating .pyc bytecode."""
     gate_path = pathlib.Path(__file__).resolve().parent / "sanitize_gate.py"
@@ -3519,6 +3890,190 @@ def _count_text_lines(path: pathlib.Path) -> Optional[int]:
     except UnicodeDecodeError:
         text = raw.decode("utf-8", errors="replace")
     return len(text.splitlines())
+
+
+def _summarize_whitelist_files(
+    resolved_target: pathlib.Path, raw_args: list[str]
+) -> dict[str, Any]:
+    """P4-05: pure-local read-only line/byte summary for whitelisted relative target files."""
+    entries: list[str] = []
+    seen_raw: set[str] = set()
+    for arg in raw_args:
+        for part in str(arg).split(","):
+            s = part.strip()
+            if s and s not in seen_raw:
+                seen_raw.add(s)
+                entries.append(s)
+
+    truncated = False
+    if len(entries) > MAX_WHITELIST_ITEMS:
+        truncated = True
+        entries = entries[:MAX_WHITELIST_ITEMS]
+
+    items: list[dict[str, Any]] = []
+    bytes_truncated = False
+    total_bytes = 0
+
+    for entry in entries:
+        is_abs_or_bad = (
+            "\x00" in entry
+            or entry.startswith(("/", "\\"))
+            or bool(re.match(r"^[A-Za-z]:", entry))
+            or pathlib.Path(entry).is_absolute()
+        )
+        if is_abs_or_bad:
+            item: dict[str, Any] = {
+                "rel_path": "<out_of_scope>",
+                "exists": False,
+                "lines": None,
+                "bytes": None,
+                "binary": False,
+                "status": "out_of_scope",
+            }
+            delta_bytes = 0
+        else:
+            cand = resolved_target / entry
+            try:
+                cand_resolved = cand.resolve(strict=False)
+            except OSError:
+                cand_resolved = None
+            if cand_resolved is None or not _is_within_root(cand_resolved, resolved_target):
+                item = {
+                    "rel_path": "<out_of_scope>",
+                    "exists": False,
+                    "lines": None,
+                    "bytes": None,
+                    "binary": False,
+                    "status": "out_of_scope",
+                }
+                delta_bytes = 0
+            else:
+                rel_posix = cand_resolved.relative_to(resolved_target).as_posix()
+                try:
+                    lst = os.lstat(cand)
+                except FileNotFoundError:
+                    item = {
+                        "rel_path": rel_posix,
+                        "exists": False,
+                        "lines": None,
+                        "bytes": None,
+                        "binary": False,
+                        "status": "missing",
+                    }
+                    delta_bytes = 0
+                except OSError:
+                    item = {
+                        "rel_path": rel_posix,
+                        "exists": False,
+                        "lines": None,
+                        "bytes": None,
+                        "binary": False,
+                        "status": "unreadable",
+                    }
+                    delta_bytes = 0
+                else:
+                    if stat.S_ISLNK(lst.st_mode):
+                        item = {
+                            "rel_path": rel_posix,
+                            "exists": True,
+                            "lines": None,
+                            "bytes": None,
+                            "binary": False,
+                            "status": "symlink",
+                        }
+                        delta_bytes = 0
+                    elif stat.S_ISDIR(lst.st_mode):
+                        item = {
+                            "rel_path": rel_posix,
+                            "exists": True,
+                            "lines": None,
+                            "bytes": None,
+                            "binary": False,
+                            "status": "directory",
+                        }
+                        delta_bytes = 0
+                    elif not stat.S_ISREG(lst.st_mode):
+                        item = {
+                            "rel_path": rel_posix,
+                            "exists": True,
+                            "lines": None,
+                            "bytes": None,
+                            "binary": False,
+                            "status": "non_regular",
+                        }
+                        delta_bytes = 0
+                    else:
+                        sz = lst.st_size
+                        if sz > MAX_WHITELIST_FILE_BYTES:
+                            item = {
+                                "rel_path": rel_posix,
+                                "exists": True,
+                                "lines": None,
+                                "bytes": sz,
+                                "binary": False,
+                                "status": "oversized",
+                            }
+                            delta_bytes = sz
+                        else:
+                            try:
+                                raw = cand.read_bytes()
+                            except OSError:
+                                item = {
+                                    "rel_path": rel_posix,
+                                    "exists": True,
+                                    "lines": None,
+                                    "bytes": sz,
+                                    "binary": False,
+                                    "status": "unreadable",
+                                }
+                                delta_bytes = 0
+                            else:
+                                if b"\x00" in raw:
+                                    item = {
+                                        "rel_path": rel_posix,
+                                        "exists": True,
+                                        "lines": None,
+                                        "bytes": sz,
+                                        "binary": True,
+                                        "status": "binary",
+                                    }
+                                else:
+                                    if not raw:
+                                        line_cnt = 0
+                                    else:
+                                        try:
+                                            txt = raw.decode("utf-8")
+                                        except UnicodeDecodeError:
+                                            txt = raw.decode("utf-8", errors="replace")
+                                        line_cnt = len(txt.splitlines())
+                                    item = {
+                                        "rel_path": rel_posix,
+                                        "exists": True,
+                                        "lines": line_cnt,
+                                        "bytes": sz,
+                                        "binary": False,
+                                        "status": "ok",
+                                    }
+                                delta_bytes = sz
+
+        probe_payload = {
+            "items": items + [item],
+            "truncated": truncated,
+            "bytes_truncated": bytes_truncated,
+            "total_bytes": total_bytes + delta_bytes,
+        }
+        if len(json.dumps(probe_payload, ensure_ascii=False).encode("utf-8")) > MAX_WHITELIST_SUMMARY_BYTES:
+            bytes_truncated = True
+            break
+        items.append(item)
+        total_bytes += delta_bytes
+
+    return {
+        "items": items,
+        "truncated": truncated,
+        "bytes_truncated": bytes_truncated,
+        "total_bytes": total_bytes,
+    }
 
 
 def _parse_numstat_z(raw: str) -> tuple[int, int, bool]:
@@ -3664,6 +4219,8 @@ def _build_diff_preflight(
     resolved_target: pathlib.Path,
     changed_files: list[dict[str, Any]],
     diff_complete: bool,
+    *,
+    force_block_user_paths: bool = False,
 ) -> dict[str, Any]:
     """P3-07: read-only structured preflight for diff-baseline."""
     current_mode = current.get("mode")
@@ -3899,11 +4456,12 @@ def _build_diff_preflight(
             inline_omitted_reason = "empty_diff"
         else:
             candidate = collected[:16000]
+            inline_block_user_paths = bool(args.block_user_paths or force_block_user_paths)
             mem_findings = gate._scan_text_lines(
                 candidate,
                 "inline_diff",
                 allow_private_ip=bool(args.allow_private_ip),
-                block_user_paths=bool(args.block_user_paths),
+                block_user_paths=inline_block_user_paths,
             )
             if not mem_findings:
                 # Unified diff prefixes add/del lines with '+'/'-', which would
@@ -3921,7 +4479,7 @@ def _build_diff_preflight(
                     "\n".join(unprefixed),
                     "inline_diff",
                     allow_private_ip=bool(args.allow_private_ip),
-                    block_user_paths=bool(args.block_user_paths),
+                    block_user_paths=inline_block_user_paths,
                 )
             if mem_findings:
                 inline_diff = None
@@ -3956,6 +4514,339 @@ def _build_diff_preflight(
     }
 
 
+def _safe_rel_display(path_str: Any) -> str:
+    """Return a clean POSIX relative path, never leaking an absolute host path."""
+    if not isinstance(path_str, str) or not path_str.strip():
+        return ""
+    s = path_str.strip().replace("\\", "/")
+    if s.startswith("/") or re.match(r"^[A-Za-z]:", s) or pathlib.Path(s).is_absolute():
+        return "<out_of_scope>"
+    return s
+
+
+def _prepare_verify_task_plan(
+    args: Any,
+    resolved_target: pathlib.Path,
+    saved: dict[str, Any],
+    current: dict[str, Any],
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """P4-05: validate --write-verify-task path/version/tier/slug before writing."""
+    raw_dest: pathlib.Path = args.write_verify_task
+    try:
+        if raw_dest.suffix.lower() == ".md":
+            task_file_path = raw_dest.resolve()
+            verify_dir_path = task_file_path.parent
+        else:
+            verify_dir_path = raw_dest.resolve()
+            task_file_path = verify_dir_path / "00-task.md"
+    except OSError as exc:
+        return None, f"Unable to resolve --write-verify-task ({exc.__class__.__name__})"
+
+    if _is_within_root(verify_dir_path, resolved_target) or _is_within_root(
+        task_file_path, resolved_target
+    ):
+        return None, "--write-verify-task must be outside the target project (repo-external)."
+
+    git_roots: list[pathlib.Path] = []
+    for src in (current.get("git_root"), saved.get("git_root")):
+        if isinstance(src, str) and src:
+            try:
+                git_roots.append(pathlib.Path(src).resolve())
+            except OSError:
+                git_roots.append(pathlib.Path(src))
+    if not git_roots:
+        _gstate, gtop, _gerr = _probe_git_toplevel(resolved_target)
+        if gtop is not None:
+            try:
+                git_roots.append(gtop.resolve())
+            except OSError:
+                git_roots.append(gtop)
+    for gr in git_roots:
+        if _is_within_root(verify_dir_path, gr) or _is_within_root(task_file_path, gr):
+            return None, "--write-verify-task must be outside the git root."
+
+    if not _is_writable_dir(verify_dir_path):
+        return None, f"--write-verify-task directory is not writable: {verify_dir_path}"
+    if task_file_path.exists() or task_file_path.is_symlink():
+        return None, f"Verify task already exists; refusing to overwrite: {task_file_path}"
+
+    if args.verify_version is not None:
+        v_ver = int(args.verify_version)
+    else:
+        vm = re.fullmatch(r"verify-v(\d+)", verify_dir_path.name)
+        v_ver = int(vm.group(1)) if vm else 1
+    if v_ver < 1 or v_ver > MAX_VERIFY_VERSION:
+        return None, f"--verify-version must be between 1 and {MAX_VERIFY_VERSION}, got {v_ver}"
+
+    parent_task_text = ""
+    parent_task_file = verify_dir_path.parent / "00-task.md"
+    if parent_task_file.is_file():
+        try:
+            parent_task_text = parent_task_file.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            parent_task_text = ""
+
+    if args.fix_used is not None:
+        if args.fix_used < 0:
+            return None, "--fix-used must be >= 0"
+        eff_fix_used = int(args.fix_used)
+    elif parent_task_text:
+        eff_fix_used = _task_fix_used(parent_task_text)
+    else:
+        eff_fix_used = 0
+
+    eff_tier = _resolve_verify_review_tier(
+        verify_dir_path,
+        "",
+        explicit_override=args.review_tier,
+        default_fallback=_resolve_effective_prefs_snapshot()["review_tier"],
+        force_check_parent=True,
+    )
+
+    eff_slug = ""
+    if args.task_slug:
+        eff_slug = sanitize_slug(args.task_slug, max_len=48, fallback="verify")
+    elif parent_task_text:
+        for tln in parent_task_text.splitlines():
+            tm = TASK_SLUG_FIELD_RE.search(tln)
+            if tm:
+                cand = tm.group(1).strip().strip("`*_ ")
+                if cand and not (cand.startswith("<") and cand.endswith(">")):
+                    eff_slug = sanitize_slug(cand, max_len=48, fallback="verify")
+                    break
+    if not eff_slug:
+        eff_slug = sanitize_slug(verify_dir_path.parent.name, max_len=48, fallback="verify")
+
+    req_mode = args.verify_mode if args.verify_mode else ("dual" if eff_tier == "heavy" else "single_b")
+
+    return {
+        "verify_dir_path": verify_dir_path,
+        "task_file_path": task_file_path,
+        "verify_version": v_ver,
+        "review_tier": eff_tier,
+        "requested_verify_mode": req_mode,
+        "task_slug": eff_slug,
+        "fix_used": eff_fix_used,
+    }, None
+
+
+def _render_verify_task_markdown(
+    *,
+    verify_version: int,
+    review_tier: str,
+    requested_verify_mode: str,
+    effective_verify_mode: str,
+    override_reasons: list[str],
+    diff_complete: bool,
+    drifted: bool,
+    fix_used: int,
+    task_slug: str,
+    changed_files: list[dict[str, Any]],
+    preflight: dict[str, Any],
+    inline_diff: Optional[str],
+    inline_diff_omitted_reason: Optional[str],
+) -> str:
+    """Render sanitized UTF-8 LF verify-v{V}/00-task.md with zero host paths."""
+    dc_str = "true" if diff_complete else "false"
+    drifted_str = "true" if drifted else "false"
+    mode_note = (
+        f"请求 `{requested_verify_mode}`，已由脚本级硬拦截强制覆写为 `dual`（{'; '.join(override_reasons)}）"
+        if override_reasons
+        else f"请求 `{requested_verify_mode}`，按 `{effective_verify_mode}` 执行"
+    )
+
+    lines: list[str] = [
+        f"# 红蓝对抗改后复验任务单（verify-v{verify_version}/00-task.md）",
+        "",
+        "protocol=v2",
+        "审查端数：2",
+        f"阶段：verify-v{verify_version}",
+        f"review_tier={review_tier}",
+        f"verify_mode={effective_verify_mode}",
+        f"diff_complete={dc_str}",
+        f"fix_used={fix_used}",
+        "",
+        f"- **任务标识（Slug）**：`{task_slug}`",
+        f"- **复验分流**：`verify_mode={effective_verify_mode}`（{mode_note}）",
+        f"- **基线变更摘要**：`drifted={drifted_str}`，`diff_complete={dc_str}`，变更文件数 `{len(changed_files)}`",
+        "- **复验范围说明**：严格聚焦下方脱敏相对路径变更白名单及直接上下游调用链；`verify-v2` 锁纯回归验收（无 `verify-v3`）。",
+        "",
+        "## 本次审查目标（改后独立盲验）",
+        "",
+        "> 对照父目录 `final-plan.md` 与 `baseline.json`，直接消费下方真实变更白名单与 `--preflight` 体检单执行严格只读改后盲验；遵循「无真实可触发阻塞 Bug 即放行」与 `SKILL.md` SSOT 硬红线表。",
+        "",
+        "## 真实变更文件白名单（脱敏相对路径）",
+        "",
+    ]
+
+    if changed_files:
+        lines.append("| 状态 | 相对路径 | 旧路径 |")
+        lines.append("| :--- | :--- | :--- |")
+        for entry in changed_files:
+            st = str(entry.get("status") or "modified").replace("|", "/")
+            rp = _safe_rel_display(entry.get("path"))
+            op = _safe_rel_display(entry.get("old_path")) or "—"
+            lines.append(f"| `{st}` | `{rp}` | `{op}` |")
+    else:
+        lines.append("- （无变更文件）")
+
+    enc = preflight.get("encoding") or {}
+    pyc = preflight.get("pycache") or {}
+    san = preflight.get("sanitize") or {}
+    lines.extend([
+        "",
+        "## 结构化体检单摘要（`diff-baseline --preflight`）",
+        "",
+        f"- `complete`: `{str(bool(preflight.get('complete'))).lower()}`｜`ok`: `{str(bool(preflight.get('ok'))).lower()}`",
+        f"- `stats`: `stats_complete={str(bool(preflight.get('stats_complete'))).lower()}`, `lines_added={preflight.get('lines_added', 0)}`, `lines_deleted={preflight.get('lines_deleted', 0)}`, `changed_lines={preflight.get('changed_lines', 0)}`",
+        f"- `encoding`: `ok={str(bool(enc.get('ok'))).lower()}`, `utf8={str(bool(enc.get('utf8'))).lower()}`, `bom={len(enc.get('bom_files') or [])}`, `crlf={len(enc.get('crlf_files') or [])}`, `invalid_utf8={len(enc.get('invalid_utf8_files') or [])}`",
+        f"- `pycache`: `ok={str(bool(pyc.get('ok'))).lower()}`, `scan_complete={str(bool(pyc.get('scan_complete'))).lower()}`, `pycache_dirs={pyc.get('pycache_dirs', 0)}`, `pyc_files={pyc.get('pyc_files', 0)}`",
+        f"- `sanitize`: `ok={str(bool(san.get('ok'))).lower()}`, `exit_code={san.get('exit_code', 0)}`, `scanned_files={san.get('scanned_files', 0)}`, `findings_count={san.get('findings_count', 0)}`, `skipped_count={san.get('skipped_count', 0)}`, `io_errors_count={san.get('io_errors_count', 0)}`",
+    ])
+    for finding in (san.get("findings") or [])[:20]:
+        fp_rel = _safe_rel_display(finding.get("path"))
+        f_line = finding.get("line", 1)
+        f_rule = finding.get("rule", "UNKNOWN")
+        lines.append(f"  - `{fp_rel}:{f_line}` `[{f_rule}]`")
+
+    if inline_diff:
+        diff_lines_cnt = len(inline_diff.splitlines())
+        lines.append(f"- `inline_diff`: `included`（{diff_lines_cnt} 行，`<200` 行净增删直嵌）")
+        # Choose a Markdown fence longer than any consecutive backtick run in inline_diff.
+        runs = re.findall(r"`+", inline_diff)
+        fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
+        lines.extend([
+            "",
+            "## 内联脱敏精简 Diff（<200 行）",
+            "",
+            f"{fence}diff",
+            inline_diff.rstrip("\n"),
+            fence,
+        ])
+    else:
+        reason = inline_diff_omitted_reason or "omitted"
+        lines.append(f"- `inline_diff`: `omitted`（原因：`{reason}`）")
+
+    return "\n".join(lines) + "\n"
+
+
+def _assemble_and_write_verify_task(
+    *,
+    args: Any,
+    plan: dict[str, Any],
+    drifted: bool,
+    changed_files: list[dict[str, Any]],
+    diff_complete: bool,
+    preflight: dict[str, Any],
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """P4-05: enforce hard-override, secondary sanitize gate, and exclusive atomic write."""
+    eff_tier: str = plan["review_tier"]
+    req_mode: str = plan["requested_verify_mode"]
+    override_reasons: list[str] = []
+    eff_mode = req_mode
+    if req_mode == "single_b":
+        if eff_tier == "heavy":
+            override_reasons.append(
+                "SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification"
+            )
+        if not diff_complete:
+            override_reasons.append(
+                "SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification"
+            )
+        if override_reasons:
+            eff_mode = "dual"
+
+    inline_diff: Optional[str] = preflight.get("inline_diff")
+    inline_reason: Optional[str] = preflight.get("inline_diff_omitted_reason")
+
+    doc_text = _render_verify_task_markdown(
+        verify_version=plan["verify_version"],
+        review_tier=eff_tier,
+        requested_verify_mode=req_mode,
+        effective_verify_mode=eff_mode,
+        override_reasons=override_reasons,
+        diff_complete=diff_complete,
+        drifted=drifted,
+        fix_used=plan["fix_used"],
+        task_slug=plan["task_slug"],
+        changed_files=changed_files,
+        preflight=preflight,
+        inline_diff=inline_diff,
+        inline_diff_omitted_reason=inline_reason,
+    )
+
+    gate = _load_sanitize_gate_module()
+    doc_findings = gate._scan_text_lines(
+        doc_text,
+        "00-task.md",
+        allow_private_ip=bool(args.allow_private_ip),
+        block_user_paths=True,
+    )
+    if doc_findings and inline_diff is not None:
+        inline_diff = None
+        inline_reason = "suppressed_due_to_sanitize_findings"
+        preflight["inline_diff"] = None
+        preflight["inline_diff_omitted_reason"] = inline_reason
+        doc_text = _render_verify_task_markdown(
+            verify_version=plan["verify_version"],
+            review_tier=eff_tier,
+            requested_verify_mode=req_mode,
+            effective_verify_mode=eff_mode,
+            override_reasons=override_reasons,
+            diff_complete=diff_complete,
+            drifted=drifted,
+            fix_used=plan["fix_used"],
+            task_slug=plan["task_slug"],
+            changed_files=changed_files,
+            preflight=preflight,
+            inline_diff=None,
+            inline_diff_omitted_reason=inline_reason,
+        )
+        doc_findings = gate._scan_text_lines(
+            doc_text,
+            "00-task.md",
+            allow_private_ip=bool(args.allow_private_ip),
+            block_user_paths=True,
+        )
+    if doc_findings:
+        rules = sorted({
+            m.group(1)
+            for f in doc_findings
+            for m in (re.search(r"\[([A-Za-z0-9_-]+)\]", f),)
+            if m
+        })
+        rule_summary = ",".join(rules) if rules else "SANITIZE_FINDING"
+        return None, (
+            f"Refusing to write verify task: rendered 00-task.md failed sanitize gate "
+            f"({len(doc_findings)} finding(s): {rule_summary})"
+        )
+
+    verify_dir_path: pathlib.Path = plan["verify_dir_path"]
+    task_file_path: pathlib.Path = plan["task_file_path"]
+    try:
+        verify_dir_path.mkdir(parents=True, exist_ok=True)
+        w_status = _write_text_exclusive_atomic(task_file_path, doc_text)
+    except OSError as exc:
+        return None, f"Unable to write verify task ({exc.__class__.__name__})"
+    if w_status == "exists":
+        return None, f"Verify task already exists; refusing to overwrite: {task_file_path}"
+
+    return {
+        "written": True,
+        "path": str(task_file_path),
+        "verify_version": plan["verify_version"],
+        "review_tier": eff_tier,
+        "requested_verify_mode": req_mode,
+        "effective_verify_mode": eff_mode,
+        "verify_mode_overridden": bool(override_reasons),
+        "override_reasons": override_reasons,
+        "diff_complete": diff_complete,
+        "inline_diff_included": inline_diff is not None,
+        "inline_diff_omitted_reason": None if inline_diff is not None else inline_reason,
+        "changed_files_count": len(changed_files),
+    }, None
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -3984,6 +4875,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="F-07: optional explicit exchange root override for reading project guardrails memory (testing isolation).",
     )
+    p_init.add_argument(
+        "--whitelist-files",
+        action="append",
+        default=None,
+        help="P4-05: optional relative target file paths (repeatable or comma-separated) for read-only line/byte summary.",
+    )
 
     p_diff = sub.add_parser("diff-baseline", help="Check target project for drift against a saved baseline.json.")
     p_diff.add_argument("target", type=pathlib.Path, help="Target project directory.")
@@ -4002,6 +4899,42 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--allow-private-ip",
         action="store_true",
         help="P3-07: preflight sanitize scan allows private/CGNAT IPv4 and ULA IPv6.",
+    )
+    p_diff.add_argument(
+        "--write-verify-task",
+        type=pathlib.Path,
+        default=None,
+        help="P4-05: repo-external verify-v{V} directory (or .md path) to atomically write 00-task.md with preflight summary.",
+    )
+    p_diff.add_argument(
+        "--verify-version",
+        type=int,
+        default=None,
+        help="P4-05: verify round number (1..MAX_VERIFY_VERSION; inferred from verify-vN dir name if omitted).",
+    )
+    p_diff.add_argument(
+        "--verify-mode",
+        choices=("single_b", "dual"),
+        default=None,
+        help="P4-05: requested verify_mode (heavy tier or diff_complete=false forces dual).",
+    )
+    p_diff.add_argument(
+        "--review-tier",
+        choices=("fast", "standard", "heavy"),
+        default=None,
+        help="P4-05: review_tier override for generated verify task (defaults to parent 00-task.md or local prefs).",
+    )
+    p_diff.add_argument(
+        "--task-slug",
+        type=str,
+        default=None,
+        help="P4-05: optional task slug for generated verify task.",
+    )
+    p_diff.add_argument(
+        "--fix-used",
+        type=int,
+        default=None,
+        help="P4-05: optional fix_used counter for generated verify task (defaults to parent 00-task.md or 0).",
     )
 
     p_cr = sub.add_parser("check-round", help="Combined single-process status + ledger-check (F-03/F-14).")
@@ -4118,16 +5051,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             guardrails, guardrails_file, guard_warns = _load_project_guardrails(resolved, mem_root, git_probe)
             for w in guard_warns:
                 print(f"[WARN] {w}", file=sys.stderr)
+            startup_menu, startup_menu_meta = _build_startup_menu()
+            write_payload: dict[str, Any] = {
+                "exchange_dir": str(wd),
+                "slugs": slugs,
+                "baseline_summary": summary,
+                "baseline_file": str(baseline_path),
+                "project_guardrails": guardrails,
+                "project_guardrails_file": guardrails_file,
+                "project_guardrails_warnings": guard_warns,
+                "startup_menu": startup_menu,
+                "startup_menu_meta": startup_menu_meta,
+            }
+            if args.whitelist_files is not None:
+                write_payload["whitelist_summary"] = _summarize_whitelist_files(
+                    resolved, args.whitelist_files
+                )
             print(json.dumps(
-                {
-                    "exchange_dir": str(wd),
-                    "slugs": slugs,
-                    "baseline_summary": summary,
-                    "baseline_file": str(baseline_path),
-                    "project_guardrails": guardrails,
-                    "project_guardrails_file": guardrails_file,
-                    "project_guardrails_warnings": guard_warns,
-                },
+                write_payload,
                 ensure_ascii=False,
                 indent=2,
             ))
@@ -4154,6 +5095,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"[WARN] Baseline is NOT usable for diff-baseline: {'; '.join(summary['incomplete_reasons'])}",
                 file=sys.stderr,
             )
+        startup_menu, startup_menu_meta = _build_startup_menu()
         payload = {
             "exchange_root": str(root),
             "source": source,
@@ -4164,7 +5106,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             "project_guardrails": guardrails,
             "project_guardrails_file": guardrails_file,
             "project_guardrails_warnings": guard_warns,
+            "startup_menu": startup_menu,
+            "startup_menu_meta": startup_menu_meta,
         }
+        if args.whitelist_files is not None:
+            payload["whitelist_summary"] = _summarize_whitelist_files(
+                resolved, args.whitelist_files
+            )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if source != "unwritable-fallback" else 2
 
@@ -4194,10 +5142,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("[ERROR] Baseline git_root mismatch: saved git_root differs from current.", file=sys.stderr)
                 return 2
 
+        verify_plan: Optional[dict[str, Any]] = None
+        if args.write_verify_task is not None:
+            verify_plan, v_err = _prepare_verify_task_plan(
+                args, resolved_target, saved, current
+            )
+            if v_err is not None or verify_plan is None:
+                print(f"[ERROR] {v_err}", file=sys.stderr)
+                return 2
+
         incomplete_reasons: list[str] = []
         for label, data in (("saved", saved), ("current", current)):
             incomplete_reasons.extend(baseline_incomplete_reasons(data, label=label))
 
+        run_preflight = bool(args.preflight or verify_plan is not None)
         if incomplete_reasons:
             payload = {
                 "drifted": None,
@@ -4206,10 +5164,35 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "diff_complete": False,
                 "incomplete": incomplete_reasons,
             }
-            if args.preflight:
+            if run_preflight:
                 payload["preflight"] = _build_diff_preflight(
                     args, saved, current, resolved_target, [], False
                 )
+            if verify_plan is not None:
+                req_mode = verify_plan["requested_verify_mode"]
+                override_reasons: list[str] = []
+                if req_mode == "single_b":
+                    if verify_plan["review_tier"] == "heavy":
+                        override_reasons.append(
+                            "SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification"
+                        )
+                    override_reasons.append(
+                        "SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification"
+                    )
+                payload["verify_task"] = {
+                    "written": False,
+                    "path": str(verify_plan["task_file_path"]),
+                    "verify_version": verify_plan["verify_version"],
+                    "review_tier": verify_plan["review_tier"],
+                    "requested_verify_mode": req_mode,
+                    "effective_verify_mode": "dual",
+                    "verify_mode_overridden": bool(override_reasons),
+                    "override_reasons": override_reasons,
+                    "diff_complete": False,
+                    "inline_diff_included": False,
+                    "inline_diff_omitted_reason": "incomplete_baseline",
+                    "changed_files_count": 0,
+                }
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 2
         drifts = diff_baselines(saved, current)
@@ -4221,10 +5204,31 @@ def main(argv: Optional[list[str]] = None) -> int:
             "diff_complete": diff_complete,
             "diff_warnings": diff_warnings,
         }
-        if args.preflight:
-            payload["preflight"] = _build_diff_preflight(
-                args, saved, current, resolved_target, changed_files, diff_complete
+        preflight_data: Optional[dict[str, Any]] = None
+        if run_preflight:
+            preflight_data = _build_diff_preflight(
+                args,
+                saved,
+                current,
+                resolved_target,
+                changed_files,
+                diff_complete,
+                force_block_user_paths=(verify_plan is not None),
             )
+            payload["preflight"] = preflight_data
+        if verify_plan is not None and preflight_data is not None:
+            vt_info, vt_err = _assemble_and_write_verify_task(
+                args=args,
+                plan=verify_plan,
+                drifted=bool(drifts),
+                changed_files=changed_files,
+                diff_complete=diff_complete,
+                preflight=preflight_data,
+            )
+            if vt_err is not None or vt_info is None:
+                print(f"[ERROR] {vt_err}", file=sys.stderr)
+                return 2
+            payload["verify_task"] = vt_info
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1 if drifts else 0
 
