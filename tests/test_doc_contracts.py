@@ -533,6 +533,131 @@ class TestBatchW3Contracts(unittest.TestCase):
         self.assertIn('"--allow-private-ip"', src)
 
 
+class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _section(text: str, start_heading: str, end_heading: str | None = None) -> str:
+        start = text.find(start_heading)
+        assert start >= 0, f"missing heading: {start_heading}"
+        if end_heading is None:
+            return text[start:]
+        end = text.find(end_heading, start + len(start_heading))
+        assert end > start, f"missing end heading: {end_heading}"
+        return text[start:end]
+
+    def test_pass_first_and_three_forced_downgrades(self) -> None:
+        for literal in (
+            "无真实可触发阻塞 Bug 即放行",
+            "人工硬拼矛盾入参",
+            "内部哨兵字段组合",
+            "`>=3` 个独立事件微秒级同刻交错",
+            "纯代码风格、命名偏好、未要求的额外测试覆盖挑刺",
+            "剩余风险备忘",
+            "极简签过",
+        ):
+            with self.subTest(doc="skill", literal=literal):
+                self.assertIn(literal, self.skill)
+
+        r1_sec = self._section(self.tpl, "## 三、阶段 1", "## 四、阶段 2")
+        r2_sec = self._section(self.tpl, "## 四、阶段 2", "## 五、阶段 3")
+        for label, sec in (("r1", r1_sec), ("r2", r2_sec)):
+            with self.subTest(section=label):
+                self.assertGreaterEqual(sec.count("无真实可触发阻塞 Bug 即放行"), 3)
+                self.assertIn("人工硬拼矛盾入参", sec)
+                self.assertIn("内部哨兵", sec)
+                self.assertIn("3–4 行", sec)
+        self.assertIn("5 行内直接签过", r1_sec)
+        self.assertIn("盲审自证", r1_sec)
+        self.assertIn("4 列签收表绝不可省略", r2_sec)
+        self.assertIn("[ID-ANCHOR]", r2_sec)
+        self.assertIn("全面达成一致（零剩余纷争）", r2_sec)
+
+        sec23 = self._section(self.ch, "### 2.3", "## 三、")
+        self.assertGreaterEqual(sec23.count("无真实可触发阻塞 Bug 即放行"), 2)
+        for literal in (
+            "人工硬拼矛盾入参",
+            "内部哨兵字段组合",
+            "5 行内签过",
+            "3–4 行",
+            "盲审自证",
+            "4 列签收表",
+            "严禁对同一修复点继续构造新的矛盾假样本二次狙击",
+            "严禁翻扫已核销模块",
+        ):
+            with self.subTest(doc="channel-2.3", literal=literal):
+                self.assertIn(literal, sec23)
+
+        sec4 = self._section(self.hand, "## 四、阶段 4A")
+        self.assertGreaterEqual(sec4.count("无真实可触发阻塞 Bug 即放行"), 3)
+        for literal in (
+            "人工硬拼矛盾入参",
+            "内部哨兵字段组合",
+            "5 行内签过",
+            "3–4 行",
+            "盲审自证",
+            "严禁对同一修复点继续构造新的矛盾假样本二次狙击",
+            "严禁翻扫已核销模块",
+        ):
+            with self.subTest(doc="manual-sec4", literal=literal):
+                self.assertIn(literal, sec4)
+
+    def test_e1_memory_test_batching_and_soft_call_caps(self) -> None:
+        sec23 = self._section(self.ch, "### 2.3", "## 三、")
+        sec4 = self._section(self.hand, "## 四、阶段 4A")
+        for label, text in (
+            ("templates-debate", self.tpl),
+            ("channel-2.3", sec23),
+            ("manual-sec4", sec4),
+        ):
+            for literal in (
+                "隔离只读内存脚本",
+                "真实函数验证",
+                "1–2 条命令/脚本",
+                "1–2 个统一",
+                "一次跑完",
+                "<=12",
+                "6–10",
+                "<=6",
+                "3–5",
+            ):
+                with self.subTest(doc=label, literal=literal):
+                    self.assertIn(literal, text)
+        self.assertIn("白名单", self._section(self.tpl, "## 三、阶段 1", "## 四、阶段 2"))
+        self.assertIn("白名单", sec23)
+
+    def test_effort_routing_and_explicit_reasoning_effort_anti_ultra(self) -> None:
+        sec21 = self._section(self.ch, "### 2.1", "### 2.2")
+        sec22 = self._section(self.ch, "### 2.2", "### 2.3")
+        sec23 = self._section(self.ch, "### 2.3", "## 三、")
+        for label, sec in (("2.1", sec21), ("2.2", sec22)):
+            for literal in (
+                "无高危风险的小改/文档/单模块/常规提示词或前端调整",
+                "跨模块核心业务逻辑",
+                "并发锁",
+                "必须显式传入 `reasoning_effort`",
+                "ultra",
+            ):
+                with self.subTest(section=label, literal=literal):
+                    self.assertIn(literal, sec)
+        self.assertIn("随任务轻重自动升降", sec21)
+        self.assertGreaterEqual(sec23.count("必须显式传入 `reasoning_effort`"), 2)
+        self.assertIn("严禁省略", sec23)
+        self.assertIn("ultra", sec23)
+
+    def test_conflicting_old_wording_removed(self) -> None:
+        self.assertNotIn("每条精炼 6–8 行", self.tpl)
+        self.assertNotIn("从零开始的深度只读审查", self.tpl)
+        self.assertNotIn("低优 <= 5 条", self.tpl)
+        self.assertNotIn("从零开始的改后只读盲验", self.hand)
+        self.assertNotIn("R1 独立全仓盲审", self.ch)
+
+
 class TestSanitizeGateIntegration(unittest.TestCase):
     def test_gate_exits_zero_on_repo_docs_and_scripts(self) -> None:
         args = [sys.executable, "-B", "scripts/sanitize_gate.py", "--block-user-paths", "SKILL.md"]
