@@ -24,10 +24,17 @@ Pure stdlib unittest over the repo's own artifacts. Coverage:
 
 from __future__ import annotations
 
+import ast
+import hashlib
+import json
+import os
 import pathlib
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -67,12 +74,21 @@ def _md_files() -> list[pathlib.Path]:
     return sorted(p for p in ROOT.rglob("*.md") if ".git" not in p.parts)
 
 
+def _py_files_under(directory: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(
+        p for p in directory.rglob("*.py")
+        if "__pycache__" not in p.parts and ".git" not in p.parts
+    )
+
+
 def _contract_files() -> list[pathlib.Path]:
     files = [ROOT / "SKILL.md"]
     if (ROOT / "README.md").is_file():
         files.append(ROOT / "README.md")
     files += sorted((ROOT / "references").glob("*.md"))
-    files += sorted((ROOT / "scripts").glob("*.py"))
+    files += _py_files_under(ROOT / "scripts")
+    if (ROOT / "tools").is_dir():
+        files += _py_files_under(ROOT / "tools")
     return files
 
 
@@ -673,6 +689,8 @@ class TestSanitizeGateIntegration(unittest.TestCase):
         if (ROOT / "README.md").is_file():
             args.append("README.md")
         args += ["references", "scripts"]
+        if (ROOT / "tools").is_dir():
+            args.append("tools")
         proc = subprocess.run(
             args,
             cwd=ROOT,
@@ -782,6 +800,427 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
         self.assertIn("channel-fallback-and-cli.md", self.skill)
         for cold_h in ("## 一、", "## 二、", "## 三、", "## 四、", "## 五、"):
             self.assertIn(cold_h, self.ch_fb)
+
+
+def _find_bytecode_artifacts(roots: list[pathlib.Path]) -> list[str]:
+    hits: list[str] = []
+    for base in roots:
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            cur = pathlib.Path(dirpath)
+            if "__pycache__" in dirnames:
+                hits.append((cur / "__pycache__").relative_to(ROOT).as_posix())
+            for fname in filenames:
+                if fname.endswith(".pyc"):
+                    hits.append((cur / fname).relative_to(ROOT).as_posix())
+    return sorted(hits)
+
+
+def _rmtree_force(path: pathlib.Path) -> None:
+    def _on_err(func, p, _exc_info) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    if path.exists():
+        shutil.rmtree(path, onerror=_on_err)
+
+
+def _snapshot_file(path: pathlib.Path) -> tuple[bool, int | None, str | None]:
+    if not path.is_file():
+        return (False, None, None)
+    st_info = path.stat()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return (True, st_info.st_mtime_ns, digest)
+
+
+class TestAuditStateModularStructure(unittest.TestCase):
+    """Structural regression suite for thin audit_state.py + 9 acyclic submodules."""
+
+    MODULE_LINE_LIMITS = {
+        "scripts/audit_state.py": 300,
+        "scripts/_audit_state/common.py": 650,
+        "scripts/_audit_state/memory.py": 400,
+        "scripts/_audit_state/prefs.py": 750,
+        "scripts/_audit_state/baseline.py": 900,
+        "scripts/_audit_state/round_parse.py": 750,
+        "scripts/_audit_state/round_ledger.py": 650,
+        "scripts/_audit_state/round_status.py": 900,
+        "scripts/_audit_state/verify_pack.py": 450,
+        "scripts/_audit_state/preflight.py": 750,
+    }
+
+    SUBMODULES = (
+        "common",
+        "memory",
+        "prefs",
+        "baseline",
+        "round_parse",
+        "round_ledger",
+        "round_status",
+        "verify_pack",
+        "preflight",
+    )
+
+    ALLOWED_TOP_LEVEL_DEPS = {
+        "common": frozenset(),
+        "memory": frozenset({"common"}),
+        "prefs": frozenset({"common"}),
+        "baseline": frozenset({"common"}),
+        "round_parse": frozenset({"common"}),
+        "round_ledger": frozenset({"common", "round_parse"}),
+        "round_status": frozenset({"common", "round_parse", "round_ledger"}),
+        "verify_pack": frozenset({"common", "round_parse", "prefs"}),
+        "preflight": frozenset({"common", "baseline"}),
+    }
+
+    @staticmethod
+    def _extract_internal_imports(tree: ast.AST, *, top_level_only: bool) -> tuple[set[str], bool]:
+        nodes = tree.body if top_level_only else list(ast.walk(tree))
+        deps: set[str] = set()
+        imports_entry = False
+        for node in nodes:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "audit_state" or alias.name.startswith("audit_state."):
+                        imports_entry = True
+                    elif alias.name.startswith("_audit_state."):
+                        deps.add(alias.name.split(".", 1)[1].split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "audit_state" or mod.startswith("audit_state."):
+                    imports_entry = True
+                elif mod == "_audit_state":
+                    for alias in node.names:
+                        deps.add(alias.name)
+                elif mod.startswith("_audit_state."):
+                    deps.add(mod.split(".", 1)[1].split(".", 1)[0])
+        return deps, imports_entry
+
+    def test_module_line_limits_independent_imports_and_acyclic_dag(self) -> None:
+        self.assertTrue((ROOT / "scripts" / "_audit_state" / "__init__.py").is_file())
+        for rel_path, limit in self.MODULE_LINE_LIMITS.items():
+            full = ROOT / rel_path
+            with self.subTest(module=rel_path):
+                self.assertTrue(full.is_file(), f"missing module: {rel_path}")
+                raw = full.read_bytes()
+                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {rel_path}")
+                self.assertNotIn(b"\r", raw, f"CRLF in {rel_path}")
+                line_count = len(raw.decode("utf-8").splitlines())
+                self.assertLessEqual(
+                    line_count,
+                    limit,
+                    f"{rel_path} has {line_count} lines > limit {limit}",
+                )
+
+        # Entry file must have zero top-level _audit_state imports.
+        entry_tree = ast.parse((ROOT / "scripts" / "audit_state.py").read_text(encoding="utf-8"))
+        entry_top_deps, _ = self._extract_internal_imports(entry_tree, top_level_only=True)
+        self.assertEqual(entry_top_deps, set(), f"audit_state.py must not top-level import: {entry_top_deps}")
+
+        # Verify top-level DAG constraints, zero back-import of audit_state, and full-graph acyclicity.
+        full_graph: dict[str, set[str]] = {}
+        for mod in self.SUBMODULES:
+            path = ROOT / "scripts" / "_audit_state" / f"{mod}.py"
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            top_deps, _ = self._extract_internal_imports(tree, top_level_only=True)
+            all_deps, imports_entry = self._extract_internal_imports(tree, top_level_only=False)
+            self.assertFalse(imports_entry, f"_audit_state.{mod} must never import audit_state")
+            self.assertTrue(
+                top_deps.issubset(self.ALLOWED_TOP_LEVEL_DEPS[mod]),
+                f"_audit_state.{mod} unexpected top-level deps: {top_deps - self.ALLOWED_TOP_LEVEL_DEPS[mod]}",
+            )
+            full_graph[mod] = all_deps - {mod}
+
+        # Kahn topological sort over full graph (top-level + local lazy edges) proves 0 cycles.
+        indeg = {m: 0 for m in self.SUBMODULES}
+        adj: dict[str, list[str]] = {m: [] for m in self.SUBMODULES}
+        for src, dsts in full_graph.items():
+            for dst in dsts:
+                self.assertIn(dst, indeg, f"unknown internal dep {dst} in {src}")
+                adj[dst].append(src)
+                indeg[src] += 1
+        queue = [m for m, d in indeg.items() if d == 0]
+        visited = 0
+        while queue:
+            cur = queue.pop()
+            visited += 1
+            for nxt in adj[cur]:
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    queue.append(nxt)
+        self.assertEqual(visited, len(self.SUBMODULES), f"cycle detected in _audit_state graph: {full_graph}")
+
+        # Every submodule must be independently importable without loading audit_state.
+        scripts_dir = str(ROOT / "scripts")
+        for mod in self.SUBMODULES:
+            with self.subTest(independent_import=mod):
+                probe = (
+                    "import importlib, json, sys; "
+                    f"sys.path.insert(0, {scripts_dir!r}); "
+                    f"importlib.import_module('_audit_state.{mod}'); "
+                    "print(json.dumps({'entry_loaded': 'audit_state' in sys.modules}))"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-c", probe],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                info = json.loads(proc.stdout)
+                self.assertFalse(info["entry_loaded"], f"importing _audit_state.{mod} loaded audit_state")
+
+    def test_true_lazy_dispatch_prefs_show_excludes_heavy_submodules(self) -> None:
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="rba_lazy_"))
+        try:
+            fake_home = tmp / "home"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["USERPROFILE"] = str(fake_home)
+            env["RED_BLUE_AUDIT_ROOT"] = str(tmp / "exchange")
+            env.pop("RED_BLUE_AUDIT_MODE", None)
+            env.pop("RED_BLUE_AUDIT_TIER", None)
+            scripts_dir = str(ROOT / "scripts")
+            driver = "\n".join([
+                "import contextlib, io, json, sys",
+                f"sys.path.insert(0, {scripts_dir!r})",
+                "import audit_state as st",
+                "before = sorted(m for m in sys.modules if m == '_audit_state' or m.startswith('_audit_state.'))",
+                "buf = io.StringIO()",
+                "with contextlib.redirect_stdout(buf):",
+                "    rc = st.main(['prefs', 'show'])",
+                "after = sorted(m for m in sys.modules if m == '_audit_state' or m.startswith('_audit_state.'))",
+                "parsed = json.loads(buf.getvalue())",
+                "print(json.dumps({'rc': rc, 'before': before, 'after': after, 'has_effective': 'effective' in parsed}))",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", driver],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["rc"], 0)
+            self.assertTrue(res["has_effective"])
+            self.assertEqual(res["before"], [], f"import audit_state eagerly loaded: {res['before']}")
+            loaded = set(res["after"])
+            self.assertIn("_audit_state.prefs", loaded)
+            self.assertIn("_audit_state.common", loaded)
+            forbidden = {
+                "_audit_state.baseline",
+                "_audit_state.verify_pack",
+                "_audit_state.preflight",
+                "_audit_state.round_parse",
+                "_audit_state.round_ledger",
+                "_audit_state.round_status",
+            }
+            self.assertEqual(loaded & forbidden, set(), f"eagerly loaded heavy modules: {sorted(loaded & forbidden)}")
+        finally:
+            _rmtree_force(tmp)
+
+    def test_external_cwd_no_minus_b_zero_pycache_and_home_isolation(self) -> None:
+        cache_roots = [ROOT / "scripts"]
+        if (ROOT / "tools").is_dir():
+            cache_roots.append(ROOT / "tools")
+        self.assertEqual(_find_bytecode_artifacts(cache_roots), [], "pre-existing bytecode artifacts found")
+
+        real_prefs = pathlib.Path.home() / ".gemini" / "red-blue-audit.user.json"
+        before_real = _snapshot_file(real_prefs)
+
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="rba_nob_"))
+        try:
+            ext_cwd = tmp / "outside_cwd"
+            fake_home = tmp / "fake_home"
+            ext_cwd.mkdir(parents=True, exist_ok=True)
+            fake_home.mkdir(parents=True, exist_ok=True)
+
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["USERPROFILE"] = str(fake_home)
+            env["RED_BLUE_AUDIT_ROOT"] = str(tmp / "exchange")
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            env.pop("RED_BLUE_AUDIT_MODE", None)
+            env.pop("RED_BLUE_AUDIT_TIER", None)
+
+            # Deliberately invoke WITHOUT -B from an external cwd.
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "audit_state.py"), "prefs", "show"],
+                cwd=ext_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIsInstance(payload, dict)
+            resolved_prefs = pathlib.Path(payload["prefs_path"]).resolve()
+            self.assertTrue(
+                str(resolved_prefs).startswith(str(fake_home.resolve())),
+                f"prefs_path escaped isolated home: {resolved_prefs}",
+            )
+            self.assertEqual(_snapshot_file(real_prefs), before_real, "real user prefs file was touched")
+            self.assertEqual(
+                _find_bytecode_artifacts(cache_roots),
+                [],
+                "running without -B created __pycache__ or .pyc artifacts",
+            )
+        finally:
+            _rmtree_force(tmp)
+
+    def test_cross_dir_sanitize_gate_and_redirected_user_prefs_isolation(self) -> None:
+        real_prefs = pathlib.Path.home() / ".gemini" / "red-blue-audit.user.json"
+        before_real = _snapshot_file(real_prefs)
+
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="rba_cross_"))
+        try:
+            ext_cwd = tmp / "outside_cwd"
+            fake_home = tmp / "fake_home"
+            repo_dir = tmp / "mini-repo"
+            ex_dir = tmp / "exchange-dir"
+            ext_cwd.mkdir(parents=True, exist_ok=True)
+            fake_home.mkdir(parents=True, exist_ok=True)
+            repo_dir.mkdir(parents=True, exist_ok=True)
+
+            # Part A: diff-baseline --preflight from external cwd loads sanitize_gate.py via SCRIPTS_DIR
+            # and triggers secondary sanitization on a deleted private-IP line in unified diff.
+            git_env = dict(os.environ)
+            git_env["GIT_AUTHOR_NAME"] = "Test"
+            git_env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+            git_env["GIT_COMMITTER_NAME"] = "Test"
+            git_env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+            for git_cmd in (
+                ["git", "init", "-q"],
+            ):
+                p = subprocess.run(git_cmd, cwd=repo_dir, env=git_env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            synthetic_ip = "10.20." + "30.40"
+            (repo_dir / "app.py").write_bytes(f'HOST = "{synthetic_ip}"\nVAL = 1\n'.encode("utf-8"))
+            for git_cmd in (
+                ["git", "add", "app.py"],
+                ["git", "commit", "-q", "-m", "init"],
+            ):
+                p = subprocess.run(git_cmd, cwd=repo_dir, env=git_env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+            iso_env = dict(os.environ)
+            iso_env["HOME"] = str(fake_home)
+            iso_env["USERPROFILE"] = str(fake_home)
+            iso_env["RED_BLUE_AUDIT_ROOT"] = str(tmp / "exchange-root")
+            iso_env.pop("RED_BLUE_AUDIT_MODE", None)
+            iso_env.pop("RED_BLUE_AUDIT_TIER", None)
+            iso_env.pop("PYTHONDONTWRITEBYTECODE", None)
+
+            entry = str(ROOT / "scripts" / "audit_state.py")
+            init_p = subprocess.run(
+                [sys.executable, entry, "init-info", "--target", str(repo_dir), "--project", "demo", "--task", "gate", "--write-dir", str(ex_dir)],
+                cwd=ext_cwd,
+                env=iso_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(init_p.returncode, 0, init_p.stdout + init_p.stderr)
+
+            # Remove the private IP line so working file is clean, while unified diff carries the deleted IP.
+            (repo_dir / "app.py").write_bytes(b'HOST = "placeholder"\nVAL = 2\n')
+            diff_p = subprocess.run(
+                [sys.executable, entry, "diff-baseline", str(repo_dir), str(ex_dir / "baseline.json"), "--preflight"],
+                cwd=ext_cwd,
+                env=iso_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(diff_p.returncode, 1, diff_p.stdout + diff_p.stderr)
+            diff_data = json.loads(diff_p.stdout)
+            pf = diff_data["preflight"]
+            self.assertTrue(pf["sanitize"]["ok"])
+            self.assertEqual(pf["sanitize"]["scanned_files"], 1)
+            self.assertIsNone(pf["inline_diff"])
+            self.assertEqual(pf["inline_diff_omitted_reason"], "suppressed_due_to_sanitize_findings")
+
+            # Part B: redirecting audit_state.USER_PREFS_PATH routes resolve_exchange_root,
+            # init-info, and prefs (show/set) exclusively to fake_prefs with zero touch to real prefs.
+            custom_ex_root = tmp / "redirected-exchange-root"
+            custom_ex_root.mkdir(parents=True, exist_ok=True)
+            fake_prefs = tmp / "redirected.user.json"
+            fake_prefs.write_bytes(
+                (json.dumps({
+                    "exchange_root": str(custom_ex_root),
+                    "default_mode": "semi",
+                    "review_tier": "heavy",
+                }, indent=2) + "\n").encode("utf-8")
+            )
+            redir_env = dict(os.environ)
+            redir_env.pop("RED_BLUE_AUDIT_ROOT", None)
+            redir_env.pop("RED_BLUE_AUDIT_MODE", None)
+            redir_env.pop("RED_BLUE_AUDIT_TIER", None)
+            scripts_dir = str(ROOT / "scripts")
+            driver = "\n".join([
+                "import contextlib, io, json, pathlib, sys",
+                f"sys.path.insert(0, {scripts_dir!r})",
+                "import audit_state as st",
+                f"st.USER_PREFS_PATH = pathlib.Path({str(fake_prefs)!r})",
+                f"repo = pathlib.Path({str(repo_dir)!r})",
+                "root_path, root_src, _ = st.resolve_exchange_root(repo)",
+                "b1 = io.StringIO()",
+                "with contextlib.redirect_stdout(b1):",
+                "    rc_show = st.main(['prefs', 'show'])",
+                "b2 = io.StringIO()",
+                "with contextlib.redirect_stdout(b2):",
+                "    rc_init = st.main(['init-info', '--target', str(repo), '--project', 'demo', '--task', 'iso'])",
+                "b3 = io.StringIO()",
+                "with contextlib.redirect_stdout(b3):",
+                "    rc_set = st.main(['prefs', 'set', 'review_tier', 'fast'])",
+                "print(json.dumps({",
+                "    'root_path': str(root_path), 'root_src': root_src,",
+                "    'rc_show': rc_show, 'show': json.loads(b1.getvalue()),",
+                "    'rc_init': rc_init, 'init': json.loads(b2.getvalue()),",
+                "    'rc_set': rc_set, 'set_out': json.loads(b3.getvalue()),",
+                "}))",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", driver],
+                cwd=ext_cwd,
+                env=redir_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["root_src"], "user-pref:exchange_root")
+            self.assertEqual(pathlib.Path(res["root_path"]).resolve(), custom_ex_root.resolve())
+            self.assertEqual(res["rc_show"], 0)
+            self.assertEqual(pathlib.Path(res["show"]["prefs_path"]).resolve(), fake_prefs.resolve())
+            self.assertEqual(res["show"]["effective"]["default_mode"], "semi")
+            self.assertEqual(res["show"]["effective"]["review_tier"], "heavy")
+            self.assertEqual(res["rc_init"], 0)
+            self.assertEqual(res["init"]["source"], "user-pref:exchange_root")
+            self.assertEqual(pathlib.Path(res["init"]["exchange_root"]).resolve(), custom_ex_root.resolve())
+            self.assertEqual(res["init"]["startup_menu_meta"]["review_tier"], "heavy")
+            self.assertEqual(res["rc_set"], 0)
+            updated_fake = json.loads(fake_prefs.read_text(encoding="utf-8"))
+            self.assertEqual(updated_fake["review_tier"], "fast")
+            self.assertEqual(_snapshot_file(real_prefs), before_real, "real user prefs file was modified")
+        finally:
+            _rmtree_force(tmp)
 
 
 if __name__ == "__main__":
