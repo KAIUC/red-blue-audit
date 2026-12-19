@@ -1223,5 +1223,75 @@ class TestAuditStateModularStructure(unittest.TestCase):
             _rmtree_force(tmp)
 
 
+class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
+    """Contracts for self_subagent executor hot path and reviewer_a tiered routing."""
+
+    def test_self_subagent_and_reviewer_a_contracts(self) -> None:
+        ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        # reviewer_a.model tiered parallel routing
+        for token in (
+            'reviewer_a.tool="subagent"',
+            "reviewer_a.model",
+            "标准高档只读模型",
+            'Model="<reviewer_a.model>"',
+            "不额外弹窗/打断提醒",
+            "review_tier=heavy",
+            'Model="inherit"',
+        ):
+            with self.subTest(group="reviewer_a", token=token):
+                self.assertIn(token, ch)
+
+        # self_subagent executor hot path, 3-tier mapping, soft isolation, fallback
+        for token in (
+            'executor.tool="self_subagent"',
+            "executor.variant",
+            "executor.model",
+            "<executor.model> (Medium/High/XHigh)",
+            "→`Medium`",
+            "→`High`",
+            "→`XHigh`",
+            "<TARGET_PROJECT>",
+            "2.1 WORKSPACE",
+            "PUBLISH",
+            "写码 ≠ 盲验",
+            "executor.fallback_order",
+            "2 秒纯只读探活降级",
+            "状态未知严禁自动重试或切备胎重派",
+        ):
+            with self.subTest(group="self_subagent", token=token):
+                self.assertIn(token, ch)
+
+        # §2.3 keeps exactly numbered items 1..3 in source (no item 4 added);
+        # global copy preserves its intentional 4th item (`channel_sec23_item4`) alongside `## 六、`.
+        m = re.search(r"### 2\.3 .*?\n(.*?)\n---", ch, re.S)
+        self.assertIsNotNone(m)
+        numbered = re.findall(r"(?m)^(\d+)\.\s+\*\*", m.group(1))
+        expected_numbered = ["1", "2", "3", "4"] if "\n## 六、" in ch else ["1", "2", "3"]
+        self.assertEqual(numbered, expected_numbered)
+
+        # Reverse assertion: zero hardcoded private host model names in SKILL.md & references/*.md
+        # Build patterns via concatenation so this test file itself holds no continuous literal.
+        g_prefix = "gem" + "ini"
+        forbidden_patterns = (
+            (g_prefix + r"\s+" + "hel" + "ium", "private_model_family_tier_h"),
+            (g_prefix + r"\s+" + "ne" + "on", "private_model_family_tier_n"),
+            (g_prefix + r"\s+" + "car" + "bon", "private_model_family_tier_c"),
+            (g_prefix + r"\s+" + "hydro" + "gen", "private_model_family_tier_hy"),
+            (r"\b" + "hel" + "ium" + r"\b", "private_model_h"),
+            (r"\b" + "ne" + "on" + r"\b", "private_model_n"),
+            (r"\b" + "car" + "bon" + r"\b", "private_model_c"),
+            (r"\b" + "hydro" + "gen" + r"\b", "private_model_hy"),
+            (r"\b" + "son" + "net" + r"\b", "private_model_s"),
+            (r"\b" + "op" + "us" + r"\b", "private_model_o"),
+            (r"\b" + "g" + "pt" + r"(?:-\d|\b)", "private_model_g"),
+        )
+        doc_files = [ROOT / "SKILL.md"] + sorted((ROOT / "references").glob("*.md"))
+        for doc in doc_files:
+            content = doc.read_text(encoding="utf-8")
+            for pat, label in forbidden_patterns:
+                with self.subTest(doc=doc.name, forbidden=label):
+                    self.assertIsNone(re.search(pat, content, re.I), f"hardcoded model name ({label}) in {doc.name}")
+
+
 if __name__ == "__main__":
     unittest.main()
