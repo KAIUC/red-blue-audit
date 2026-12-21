@@ -281,7 +281,7 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
     }
 
 
-def _build_startup_menu() -> tuple[str, dict[str, str]]:
+def _build_startup_menu(runtime_tier: Optional[str] = None) -> tuple[str, dict[str, str]]:
     """P4-05: render 6-line Markdown blockquote startup control menu from pure-local prefs (zero paths/secrets)."""
     snap = _resolve_effective_prefs_snapshot()
     ra_labels = {
@@ -324,7 +324,7 @@ def _build_startup_menu() -> tuple[str, dict[str, str]]:
     }
     tier_labels = {
         "fast": "闪电（fast）",
-        "standard": "自动（标准/高危升重装甲）",
+        "standard": "自动-标准（标准/高危升重装甲）",
         "heavy": "重装甲（heavy）",
     }
     ra_raw = snap["reviewer_a"]
@@ -339,7 +339,15 @@ def _build_startup_menu() -> tuple[str, dict[str, str]]:
     ex_lbl = ex_labels.get(ex_raw, ex_raw or "自动探测")
     var_lbl = "自动" if var_raw in ("", "auto") else f"锁定 {var_raw}"
     mode_lbl = mode_labels.get(mode_raw, mode_raw)
-    tier_lbl = tier_labels.get(tier_raw, tier_raw)
+    if tier_raw == "standard":
+        if runtime_tier == "heavy":
+            tier_lbl = "自动-重装甲（标准/高危升重装甲）"
+        elif runtime_tier == "fast":
+            tier_lbl = "闪电（fast）"
+        else:
+            tier_lbl = "自动-标准（标准/高危升重装甲）"
+    else:
+        tier_lbl = tier_labels.get(tier_raw, tier_raw)
 
     ra_model = _clean_inline_label(snap["reviewer_a_model"])
     rb_model = _clean_inline_label(snap["reviewer_b_model"])

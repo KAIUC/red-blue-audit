@@ -2479,7 +2479,7 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
                 if idx >= 1:
                     self.assertTrue(ln.startswith("> - "), f"line {idx + 1} missing list prefix: {ln!r}")
             self.assertIn("⚔️ 红蓝对抗 · 总控菜单", menu_lines[0])
-            self.assertIn("档位：自动（标准/高危升重装甲）", menu_lines[0])
+            self.assertIn("档位：自动-标准（标准/高危升重装甲）", menu_lines[0])
             self.assertIn("后台子代理（只读·自动带前情）", menu_lines[1])
             self.assertNotIn(" · ", menu_lines[1])
             self.assertIn("Codex 无头（自动升降）", menu_lines[2])
@@ -2503,9 +2503,31 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             self.assertEqual(meta["executor"], "dshHeadlessBridge")
             self.assertEqual(meta["executor_variant"], "auto")
 
-            # Verify dynamic models, fallback_order (with pause), locked efforts, fast/heavy tiers, and newline folding.
+            # Verify runtime_tier override under standard auto tier, dynamic models, fallback_order, locked efforts, fast/heavy tiers, and newline folding.
             try:
                 st.USER_PREFS_PATH = fake_prefs
+                m_def, meta_def = st._build_startup_menu()
+                def_lines = m_def.splitlines()
+                self.assertEqual(len(def_lines), 6, m_def)
+                self.assertTrue(all(ln.startswith("> ") for ln in def_lines))
+                self.assertTrue(all(ln.startswith("> - ") for ln in def_lines[1:]))
+                self.assertIn("档位：自动-标准（标准/高危升重装甲）", def_lines[0])
+                self.assertEqual(meta_def["review_tier"], "standard")
+
+                m_rt_heavy, meta_rt_heavy = st._build_startup_menu(runtime_tier="heavy")
+                rth_lines = m_rt_heavy.splitlines()
+                self.assertEqual(len(rth_lines), 6, m_rt_heavy)
+                self.assertTrue(all(ln.startswith("> ") for ln in rth_lines))
+                self.assertTrue(all(ln.startswith("> - ") for ln in rth_lines[1:]))
+                self.assertIn("档位：自动-重装甲（标准/高危升重装甲）", rth_lines[0])
+                self.assertEqual(meta_rt_heavy["review_tier"], "standard")
+
+                m_rt_fast, meta_rt_fast = st._build_startup_menu(runtime_tier="fast")
+                rtf_lines = m_rt_fast.splitlines()
+                self.assertEqual(len(rtf_lines), 6, m_rt_fast)
+                self.assertIn("档位：闪电（fast）", rtf_lines[0])
+                self.assertEqual(meta_rt_fast["review_tier"], "standard")
+
                 _write_lf(
                     fake_prefs,
                     json.dumps({
