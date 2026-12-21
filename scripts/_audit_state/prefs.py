@@ -227,6 +227,13 @@ def _resolve_effective_tier(data: Optional[dict[str, Any]]) -> tuple[str, str, l
     return "standard", "default", warnings
 
 
+def _clean_inline_label(raw: Any) -> str:
+    """Fold line breaks into single spaces so dynamic labels never break menu line count."""
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[\r\n]+", " ", raw).strip()
+
+
 def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
     """P4-05: pure-local effective prefs snapshot (zero subprocesses / zero which / zero network)."""
     data, _err = _load_prefs_file()
@@ -235,29 +242,47 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
     ra_tool, _ = _resolve_role_pref(
         data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
     )
+    ra_model, _ = _resolve_role_pref(data, "reviewer_a", "model", "")
     rb_tool, _ = _resolve_role_pref(
         data, "reviewer_b", "tool", "", allowed=_PREFS_REVIEWER_B_TOOLS
+    )
+    rb_model, _ = _resolve_role_pref(data, "reviewer_b", "model", "")
+    rb_r1, rb_r1_src = _resolve_role_pref(
+        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_EFFORT_ENUM
+    )
+    rb_r2, rb_r2_src = _resolve_role_pref(
+        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_EFFORT_ENUM
     )
     ex_tool, _ = _resolve_role_pref(
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
     )
+    ex_model, _ = _resolve_role_pref(data, "executor", "model", "")
     ex_variant, _ = _resolve_role_pref(
         data, "executor", "variant", "", allowed=_PREFS_EXECUTOR_VARIANT_ENUM
     )
+    ex_fallback, _fb_src, _fbw = _resolve_executor_fallback_order(data)
     return {
         "default_mode": eff_mode,
         "default_mode_source": mode_src,
         "review_tier": eff_tier,
         "review_tier_source": tier_src,
         "reviewer_a": ra_tool,
+        "reviewer_a_model": ra_model,
         "reviewer_b": rb_tool,
+        "reviewer_b_model": rb_model,
+        "reviewer_b_r1_effort": rb_r1,
+        "reviewer_b_r1_effort_source": rb_r1_src,
+        "reviewer_b_r2_effort": rb_r2,
+        "reviewer_b_r2_effort_source": rb_r2_src,
         "executor": ex_tool,
+        "executor_model": ex_model,
         "executor_variant": ex_variant,
+        "executor_fallback_order": ex_fallback,
     }
 
 
 def _build_startup_menu() -> tuple[str, dict[str, str]]:
-    """P4-05: render compact 3-line startup control menu from pure-local prefs (zero paths/secrets)."""
+    """P4-05: render 6-line Markdown blockquote startup control menu from pure-local prefs (zero paths/secrets)."""
     snap = _resolve_effective_prefs_snapshot()
     ra_labels = {
         "current_window": "当前窗口（只读）",
@@ -299,7 +324,7 @@ def _build_startup_menu() -> tuple[str, dict[str, str]]:
     }
     tier_labels = {
         "fast": "闪电（fast）",
-        "standard": "标准（standard）",
+        "standard": "自动（标准/高危升重装甲）",
         "heavy": "重装甲（heavy）",
     }
     ra_raw = snap["reviewer_a"]
@@ -316,10 +341,40 @@ def _build_startup_menu() -> tuple[str, dict[str, str]]:
     mode_lbl = mode_labels.get(mode_raw, mode_raw)
     tier_lbl = tier_labels.get(tier_raw, tier_raw)
 
+    ra_model = _clean_inline_label(snap["reviewer_a_model"])
+    rb_model = _clean_inline_label(snap["reviewer_b_model"])
+    ex_model = _clean_inline_label(snap["executor_model"])
+
+    ra_suffix = f" · {ra_model}" if ra_model else ""
+    rb_suffix = f" · {rb_model}" if rb_model else ""
+    ex_suffix = f" · {ex_model}" if ex_model else ""
+
+    rb_r1 = snap["reviewer_b_r1_effort"]
+    rb_r1_src = snap["reviewer_b_r1_effort_source"]
+    rb_r2 = snap["reviewer_b_r2_effort"]
+    rb_r2_src = snap["reviewer_b_r2_effort_source"]
+    if rb_r1_src == "default" and rb_r2_src == "default":
+        rb_effort_lbl = "自动升降"
+    elif rb_r1_src != "default" and rb_r2_src != "default":
+        rb_effort_lbl = f"锁定 {rb_r1}" if rb_r1 == rb_r2 else f"锁定 {rb_r1}/{rb_r2}"
+    elif rb_r1_src != "default":
+        rb_effort_lbl = f"锁定 {rb_r1}/自动"
+    else:
+        rb_effort_lbl = f"锁定 自动/{rb_r2}"
+
+    fb_labels = dict(ex_labels)
+    fb_labels["pause"] = "暂停"
+    fb_items = snap["executor_fallback_order"]
+    fb_chain = " → ".join(fb_labels.get(tok, tok) for tok in fb_items)
+    ex_detail = f"配速：{var_lbl}｜备胎：{fb_chain}" if fb_chain else f"配速：{var_lbl}"
+
     lines = [
-        f"⚔️ 红蓝对抗｜Agent A：{ra_lbl}｜Agent B：{rb_lbl}｜🛠️ 写码端：{ex_lbl}（配速：{var_lbl}）｜默认：{mode_lbl}｜档位：{tier_lbl}",
-        "模式：0 只审不改｜1 全自动（推荐）｜2 半自动｜3 纯手动｜4 单窗口（须亲口批「在本窗口直接修改」解锁）",
-        "入口：菜单｜设置（看详情，回「修改」改配置）｜帮助｜退出｜codex账号",
+        f"> **⚔️ 红蓝对抗 · 总控菜单**｜默认：{mode_lbl}｜档位：{tier_lbl}",
+        f"> - **Agent A**：{ra_lbl}{ra_suffix}",
+        f"> - **Agent B**：{rb_lbl}{rb_suffix}（{rb_effort_lbl}）",
+        f"> - **🛠️ 写码端**：{ex_lbl}{ex_suffix}（{ex_detail}）",
+        "> - **模式**：0 只审不改｜**1 全自动（推荐）**｜2 半自动｜3 纯手动｜4 单窗口（须亲口批「在本窗口直接修改」解锁）",
+        "> - **入口**：菜单｜设置（看详情，回「修改」改配置）｜帮助｜退出｜codex账号",
     ]
     meta = {
         "default_mode": mode_raw,

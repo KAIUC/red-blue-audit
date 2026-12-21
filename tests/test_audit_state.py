@@ -2473,13 +2473,25 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             data = json.loads(out)
             menu = data["startup_menu"]
             menu_lines = menu.splitlines()
-            self.assertEqual(len(menu_lines), 3, menu)
-            self.assertIn("⚔️ 红蓝对抗", menu_lines[0])
-            self.assertIn("后台子代理（只读·自动带前情）", menu_lines[0])
-            self.assertIn("配速：自动", menu_lines[0])
-            self.assertIn("0 只审不改", menu_lines[1])
-            self.assertIn("4 单窗口", menu_lines[1])
-            self.assertIn("codex账号", menu_lines[2])
+            self.assertEqual(len(menu_lines), 6, menu)
+            for idx, ln in enumerate(menu_lines):
+                self.assertTrue(ln.startswith("> "), f"line {idx + 1} missing blockquote prefix: {ln!r}")
+                if idx >= 1:
+                    self.assertTrue(ln.startswith("> - "), f"line {idx + 1} missing list prefix: {ln!r}")
+            self.assertIn("⚔️ 红蓝对抗 · 总控菜单", menu_lines[0])
+            self.assertIn("档位：自动（标准/高危升重装甲）", menu_lines[0])
+            self.assertIn("后台子代理（只读·自动带前情）", menu_lines[1])
+            self.assertNotIn(" · ", menu_lines[1])
+            self.assertIn("Codex 无头（自动升降）", menu_lines[2])
+            self.assertNotIn(" · ", menu_lines[2])
+            self.assertIn("🛠️ 写码端", menu_lines[3])
+            self.assertIn("DSH 无头（配速：自动）", menu_lines[3])
+            self.assertNotIn(" · ", menu_lines[3])
+            self.assertNotIn("备胎：", menu_lines[3])
+            self.assertIn("0 只审不改", menu_lines[4])
+            self.assertIn("**1 全自动（推荐）**", menu_lines[4])
+            self.assertIn("4 单窗口", menu_lines[4])
+            self.assertIn("codex账号", menu_lines[5])
             self.assertNotIn(str(td), menu)
             self.assertNotIn(str(pathlib.Path.home()), menu)
 
@@ -2490,6 +2502,84 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             self.assertEqual(meta["reviewer_b"], "codexBridge")
             self.assertEqual(meta["executor"], "dshHeadlessBridge")
             self.assertEqual(meta["executor_variant"], "auto")
+
+            # Verify dynamic models, fallback_order (with pause), locked efforts, fast/heavy tiers, and newline folding.
+            try:
+                st.USER_PREFS_PATH = fake_prefs
+                _write_lf(
+                    fake_prefs,
+                    json.dumps({
+                        "default_mode": "auto",
+                        "review_tier": "fast",
+                        "reviewer_a": {"tool": "subagent", "model": "DemoModel (High)"},
+                        "reviewer_b": {
+                            "tool": "codexBridge",
+                            "model": "DemoModelB",
+                            "r1_effort": "xhigh",
+                            "r2_effort": "xhigh",
+                        },
+                        "executor": {
+                            "tool": "self_subagent",
+                            "model": "DemoFamily",
+                            "variant": "high",
+                            "fallback_order": ["dshHeadlessBridge", "pause"],
+                        },
+                    }),
+                )
+                rc_f, out_f, err_f = _run_main([
+                    "init-info", "--target", str(repo), "--project", "demo", "--task", "fastcase",
+                ])
+                self.assertEqual(rc_f, 0, err_f + out_f)
+                df = json.loads(out_f)
+                f_lines = df["startup_menu"].splitlines()
+                self.assertEqual(len(f_lines), 6, df["startup_menu"])
+                self.assertTrue(all(ln.startswith("> ") for ln in f_lines))
+                self.assertTrue(all(ln.startswith("> - ") for ln in f_lines[1:]))
+                self.assertIn("档位：闪电（fast）", f_lines[0])
+                self.assertEqual(df["startup_menu_meta"]["review_tier"], "fast")
+                self.assertIn(" · DemoModel (High)", f_lines[1])
+                self.assertIn("Codex 无头 · DemoModelB（锁定 xhigh）", f_lines[2])
+                self.assertIn("后台分身 · DemoFamily（配速：锁定 high｜备胎：DSH 无头 → 暂停）", f_lines[3])
+                self.assertNotIn(str(td), df["startup_menu"])
+                self.assertNotIn(str(pathlib.Path.home()), df["startup_menu"])
+
+                _write_lf(
+                    fake_prefs,
+                    json.dumps({
+                        "default_mode": "smart",
+                        "review_tier": "heavy",
+                        "reviewer_a": {"tool": "subagent", "model": "DemoModel\n(High)\r\n"},
+                        "reviewer_b": {
+                            "tool": "codexBridge",
+                            "r1_effort": "medium",
+                            "r2_effort": "xhigh",
+                        },
+                        "executor": {
+                            "tool": "self_subagent",
+                            "model": "DemoFamily\r\nExtra",
+                            "variant": "auto",
+                        },
+                    }),
+                )
+                rc_h, out_h, err_h = _run_main([
+                    "init-info", "--target", str(repo), "--project", "demo", "--task", "heavycase",
+                ])
+                self.assertEqual(rc_h, 0, err_h + out_h)
+                dh = json.loads(out_h)
+                h_lines = dh["startup_menu"].splitlines()
+                self.assertEqual(len(h_lines), 6, dh["startup_menu"])
+                self.assertTrue(all(ln.startswith("> ") for ln in h_lines))
+                self.assertTrue(all(ln.startswith("> - ") for ln in h_lines[1:]))
+                self.assertIn("档位：重装甲（heavy）", h_lines[0])
+                self.assertEqual(dh["startup_menu_meta"]["review_tier"], "heavy")
+                self.assertIn(" · DemoModel (High)", h_lines[1])
+                self.assertIn("Codex 无头（锁定 medium/xhigh）", h_lines[2])
+                self.assertIn("后台分身 · DemoFamily Extra（配速：自动）", h_lines[3])
+                self.assertNotIn("备胎：", h_lines[3])
+                self.assertNotIn(str(td), dh["startup_menu"])
+                self.assertNotIn(str(pathlib.Path.home()), dh["startup_menu"])
+            finally:
+                st.USER_PREFS_PATH = old_prefs
 
             wl = data["whitelist_summary"]
             self.assertFalse(wl["truncated"])
@@ -2517,7 +2607,7 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             self.assertEqual(rc2, 0, err2 + out2)
             data2 = json.loads(out2)
             self.assertIn("startup_menu", data2)
-            self.assertEqual(len(data2["startup_menu"].splitlines()), 3)
+            self.assertEqual(len(data2["startup_menu"].splitlines()), 6)
             self.assertTrue(data2["whitelist_summary"]["truncated"])
             self.assertEqual(len(data2["whitelist_summary"]["items"]), 20)
 
