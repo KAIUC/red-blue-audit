@@ -5,7 +5,7 @@
 
 ---
 
-## 一、状态卡模板（触发后立即调用 `codex_accounts(action="status")` 并输出）
+## 一、状态卡模板（触发后立即调用 `codex_accounts(action="status")` 并输出；直接按正常 Markdown 渲染输出下方正文，严禁外层再套 `markdown`/`text` 等任何代码块）
 
 ```markdown
 # 🔑 Codex 无头账号管理

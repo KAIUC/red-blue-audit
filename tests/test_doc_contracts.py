@@ -188,16 +188,52 @@ class TestSkillContracts(unittest.TestCase):
     def test_four_line_battle_status_card_skeleton(self) -> None:
         self.assertIn("开局首条回复必先完整展示 1 次", self.text)
         self.assertIn("已完成步骤不再展示", self.text)
+        self.assertIn("正常 Markdown 引用块", self.text)
+        self.assertIn("严禁套 `text` 或任何代码块外框", self.text)
+
         for block in FENCE_TEXT_RE.findall(self.text):
-            lines = [ln for ln in block.splitlines() if ln.strip()]
-            if any("- Agent A：" in ln for ln in lines):
-                self.assertEqual(len(lines), 4, "battle-status-card skeleton must be 4 lines")
-                self.assertTrue(any("🔴执行中" in ln for ln in lines))
-                self.assertTrue(any("- Agent B：" in ln for ln in lines))
-                self.assertTrue(any("- 🛠️ 写码端：" in ln for ln in lines))
-                self.assertFalse(any("🔵 Agent A" in ln or "🔴 审查 B" in ln for ln in lines))
-                return
-        self.fail("no 4-line battle-status-card skeleton with - Agent A： found")
+            self.assertNotIn(
+                "Agent A",
+                block,
+                "battle-status-card must not be wrapped inside a fenced text block",
+            )
+
+        r4_start = self.text.find("4. **本窗只读闸门")
+        r5_start = self.text.find("\n5. ", r4_start)
+        self.assertGreater(r4_start, 0, "Redline 4 not found in SKILL.md")
+        self.assertGreater(r5_start, r4_start, "Redline 5 boundary not found in SKILL.md")
+        runs: list[list[str]] = []
+        cur: list[str] = []
+        for ln in self.text[r4_start:r5_start].splitlines():
+            if ln.lstrip().startswith(">"):
+                cur.append(ln.lstrip())
+            elif cur:
+                runs.append(cur)
+                cur = []
+        if cur:
+            runs.append(cur)
+
+        matched = [run for run in runs if any("Agent A" in ln for ln in run)]
+        self.assertEqual(len(matched), 1, "expected exactly 1 battle-status-card blockquote under Redline 4")
+        card = matched[0]
+        self.assertEqual(len(card), 4, "battle-status-card skeleton must be 4 lines")
+        self.assertTrue(any("🔴执行中" in ln for ln in card))
+        self.assertTrue(any("Agent A" in ln for ln in card))
+        self.assertTrue(any("Agent B" in ln for ln in card))
+        self.assertTrue(any("🛠️ 写码端" in ln for ln in card))
+        self.assertFalse(any("🔵 Agent A" in ln or "🔴 审查 B" in ln for ln in card))
+
+        codex_acc = (ROOT / "references" / "codex-accounts.md").read_text(encoding="utf-8")
+        self.assertIn("正常 Markdown", codex_acc)
+        self.assertIn("严禁外层再套 `markdown`/`text` 等任何代码块", codex_acc)
+
+        ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
+        h23_idx = ux.find("### 2.3")
+        self.assertGreater(h23_idx, 0, "section 2.3 heading missing in ux-menu-and-config.md")
+        h23_line = ux[h23_idx:].splitlines()[0]
+        self.assertIn("正常 Markdown", h23_line)
+        self.assertIn("严禁外层套 `markdown`/`text` 代码块", h23_line)
+        self.assertNotIn("原样输出", h23_line)
 
     def test_readonly_and_anti_skip_locks(self) -> None:
         self.assertIn("本窗全程严禁修改", self.text)
