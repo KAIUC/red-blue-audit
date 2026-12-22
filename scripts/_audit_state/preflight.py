@@ -563,6 +563,12 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
                 "inline_diff_omitted_reason": "incomplete_baseline",
                 "changed_files_count": 0,
             }
+        if run_preflight:
+            from _audit_state.risk_router import reassess_post_diff
+            ex_root = args.saved.resolve().parent.parent
+            payload["verify_routing_advice"] = reassess_post_diff(
+                resolved_target, [], payload.get("preflight"), False, ex_root
+            )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 2
     drifts = diff_baselines(saved, current)
@@ -599,5 +605,11 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
             print(f"[ERROR] {vt_err}", file=sys.stderr)
             return 2
         payload["verify_task"] = vt_info
+    if run_preflight:
+        from _audit_state.risk_router import reassess_post_diff
+        ex_root = args.saved.resolve().parent.parent
+        payload["verify_routing_advice"] = reassess_post_diff(
+            resolved_target, changed_files, preflight_data, diff_complete, ex_root
+        )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 1 if drifts else 0

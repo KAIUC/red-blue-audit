@@ -665,6 +665,9 @@ def cmd_init_info(args: argparse.Namespace) -> int:
             write_payload["whitelist_summary"] = _summarize_whitelist_files(
                 resolved, args.whitelist_files
             )
+        from _audit_state.risk_router import assess_init_risk
+        wl_items = write_payload["whitelist_summary"]["items"] if "whitelist_summary" in write_payload else None
+        write_payload["routing_advice"] = assess_init_risk(resolved, wl_items, mem_root)
         print(json.dumps(
             write_payload,
             ensure_ascii=False,
@@ -711,5 +714,8 @@ def cmd_init_info(args: argparse.Namespace) -> int:
         payload["whitelist_summary"] = _summarize_whitelist_files(
             resolved, args.whitelist_files
         )
+    from _audit_state.risk_router import assess_init_risk
+    wl_items = payload["whitelist_summary"]["items"] if "whitelist_summary" in payload else None
+    payload["routing_advice"] = assess_init_risk(resolved, wl_items, mem_root)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0 if source != "unwritable-fallback" else 2

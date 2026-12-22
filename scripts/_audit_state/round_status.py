@@ -842,5 +842,7 @@ def cmd_check_round(args: argparse.Namespace) -> int:
         max_rounds=args.max_rounds,
     )
     led_info = check_ledger(target_dir, file_cache=shared_cache)
-    print(json.dumps({"status": st_info, "ledger": led_info}, ensure_ascii=False, indent=2))
+    from _audit_state.risk_router import handle_check_round_routing
+    stage_routing = handle_check_round_routing(target_dir, st_info, led_info)
+    print(json.dumps({"status": st_info, "ledger": led_info, "stage_routing_advice": stage_routing}, ensure_ascii=False, indent=2))
     return 1 if (st_info["anomalies"] or (not led_info["ok"] and led_info["status"] != "NOT_READY")) else 0

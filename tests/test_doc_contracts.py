@@ -874,7 +874,7 @@ def _snapshot_file(path: pathlib.Path) -> tuple[bool, int | None, str | None]:
 
 
 class TestAuditStateModularStructure(unittest.TestCase):
-    """Structural regression suite for thin audit_state.py + 9 acyclic submodules."""
+    """Structural regression suite for thin audit_state.py + 10 acyclic submodules."""
 
     MODULE_LINE_LIMITS = {
         "scripts/audit_state.py": 300,
@@ -887,6 +887,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "scripts/_audit_state/round_status.py": 900,
         "scripts/_audit_state/verify_pack.py": 450,
         "scripts/_audit_state/preflight.py": 750,
+        "scripts/_audit_state/risk_router.py": 550,
     }
 
     SUBMODULES = (
@@ -899,6 +900,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "round_status",
         "verify_pack",
         "preflight",
+        "risk_router",
     )
 
     ALLOWED_TOP_LEVEL_DEPS = {
@@ -911,6 +913,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "round_status": frozenset({"common", "round_parse", "round_ledger"}),
         "verify_pack": frozenset({"common", "round_parse", "prefs"}),
         "preflight": frozenset({"common", "baseline"}),
+        "risk_router": frozenset({"common"}),
     }
 
     @staticmethod
@@ -1060,6 +1063,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
                 "_audit_state.round_parse",
                 "_audit_state.round_ledger",
                 "_audit_state.round_status",
+                "_audit_state.risk_router",
             }
             self.assertEqual(loaded & forbidden, set(), f"eagerly loaded heavy modules: {sorted(loaded & forbidden)}")
         finally:
@@ -1323,7 +1327,17 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
         expected_numbered = ["1", "2", "3", "4"] if "\n## 六、" in ch else ["1", "2", "3"]
         self.assertEqual(numbered, expected_numbered)
 
-        # Reverse assertion: zero hardcoded private host model names in SKILL.md, references/*.md & prefs.py
+        # Three-gate risk routing contract tokens in channel-mcp.md
+        for token in (
+            "routing_advice",
+            "stage_routing_advice",
+            "verify_routing_advice",
+            "summary_line",
+        ):
+            with self.subTest(group="risk_router_tokens", token=token):
+                self.assertIn(token, ch)
+
+        # Reverse assertion: zero hardcoded private host model names in SKILL.md, references/*.md, prefs.py & risk_router.py
         # Build patterns via concatenation so this test file itself holds no continuous literal.
         g_prefix = "gem" + "ini"
         forbidden_patterns = (
@@ -1342,7 +1356,10 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
         checked_files = (
             [ROOT / "SKILL.md"]
             + sorted((ROOT / "references").glob("*.md"))
-            + [ROOT / "scripts" / "_audit_state" / "prefs.py"]
+            + [
+                ROOT / "scripts" / "_audit_state" / "prefs.py",
+                ROOT / "scripts" / "_audit_state" / "risk_router.py",
+            ]
         )
         for doc in checked_files:
             content = doc.read_text(encoding="utf-8")
