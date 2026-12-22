@@ -888,6 +888,125 @@ class TestPrefs(unittest.TestCase):
         self.assertEqual(legacy_data["effective"]["executor"]["fallback_order"], [])
         self.assertEqual(legacy_data["effective"]["executor"]["fallback_order_source"], "default")
 
+    def test_heavy_model_prefs_and_dual_family_startup_menu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            prefs = self._prefs(td_path)
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                for key, val in (
+                    ("reviewer_a.tool", "subagent"),
+                    ("reviewer_a.model", "FastFamily"),
+                    ("reviewer_a.heavy_model", "FlagshipFamily"),
+                    ("executor.tool", "self_subagent"),
+                    ("executor.model", "FastFamily"),
+                    ("executor.heavy_model", "FlagshipFamily"),
+                ):
+                    rc, out, err = _run_main(["prefs", "set", key, val])
+                    self.assertEqual(rc, 0, f"{key}: {out}{err}")
+
+                # Null-byte values must be rejected without corrupting saved prefs.
+                for key in ("reviewer_a.heavy_model", "executor.heavy_model"):
+                    rc_bad, _out_b, err_b = _run_main(["prefs", "set", key, "Bad\x00Family"])
+                    self.assertEqual(rc_bad, 2, key)
+                    self.assertIn(key, err_b)
+
+                rc_s, out_s, _err_s = _run_main(["prefs", "show"])
+                self.assertEqual(rc_s, 0)
+                shown = json.loads(out_s)
+                self.assertEqual(shown["effective"]["reviewer_a"]["heavy_model"], "FlagshipFamily")
+                self.assertEqual(
+                    shown["effective"]["reviewer_a"]["heavy_model_source"],
+                    "user-pref:reviewer_a.heavy_model",
+                )
+                self.assertEqual(shown["effective"]["executor"]["heavy_model"], "FlagshipFamily")
+                self.assertEqual(
+                    shown["effective"]["executor"]["heavy_model_source"],
+                    "user-pref:executor.heavy_model",
+                )
+                from _audit_state import prefs as prefs_mod
+                snap = prefs_mod._resolve_effective_prefs_snapshot()
+                self.assertEqual(snap["reviewer_a_heavy_model"], "FlagshipFamily")
+                self.assertEqual(snap["reviewer_a_heavy_model_source"], "user-pref:reviewer_a.heavy_model")
+                self.assertEqual(snap["executor_heavy_model"], "FlagshipFamily")
+                self.assertEqual(snap["executor_heavy_model_source"], "user-pref:executor.heavy_model")
+
+                # 4 startup_menu states: both set (with newline folding), base only, heavy only, both empty.
+                expected_meta_keys = {
+                    "default_mode", "review_tier", "reviewer_a",
+                    "reviewer_b", "executor", "executor_variant",
+                }
+                cases = [
+                    (
+                        {"tool": "subagent", "model": "Fast\nFamily", "heavy_model": "Flagship\r\nFamily"},
+                        {"tool": "self_subagent", "model": "Fast\rFamily", "heavy_model": "Flagship\nFamily"},
+                        " · Fast Family / 高危 Flagship Family",
+                        " · Fast Family / 高危 Flagship Family（",
+                    ),
+                    (
+                        {"tool": "subagent", "model": "FastFamily"},
+                        {"tool": "self_subagent", "model": "FastFamily"},
+                        " · FastFamily",
+                        " · FastFamily（",
+                    ),
+                    (
+                        {"tool": "subagent", "heavy_model": "FlagshipFamily"},
+                        {"tool": "self_subagent", "heavy_model": "FlagshipFamily"},
+                        " · 高危 FlagshipFamily",
+                        " · 高危 FlagshipFamily（",
+                    ),
+                    (
+                        {"tool": "subagent"},
+                        {"tool": "self_subagent"},
+                        None,
+                        None,
+                    ),
+                ]
+                for idx, (ra_cfg, ex_cfg, ra_exp, ex_exp) in enumerate(cases):
+                    _write_lf(prefs, json.dumps({"reviewer_a": ra_cfg, "executor": ex_cfg}))
+                    menu, meta = st._build_startup_menu()
+                    lines = menu.splitlines()
+                    with self.subTest(case=idx):
+                        self.assertEqual(len(lines), 6, menu)
+                        self.assertTrue(all(ln.startswith("> ") for ln in lines))
+                        self.assertTrue(all(ln.startswith("> - ") for ln in lines[1:]))
+                        self.assertEqual(set(meta.keys()), expected_meta_keys)
+                        self.assertNotIn(str(td_path), menu)
+                        if ra_exp is None:
+                            self.assertNotIn(" · ", lines[1])
+                        else:
+                            self.assertTrue(lines[1].endswith(ra_exp), lines[1])
+                        if ex_exp is None:
+                            self.assertNotIn(" · ", lines[3])
+                        else:
+                            self.assertIn(ex_exp, lines[3])
+
+                # Clearing via empty string resets heavy_model back to default.
+                for key in ("reviewer_a.heavy_model", "executor.heavy_model"):
+                    rc_c, out_c, err_c = _run_main(["prefs", "set", key, ""])
+                    self.assertEqual(rc_c, 0, out_c + err_c)
+                rc_s2, out_s2, _err_s2 = _run_main(["prefs", "show"])
+                shown2 = json.loads(out_s2)
+                self.assertEqual(rc_s2, 0)
+                self.assertEqual(shown2["effective"]["reviewer_a"]["heavy_model"], "")
+                self.assertEqual(shown2["effective"]["reviewer_a"]["heavy_model_source"], "default")
+                self.assertEqual(shown2["effective"]["executor"]["heavy_model"], "")
+                self.assertEqual(shown2["effective"]["executor"]["heavy_model_source"], "default")
+
+            # Legacy file lacking heavy_model stays backwards-compatible.
+            legacy = td_path / "legacy-no-heavy.json"
+            _write_lf(legacy, json.dumps({
+                "reviewer_a": {"tool": "subagent", "model": "FastFamily (High)"},
+                "executor": {"tool": "self_subagent", "model": "FastFamily"},
+            }))
+            with mock.patch.object(st, "USER_PREFS_PATH", legacy):
+                rc_l, out_l, _err_l = _run_main(["prefs", "show"])
+                legacy_shown = json.loads(out_l)
+            self.assertEqual(rc_l, 0)
+            self.assertEqual(legacy_shown["effective"]["reviewer_a"]["heavy_model"], "")
+            self.assertEqual(legacy_shown["effective"]["reviewer_a"]["heavy_model_source"], "default")
+            self.assertEqual(legacy_shown["effective"]["executor"]["heavy_model"], "")
+            self.assertEqual(legacy_shown["effective"]["executor"]["heavy_model_source"], "default")
+
 
 class TestPrefsMemory(unittest.TestCase):
     def _setup(self, td: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:

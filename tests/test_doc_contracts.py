@@ -1264,12 +1264,19 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
 
     def test_self_subagent_and_reviewer_a_contracts(self) -> None:
         ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
-        # reviewer_a.model tiered parallel routing
+        ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
+        # reviewer_a dual-family 6-tier parallel routing (decoupled from main window)
         for token in (
             'reviewer_a.tool="subagent"',
             "reviewer_a.model",
+            "reviewer_a.heavy_model",
             "标准高档只读模型",
+            "<reviewer_a.model> (Medium/High/XHigh)",
+            "<reviewer_a.heavy_model> (Medium/High/XHigh)",
+            "高危中默认主力",
             'Model="<reviewer_a.model>"',
+            "reviewer_a.effort",
+            "自动 2×3 映射",
             "不额外弹窗/打断提醒",
             "review_tier=heavy",
             'Model="inherit"',
@@ -1277,12 +1284,15 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
             with self.subTest(group="reviewer_a", token=token):
                 self.assertIn(token, ch)
 
-        # self_subagent executor hot path, 3-tier mapping, soft isolation, fallback
+        # self_subagent executor hot path, dual-family 6-tier mapping, soft isolation, fallback
         for token in (
             'executor.tool="self_subagent"',
             "executor.variant",
             "executor.model",
+            "executor.heavy_model",
             "<executor.model> (Medium/High/XHigh)",
+            "<executor.heavy_model> (Medium/High/XHigh)",
+            "<executor.model> (XHigh)",
             "→`Medium`",
             "→`High`",
             "→`XHigh`",
@@ -1297,6 +1307,14 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
             with self.subTest(group="self_subagent", token=token):
                 self.assertIn(token, ch)
 
+        # ux-menu-and-config.md Section 3 documents both heavy_model keys
+        for token in (
+            "reviewer_a.{tool,model,heavy_model,effort}",
+            "executor.{tool,model,heavy_model,variant,fallback_order}",
+        ):
+            with self.subTest(group="ux_keys", token=token):
+                self.assertIn(token, ux)
+
         # §2.3 keeps exactly numbered items 1..3 in source (no item 4 added);
         # global copy preserves its intentional 4th item (`channel_sec23_item4`) alongside `## 六、`.
         m = re.search(r"### 2\.3 .*?\n(.*?)\n---", ch, re.S)
@@ -1305,7 +1323,7 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
         expected_numbered = ["1", "2", "3", "4"] if "\n## 六、" in ch else ["1", "2", "3"]
         self.assertEqual(numbered, expected_numbered)
 
-        # Reverse assertion: zero hardcoded private host model names in SKILL.md & references/*.md
+        # Reverse assertion: zero hardcoded private host model names in SKILL.md, references/*.md & prefs.py
         # Build patterns via concatenation so this test file itself holds no continuous literal.
         g_prefix = "gem" + "ini"
         forbidden_patterns = (
@@ -1321,8 +1339,12 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
             (r"\b" + "op" + "us" + r"\b", "private_model_o"),
             (r"\b" + "g" + "pt" + r"(?:-\d|\b)", "private_model_g"),
         )
-        doc_files = [ROOT / "SKILL.md"] + sorted((ROOT / "references").glob("*.md"))
-        for doc in doc_files:
+        checked_files = (
+            [ROOT / "SKILL.md"]
+            + sorted((ROOT / "references").glob("*.md"))
+            + [ROOT / "scripts" / "_audit_state" / "prefs.py"]
+        )
+        for doc in checked_files:
             content = doc.read_text(encoding="utf-8")
             for pat, label in forbidden_patterns:
                 with self.subTest(doc=doc.name, forbidden=label):

@@ -150,6 +150,8 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
         )
     if key == "reviewer_a.model":
         return (lambda v: "\x00" not in v, "reviewer_a.model must be a string (empty to clear)")
+    if key == "reviewer_a.heavy_model":
+        return (lambda v: "\x00" not in v, "reviewer_a.heavy_model must be a string (empty to clear)")
     if key == "reviewer_b.tool":
         return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, dshHeadlessBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
     if key == "reviewer_b.model":
@@ -168,6 +170,8 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
         )
     if key == "executor.model":
         return (lambda v: "\x00" not in v, "executor.model must be a string (empty to clear)")
+    if key == "executor.heavy_model":
+        return (lambda v: "\x00" not in v, "executor.heavy_model must be a string (empty to clear)")
     return None
 
 
@@ -234,6 +238,19 @@ def _clean_inline_label(raw: Any) -> str:
     return re.sub(r"[\r\n]+", " ", raw).strip()
 
 
+def _format_dual_model_suffix(model: Any, heavy_model: Any) -> str:
+    """Render optional single/dual-family model suffix with zero trailing separator when empty."""
+    base = _clean_inline_label(model)
+    heavy = _clean_inline_label(heavy_model)
+    if base and heavy:
+        return f" · {base} / 高危 {heavy}"
+    if base:
+        return f" · {base}"
+    if heavy:
+        return f" · 高危 {heavy}"
+    return ""
+
+
 def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
     """P4-05: pure-local effective prefs snapshot (zero subprocesses / zero which / zero network)."""
     data, _err = _load_prefs_file()
@@ -243,6 +260,7 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
         data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
     )
     ra_model, _ = _resolve_role_pref(data, "reviewer_a", "model", "")
+    ra_heavy_model, ra_heavy_model_src = _resolve_role_pref(data, "reviewer_a", "heavy_model", "")
     rb_tool, _ = _resolve_role_pref(
         data, "reviewer_b", "tool", "", allowed=_PREFS_REVIEWER_B_TOOLS
     )
@@ -257,6 +275,7 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
     )
     ex_model, _ = _resolve_role_pref(data, "executor", "model", "")
+    ex_heavy_model, ex_heavy_model_src = _resolve_role_pref(data, "executor", "heavy_model", "")
     ex_variant, _ = _resolve_role_pref(
         data, "executor", "variant", "", allowed=_PREFS_EXECUTOR_VARIANT_ENUM
     )
@@ -268,6 +287,8 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
         "review_tier_source": tier_src,
         "reviewer_a": ra_tool,
         "reviewer_a_model": ra_model,
+        "reviewer_a_heavy_model": ra_heavy_model,
+        "reviewer_a_heavy_model_source": ra_heavy_model_src,
         "reviewer_b": rb_tool,
         "reviewer_b_model": rb_model,
         "reviewer_b_r1_effort": rb_r1,
@@ -276,6 +297,8 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
         "reviewer_b_r2_effort_source": rb_r2_src,
         "executor": ex_tool,
         "executor_model": ex_model,
+        "executor_heavy_model": ex_heavy_model,
+        "executor_heavy_model_source": ex_heavy_model_src,
         "executor_variant": ex_variant,
         "executor_fallback_order": ex_fallback,
     }
@@ -349,13 +372,11 @@ def _build_startup_menu(runtime_tier: Optional[str] = None) -> tuple[str, dict[s
     else:
         tier_lbl = tier_labels.get(tier_raw, tier_raw)
 
-    ra_model = _clean_inline_label(snap["reviewer_a_model"])
     rb_model = _clean_inline_label(snap["reviewer_b_model"])
-    ex_model = _clean_inline_label(snap["executor_model"])
 
-    ra_suffix = f" · {ra_model}" if ra_model else ""
+    ra_suffix = _format_dual_model_suffix(snap["reviewer_a_model"], snap["reviewer_a_heavy_model"])
     rb_suffix = f" · {rb_model}" if rb_model else ""
-    ex_suffix = f" · {ex_model}" if ex_model else ""
+    ex_suffix = _format_dual_model_suffix(snap["executor_model"], snap["executor_heavy_model"])
 
     rb_r1 = snap["reviewer_b_r1_effort"]
     rb_r1_src = snap["reviewer_b_r1_effort_source"]
@@ -409,6 +430,7 @@ def _cmd_prefs_show() -> int:
         data, "reviewer_a", "tool", "current_window", allowed=_PREFS_REVIEWER_A_TOOLS
     )
     ra_model, ra_model_src = _resolve_role_pref(data, "reviewer_a", "model", "")
+    ra_heavy_model, ra_heavy_model_src = _resolve_role_pref(data, "reviewer_a", "heavy_model", "")
     ra_effort, ra_effort_src = _resolve_role_pref(
         data, "reviewer_a", "effort", "", allowed=_PREFS_EFFORT_ENUM
     )
@@ -426,6 +448,7 @@ def _cmd_prefs_show() -> int:
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
     )
     ex_model, ex_model_src = _resolve_role_pref(data, "executor", "model", "")
+    ex_heavy_model, ex_heavy_model_src = _resolve_role_pref(data, "executor", "heavy_model", "")
     ex_variant, ex_variant_src = _resolve_role_pref(
         data, "executor", "variant", "", allowed=_PREFS_EXECUTOR_VARIANT_ENUM
     )
@@ -456,6 +479,8 @@ def _cmd_prefs_show() -> int:
                 "tool_source": ra_tool_src,
                 "model": ra_model,
                 "model_source": ra_model_src,
+                "heavy_model": ra_heavy_model,
+                "heavy_model_source": ra_heavy_model_src,
                 "effort": ra_effort,
                 "effort_source": ra_effort_src,
             },
@@ -474,6 +499,8 @@ def _cmd_prefs_show() -> int:
                 "tool_source": ex_tool_src,
                 "model": ex_model,
                 "model_source": ex_model_src,
+                "heavy_model": ex_heavy_model,
+                "heavy_model_source": ex_heavy_model_src,
                 "variant": ex_variant,
                 "variant_source": ex_variant_src,
                 "fallback_order": ex_fallback_order,
