@@ -169,6 +169,20 @@ class TestSkillContracts(unittest.TestCase):
         self.assertIn("技能推荐", fm)
         self.assertIn("codex账号", fm)
 
+    def test_skill_md_byte_budget_and_protocol_details_link(self) -> None:
+        raw_bytes = (ROOT / "SKILL.md").read_bytes()
+        self.assertLessEqual(
+            len(raw_bytes),
+            12288,
+            f"SKILL.md = {len(raw_bytes)} B > 12288 B cap",
+        )
+        self.assertIn("./references/protocol-details.md", self.text)
+        proto_path = ROOT / "references" / "protocol-details.md"
+        self.assertTrue(proto_path.is_file(), "missing references/protocol-details.md")
+        proto_bytes = proto_path.read_bytes()
+        self.assertFalse(proto_bytes.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM in protocol-details.md")
+        self.assertNotIn(b"\r", proto_bytes, "CRLF in protocol-details.md")
+
     def test_ssot_ten_hard_redline_keywords(self) -> None:
         for kw in SSOT_REDLINE_KEYWORDS:
             with self.subTest(keyword=kw):
@@ -287,14 +301,16 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
         ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        skill_plus_proto = skill + "\n" + proto
         readme_path = ROOT / "README.md"
         readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
         self.assertIn("| 编号 | 设置项 | 当前生效 | 可改为 |", ux)
         self.assertIn("写码备胎顺序", ux)
         self.assertRegex(ux, r"\| `7` \|")
-        self.assertIn("9 项全开放", skill)
-        self.assertNotIn("8 项全开放", skill)
-        docs = [("ux", ux), ("channel", ch), ("skill", skill)]
+        self.assertIn("9 项全开放", skill_plus_proto)
+        self.assertNotIn("8 项全开放", skill_plus_proto)
+        docs = [("ux", ux), ("channel", ch), ("skill+proto", skill_plus_proto)]
         if readme is not None:
             docs.append(("readme", readme))
         for label, text in docs:
@@ -307,7 +323,7 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
                 self.assertIn("codex_info(check_backend=True)", text)
                 self.assertIn("backend_probe", text)
                 self.assertIn("缺少 `backend_probe` 返回时不得认定后端已可用", text)
-        reachable_docs = [ch, skill]
+        reachable_docs = [ch, skill_plus_proto]
         if readme is not None:
             reachable_docs.append(readme)
         for doc in reachable_docs:
@@ -320,7 +336,7 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         self.assertNotRegex(ch, r"och_info\(\)`?\s*探可达")
         self.assertIn("current_window", ch)
         self.assertIn("严禁静默切", ch)
-        self.assertIn("写入受理未知", skill)
+        self.assertIn("写入受理未知", skill_plus_proto)
         if readme is not None:
             self.assertIn("严禁切备胎重派", readme)
 
@@ -329,6 +345,8 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
         hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        skill_plus_proto = skill + "\n" + proto
         for token in ("WORKSPACE", "PUBLISH", "NO_WRITE", "2.1 仓内改码与单测", "2.2 仓外发布/迁移"):
             with self.subTest(token=token):
                 self.assertIn(token, tpl)
@@ -340,7 +358,7 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         self.assertNotIn("处置", tpl[header_idx:header_end + 1])
         self.assertIn("pending_publish=true", tpl)
         self.assertIn("待发布：是", tpl)
-        for doc in (ch, hand, skill):
+        for doc in (ch, hand, skill_plus_proto):
             with self.subTest(doc=doc[:20]):
                 self.assertIn("2.1", doc)
                 self.assertIn("2.2", doc)
@@ -348,16 +366,18 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
                 self.assertIn("add_dirs", doc)
                 self.assertIn("✅✅✅已完成修改✅✅✅", doc)
         self.assertIn("pending_publish=true", skill)
-        self.assertIn("待发布：是", skill)
+        self.assertIn("待发布：是", skill_plus_proto)
 
     def test_project_guardrails_memory_contract(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        skill_plus_proto = skill + "\n" + proto
         tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
         readme_path = ROOT / "README.md"
         readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
         ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
-        self.assertIn("project_guardrails", skill)
-        self.assertIn("历史项目保护点备忘", skill)
+        self.assertIn("project_guardrails", skill_plus_proto)
+        self.assertIn("历史项目保护点备忘", skill_plus_proto)
         self.assertIn("历史项目保护点备忘", tpl)
         goal_idx = tpl.find("## 本次审查目标")
         mem_idx = tpl.find("历史项目保护点备忘")
@@ -367,7 +387,7 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
             self.assertIn("_project-memory", readme)
             self.assertIn("prefs memory", readme)
         self.assertIn("prefs memory", ux)
-        self.assertIn("prefs memory", skill)
+        self.assertIn("prefs memory", skill_plus_proto)
 
     def test_email_rule_contract(self) -> None:
         sg = (ROOT / "scripts" / "sanitize_gate.py").read_text(encoding="utf-8")
@@ -377,6 +397,8 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
 
     def test_phase2_speedup_contracts(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        skill_plus_proto = skill + "\n" + proto
         ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
         ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
         ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
@@ -397,8 +419,8 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         }
         for group, literals in skill_contracts.items():
             for literal in literals:
-                with self.subTest(doc="skill", group=group, literal=literal):
-                    self.assertIn(literal, skill)
+                with self.subTest(doc="skill+proto", group=group, literal=literal):
+                    self.assertIn(literal, skill_plus_proto)
 
         cold_channel_contracts = {
             "timer_interleaving": (
@@ -468,6 +490,8 @@ class TestBatchW3Contracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        cls.proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        cls.skill_plus_proto = cls.skill + "\n" + cls.proto
         cls.ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
         cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
         cls.ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
@@ -510,8 +534,8 @@ class TestBatchW3Contracts(unittest.TestCase):
             "红蓝对抗 闪电/重装甲 <任务>",
             "RED_BLUE_AUDIT_TIER",
         ):
-            with self.subTest(doc="skill", literal=literal):
-                self.assertIn(literal, self.skill)
+            with self.subTest(doc="skill+proto", literal=literal):
+                self.assertIn(literal, self.skill_plus_proto)
         self.assertIn("审查强度档位（变速箱）", self.ux)
         self.assertIn("三档变速箱", self.ch)
         self.assertIn("闪电", self.ux)
@@ -556,7 +580,7 @@ class TestBatchW3Contracts(unittest.TestCase):
 
     def test_no_real_trigger_no_p0_contract(self) -> None:
         for doc_label, text in (
-            ("skill", self.skill),
+            ("skill+proto", self.skill_plus_proto),
             ("channel", self.ch),
             ("manual", self.hand),
         ):
@@ -570,7 +594,7 @@ class TestBatchW3Contracts(unittest.TestCase):
 
     def test_preflight_inline_guidance_contract(self) -> None:
         for doc_label, text in (
-            ("skill", self.skill),
+            ("skill+proto", self.skill_plus_proto),
             ("channel", self.ch),
             ("manual", self.hand),
         ):
@@ -578,7 +602,7 @@ class TestBatchW3Contracts(unittest.TestCase):
                 self.assertIn("diff-baseline --preflight", text)
         self.assertIn("无需重复敲命令核查编码/换行/文件清单与缓存扫描", self.ch)
         self.assertIn("无需重复敲命令核查编码/换行/文件清单与缓存扫描", self.hand)
-        self.assertIn("VERIFY_BUDGET_EXHAUSTED", self.skill)
+        self.assertIn("VERIFY_BUDGET_EXHAUSTED", self.skill_plus_proto)
         self.assertIn("fast_single_b_verify", self.ch)
         if self.readme is not None:
             self.assertIn("diff-baseline --preflight", self.readme)
@@ -598,6 +622,8 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        cls.proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        cls.skill_plus_proto = cls.skill + "\n" + cls.proto
         cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
         cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
         cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
@@ -613,6 +639,7 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
         return text[start:end]
 
     def test_pass_first_and_three_forced_downgrades(self) -> None:
+        self.assertIn("无真实可触发阻塞 Bug 即放行", self.skill)
         for literal in (
             "无真实可触发阻塞 Bug 即放行",
             "人工硬拼矛盾入参",
@@ -622,16 +649,25 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
             "剩余风险备忘",
             "极简签过",
         ):
-            with self.subTest(doc="skill", literal=literal):
-                self.assertIn(literal, self.skill)
+            with self.subTest(doc="skill+proto", literal=literal):
+                self.assertIn(literal, self.skill_plus_proto)
+
+        # Compact 5-column checklist, 8 KB report cap, and json:rba-card protocol in templates-debate.md
+        for literal in (
+            "编号 | 严重度 | 文件:行号 | 1 句根因 | 1 句最小改法",
+            "<= 8 KB",
+            "json:rba-card",
+        ):
+            with self.subTest(doc="templates-debate", literal=literal):
+                self.assertIn(literal, self.tpl)
 
         r1_sec = self._section(self.tpl, "## 三、阶段 1", "## 四、阶段 2")
         r2_sec = self._section(self.tpl, "## 四、阶段 2", "## 五、阶段 3")
         for label, sec in (("r1", r1_sec), ("r2", r2_sec)):
             with self.subTest(section=label):
                 self.assertGreaterEqual(sec.count("无真实可触发阻塞 Bug 即放行"), 3)
-                self.assertIn("人工硬拼矛盾入参", sec)
-                self.assertIn("内部哨兵", sec)
+                self.assertIn("SKILL.md", sec)
+                self.assertIn("protocol-details.md", sec)
                 self.assertIn("3–4 行", sec)
         self.assertIn("5 行内直接签过", r1_sec)
         self.assertIn("盲审自证", r1_sec)
@@ -744,6 +780,8 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        cls.proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        cls.skill_plus_proto = cls.skill + "\n" + cls.proto
         cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
         cls.ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
         cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
@@ -771,7 +809,7 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
             )
 
     def test_agent_a_symmetric_slimming_and_subagent_tier_contract(self) -> None:
-        self.assertIn("A 含后台子代理 A 与 B 对称执行", self.skill)
+        self.assertIn("A 含后台子代理 A 与 B 对称执行", self.skill_plus_proto)
         self.assertIn("标准高档只读模型", self.ch)
         self.assertIn('Model="inherit"', self.ch)
         self.assertIn("A/B 对称瘦身", self.ch)
@@ -781,7 +819,7 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
 
     def test_post_fix_smart_verify_routing_and_hard_block_contract(self) -> None:
         for label, text in (
-            ("skill", self.skill),
+            ("skill+proto", self.skill_plus_proto),
             ("channel", self.ch),
             ("manual", self.hand),
         ):
@@ -794,13 +832,14 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
             ):
                 with self.subTest(doc=label, literal=literal):
                     self.assertIn(literal, text)
-        for label, text in (("skill", self.skill), ("channel", self.ch)):
+        for label, text in (("skill+proto", self.skill_plus_proto), ("channel", self.ch)):
             self.assertIn("设计期 R1 死守 A + B", text, label)
             self.assertIn("r1-agent-a.md", text, label)
             self.assertIn("离线单测基线", text, label)
 
     def test_oneshot_verify_task_and_three_line_startup_menu_contract(self) -> None:
-        for label, text in (("skill", self.skill), ("channel", self.ch)):
+        self.assertIn("startup_menu", self.skill)
+        for label, text in (("skill+proto", self.skill_plus_proto), ("channel", self.ch)):
             for literal in (
                 "--write-verify-task",
                 "startup_menu",
@@ -874,7 +913,7 @@ def _snapshot_file(path: pathlib.Path) -> tuple[bool, int | None, str | None]:
 
 
 class TestAuditStateModularStructure(unittest.TestCase):
-    """Structural regression suite for thin audit_state.py + 10 acyclic submodules."""
+    """Structural regression suite for thin audit_state.py + 11 acyclic submodules."""
 
     MODULE_LINE_LIMITS = {
         "scripts/audit_state.py": 300,
@@ -887,7 +926,8 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "scripts/_audit_state/round_status.py": 900,
         "scripts/_audit_state/verify_pack.py": 450,
         "scripts/_audit_state/preflight.py": 750,
-        "scripts/_audit_state/risk_router.py": 550,
+        "scripts/_audit_state/risk_router.py": 620,
+        "scripts/_audit_state/card_parse.py": 350,
     }
 
     SUBMODULES = (
@@ -901,6 +941,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "verify_pack",
         "preflight",
         "risk_router",
+        "card_parse",
     )
 
     ALLOWED_TOP_LEVEL_DEPS = {
@@ -914,6 +955,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "verify_pack": frozenset({"common", "round_parse", "prefs"}),
         "preflight": frozenset({"common", "baseline"}),
         "risk_router": frozenset({"common"}),
+        "card_parse": frozenset(),
     }
 
     @staticmethod
@@ -1064,6 +1106,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
                 "_audit_state.round_ledger",
                 "_audit_state.round_status",
                 "_audit_state.risk_router",
+                "_audit_state.card_parse",
             }
             self.assertEqual(loaded & forbidden, set(), f"eagerly loaded heavy modules: {sorted(loaded & forbidden)}")
         finally:
@@ -1359,6 +1402,7 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
             + [
                 ROOT / "scripts" / "_audit_state" / "prefs.py",
                 ROOT / "scripts" / "_audit_state" / "risk_router.py",
+                ROOT / "scripts" / "_audit_state" / "card_parse.py",
             ]
         )
         for doc in checked_files:

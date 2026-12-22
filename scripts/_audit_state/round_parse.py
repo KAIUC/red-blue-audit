@@ -453,10 +453,10 @@ def _extract_a_pending_manifest(a_text: str) -> tuple[bool, dict[str, str], set[
 
     Returns (has_structured_states, pending_severity_map, frozen_ids).
     """
-    pending: dict[str, str] = {}
-    frozen: set[str] = set()
-    has_states = False
-    for ln in a_text.splitlines():
+    from _audit_state import card_parse
+    has_states, pending, frozen = card_parse.extract_a_card_manifest(a_text)
+    card_ids = set(pending) | frozen
+    for ln in card_parse.strip_rba_card_fences(a_text).splitlines():
         st_m = _A_STATE_TOKEN_RE.search(ln)
         if not st_m:
             continue
@@ -468,6 +468,8 @@ def _extract_a_pending_manifest(a_text: str) -> tuple[bool, dict[str, str], set[
         sev_m = _SEVERITY_TOKEN_RE.search(ln)
         sev = sev_m.group(1) if sev_m else "中"
         for nid in ids:
+            if nid in card_ids:
+                continue
             if state == "FROZEN":
                 if nid not in pending:
                     frozen.add(nid)
@@ -484,15 +486,31 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
       编号 | 表态枚举 | 独立定位或可描述E1观测 | 最终处置建议
     Sole deterministic authority alongside explicit ASCII protocol markers.
     """
+    from _audit_state import card_parse
+    card_rows = card_parse.extract_b_card_signoff_rows(b_text)
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    card_seen: set[str] = set()
+    auth_card_ids: set[str] = set()
+    fallback_card_rows: list[dict[str, Any]] = []
     duplicate_ids: list[str] = []
+    for _cr in card_rows:
+        _cid = _cr["id"]
+        if _cid in card_seen and _cid not in duplicate_ids:
+            duplicate_ids.append(_cid)
+        card_seen.add(_cid)
+        if _cr["has_disp_col"] and _cr["disposition_valid"] and _cr["stance_category"] != "invalid" and _cr["evidence_valid"]:
+            rows.append(_cr)
+            seen_ids.add(_cid)
+            auth_card_ids.add(_cid)
+        else:
+            fallback_card_rows.append(_cr)
     table_line_nos: set[int] = set()
     has_formal_header = False
     pending_hdr: Optional[int] = None
     pending_sep: Optional[int] = None
 
-    for lineno, ln in enumerate(b_text.splitlines(), start=1):
+    for lineno, ln in enumerate(card_parse.strip_rba_card_fences(b_text).splitlines(), start=1):
         cells = _split_md_table_row(ln)
         if cells is None:
             pending_hdr = None
@@ -533,6 +551,8 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         disposition = next(iter(disp_set)) if len(disp_set) == 1 else None
         disposition_valid = has_disp_col and len(disp_set) == 1
         for nid in row_ids:
+            if nid in auth_card_ids:
+                continue
             if nid in seen_ids and nid not in duplicate_ids:
                 duplicate_ids.append(nid)
             seen_ids.add(nid)
@@ -548,6 +568,10 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
                 "disposition_valid": disposition_valid,
                 "disposition_raw": disposition_raw,
             })
+    for _cr in fallback_card_rows:
+        if _cr["id"] not in seen_ids:
+            seen_ids.add(_cr["id"])
+            rows.append(_cr)
     return {
         "found": bool(rows),
         "has_formal_header": has_formal_header,

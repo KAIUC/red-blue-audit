@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib, json, os, pathlib, re, time
+import fnmatch, hashlib, json, os, pathlib, re, time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -12,6 +12,9 @@ from _audit_state.common import (
 )
 
 ENV_RISK_RULES, ENV_QUOTA_SNAPSHOT, ENV_REVIEW_TIER = "RED_BLUE_AUDIT_RISK_RULES", "RED_BLUE_AUDIT_QUOTA_SNAPSHOT", "RED_BLUE_AUDIT_TIER"
+ENV_EXTERNAL_MINEFIELDS, MAX_EXTERNAL_MINEFIELDS = "RED_BLUE_AUDIT_EXTERNAL_MINEFIELDS", 20
+_EXTERNAL_MINEFIELDS_PARTS = (".gemini", "config", "skills-custom", "swarm-delivery", "data", "minefields.json")
+_ABS_PATH_REDACT_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root)/)[^\s,;\"'`）)]+", re.IGNORECASE)
 MAX_HOTSPOT_FILES, MAX_SETTLED_SESSIONS, HOTSPOT_COOLDOWN_STREAK = 32, 64, 3
 MAX_SCAN_FILES, MAX_SCAN_BYTES, QUOTA_MAX_AGE_MS, QUOTA_LOW_THRESHOLD_PCT = 40, 512 * 1024, 30 * 60 * 1000, 10.0
 
@@ -274,6 +277,56 @@ def _update_hotspots_idempotent(t_res: Optional[pathlib.Path], ex_root: Optional
     return res
 
 
+def _load_external_minefields(explicit_path: Optional[pathlib.Path | str] = None) -> tuple[list[dict[str, Any]], list[str]]:
+    path = pathlib.Path(os.path.expanduser(str(explicit_path))) if explicit_path is not None else _env_or_home_path(ENV_EXTERNAL_MINEFIELDS, _EXTERNAL_MINEFIELDS_PARTS)
+    if path.is_symlink():
+        return [], ["外部历史雷区文件为符号链接，已拒绝只读加载。"]
+    if not path.is_file():
+        return [], []
+    try:
+        with path.open("rb") as fh:
+            data = json.loads(fh.read(256 * 1024).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return [], ["外部历史雷区文件损坏或不可读，已静默降级忽略。"]
+    raw_entries = data if isinstance(data, list) else (data.get("entries") if isinstance(data, dict) and isinstance(data.get("entries"), list) else None)
+    if raw_entries is None:
+        return [], ["外部历史雷区文件格式无效，已静默降级忽略。"]
+    entries = [e for e in raw_entries if isinstance(e, dict)]
+    if any(isinstance(e.get("updated_at"), str) and e["updated_at"].strip() for e in entries):
+        entries = [e for _, e in sorted(enumerate(entries), key=lambda kv: (str(kv[1].get("updated_at") or ""), kv[0]), reverse=True)[:MAX_EXTERNAL_MINEFIELDS]]
+    else:
+        entries = entries[-MAX_EXTERNAL_MINEFIELDS:]
+    return entries, []
+
+
+def _sanitize_mf(raw: Any, max_len: int) -> str:
+    return _ABS_PATH_REDACT_RE.sub("<path>", re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip())[:max_len]
+
+
+def _match_external_minefields(rel_files: list[str], entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not rel_files or not entries:
+        return []
+    hits, seen = [], set()
+    for idx, ent in enumerate(entries):
+        if not isinstance(raw_pat := ent.get("pattern"), str) or not raw_pat.strip():
+            continue
+        toks = [t.strip().replace("\\", "/").lower() for t in re.split(r"[,|;，；]", raw_pat) if t.strip()]
+        matched = [
+            rel for rel in rel_files
+            if any(
+                (fnmatch.fnmatchcase(rel.lower(), tok) or fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1].lower(), tok))
+                if any(ch in tok for ch in "*?[") else (len(tok) >= 2 and tok in rel.lower())
+                for tok in toks
+            )
+        ]
+        key = _sanitize_mf(ent.get("key") or f"minefield-{idx + 1}", 64) or f"minefield-{idx + 1}"
+        if not matched or key in seen:
+            continue
+        seen.add(key)
+        hits.append({"key": key, "severity": _sanitize_mf(ent.get("severity") or "high", 16).lower() or "high", "note": _sanitize_mf(ent.get("note") or "", 120), "matched_files": matched[:5]})
+    return hits
+
+
 def _load_prefs_readonly(prefs_snapshot: Optional[dict[str, Any]]) -> dict[str, Any]:
     if isinstance(prefs_snapshot, dict):
         return prefs_snapshot
@@ -329,25 +382,33 @@ def _check_quota_waterline(prefs: dict[str, Any], tier: str) -> tuple[str, Optio
     return tier, None, status, []
 
 
-def _pick_base_tier(scan: dict[str, Any], hs_hits: list[dict[str, Any]], has_in: bool, tax: dict[str, dict[str, Any]]) -> tuple[str, list[str]]:
+def _pick_base_tier(scan: dict[str, Any], hs_hits: list[dict[str, Any]], has_in: bool, tax: dict[str, dict[str, Any]], ext_hits: Optional[list[dict[str, Any]]] = None) -> tuple[str, list[str]]:
     if not has_in:
         return "base_medium", ["未传白名单扫描，默认常规中"]
-    src_n, src_l, top_d = len(scan["source_files"]), int(scan["source_lines"]), len(scan["top_dirs"])
+    ext_hits, src_n, src_l, top_d = list(ext_hits or []), len(scan["source_files"]), int(scan["source_lines"]), len(scan["top_dirs"])
     hard, soft, cats, max_h = scan["matched_hard"], scan["matched_soft"], scan["matched_categories"], max((int(h["heat"]) for h in hs_hits), default=0)
-    reasons = (["命中" + "、".join(tax[c]["label"] for c in cats if c in tax)] if cats else []) + ([f"{len(hs_hits)} 处热点文件(最高热度 {max_h})"] if hs_hits else [])
+    ext_note = [f"命中 {len(ext_hits)} 处跨工具历史雷区"] if ext_hits else []
+    reasons = (["命中" + "、".join(tax[c]["label"] for c in cats if c in tax)] if cats else []) + ([f"{len(hs_hits)} 处热点文件(最高热度 {max_h})"] if hs_hits else []) + ext_note
     if src_n == 0:
-        return ("heavy_medium", reasons) if max_h >= 2 else (("heavy_light", reasons) if max_h == 1 else ("base_light", ["仅文档/单测等低权重文件"]))
-    if len(cats) >= 2:
-        return "heavy_heavy", reasons
-    if (hard or soft or max_h >= 1) and (src_n >= 3 or src_l >= 300):
-        return "heavy_heavy", reasons + [f"高危跨多模块({src_n} 文件/{src_l} 行)"]
-    if hard or max_h >= 2 or (soft and (src_n > 1 or src_l > 80)) or (max_h == 1 and len(hs_hits) >= 2):
-        return "heavy_medium", reasons
-    if soft or max_h == 1:
-        return "heavy_light", reasons
-    if top_d >= 2 or src_n >= 5:
-        return "base_heavy", [f"跨模块常规改动({top_d} 目录/{src_n} 源码文件)"]
-    return ("base_light", [f"单源码小改({src_l} 行无高危)"]) if (src_n == 1 and src_l <= 30) else ("base_medium", [f"单模块常规改动({src_n} 文件/{src_l} 行无高危)"])
+        tier, rs = ("heavy_medium", reasons) if max_h >= 2 else (("heavy_light", reasons) if max_h == 1 else ("base_light", ["仅文档/单测等低权重文件"] + ext_note))
+    elif len(cats) >= 2:
+        tier, rs = "heavy_heavy", reasons
+    elif (hard or soft or max_h >= 1) and (src_n >= 3 or src_l >= 300):
+        tier, rs = "heavy_heavy", reasons + [f"高危跨多模块({src_n} 文件/{src_l} 行)"]
+    elif hard or max_h >= 2 or (soft and (src_n > 1 or src_l > 80)) or (max_h == 1 and len(hs_hits) >= 2):
+        tier, rs = "heavy_medium", reasons
+    elif soft or max_h == 1:
+        tier, rs = "heavy_light", reasons
+    elif top_d >= 2 or src_n >= 5:
+        tier, rs = "base_heavy", [f"跨模块常规改动({top_d} 目录/{src_n} 源码文件)"] + ext_note
+    else:
+        tier, rs = ("base_light", [f"单源码小改({src_l} 行无高危)"] + ext_note) if (src_n == 1 and src_l <= 30) else ("base_medium", [f"单模块常规改动({src_n} 文件/{src_l} 行无高危)"] + ext_note)
+    if ext_hits:
+        ext_hi = any(str(h.get("severity", "")).lower() in ("p0", "critical", "blocker", "high", "escalate", "高") for h in ext_hits)
+        tier = _max_tier(tier, "heavy_medium" if (ext_hi or len(ext_hits) >= 2) else "heavy_light")
+        if src_n >= 3 or src_l >= 300:
+            tier = _max_tier(tier, "heavy_heavy")
+    return tier, rs
 
 
 def _max_tier(a: str, b: str) -> str:
@@ -362,7 +423,10 @@ def _resolve_target_and_root(target: Optional[pathlib.Path | str], ex_root: Opti
     return t_res, r_res
 
 
-def _run_scan_and_hotspots(target: Optional[pathlib.Path | str], items: Optional[list[Any]], ex_root: Optional[pathlib.Path | str]) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
+def _run_scan_and_hotspots(
+    target: Optional[pathlib.Path | str], items: Optional[list[Any]], ex_root: Optional[pathlib.Path | str],
+    *, external_minefields_path: Optional[pathlib.Path | str] = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
     t_res, r_res = _resolve_target_and_root(target, ex_root)
     tax, src_exts, low_exts, low_segs, t_warns = _load_taxonomy()
     scan = _scan_files(t_res, items, tax, src_exts, low_exts, low_segs)
@@ -370,13 +434,16 @@ def _run_scan_and_hotspots(target: Optional[pathlib.Path | str], items: Optional
     fmap = hs_state.get("files") if isinstance(hs_state, dict) else {}
     hs_hits = [{"rel_path": r, "heat": int(fmap[r]["heat"]), "clean_streak": int(fmap[r].get("clean_streak", 0))}
                for r in scan["rel_files"] if isinstance(fmap.get(r), dict) and int(fmap[r].get("heat", 0)) > 0]
-    return scan, hs_hits, tax, t_warns + h_warns
+    ext_entries, ext_warns = _load_external_minefields(external_minefields_path)
+    ext_hits = _match_external_minefields(scan["rel_files"], ext_entries)
+    return scan, hs_hits, ext_hits, tax, t_warns + h_warns + ext_warns
 
 
 def _build_advice_payload(
     *, stage: str, raw_tier: str, reasons: list[str], warnings: list[str], scan: dict[str, Any],
-    hs_hits: list[dict[str, Any]], prefs: dict[str, Any], extra_signals: Optional[dict[str, Any]] = None,
-    verify_downgrade_eligible: Optional[bool] = None, force_dual_verify: bool = False,
+    hs_hits: list[dict[str, Any]], prefs: dict[str, Any], ext_hits: Optional[list[dict[str, Any]]] = None,
+    extra_signals: Optional[dict[str, Any]] = None, verify_downgrade_eligible: Optional[bool] = None,
+    force_dual_verify: bool = False,
 ) -> dict[str, Any]:
     locked, ov_src, ov_srcs = _detect_user_locks(prefs)
     eff_tier, q_adj, q_stat, q_warns = _check_quota_waterline(prefs, raw_tier)
@@ -388,13 +455,16 @@ def _build_advice_payload(
     downgraded = q_adj == "downgraded_heavy_light_to_base_xhigh"
     r_str = ("、".join(reasons) if reasons else "常规基线") + ("；高危池余量<10%平滑让渡" if downgraded else "") + ("；用户已锁档优先" if locked else "")
     tier_show = f"{TIER_META[raw_tier]['label']}→{meta['label']}" if downgraded else meta["label"]
+    ext_list = list(ext_hits or [])
     signals = {"source_files_count": len(scan["source_files"]), "low_weight_files_count": len(scan["low_weight_files"]),
                "source_lines": int(scan["source_lines"]), "top_dirs_count": len(scan["top_dirs"]),
-               "matched_categories": list(scan["matched_categories"]), "hotspot_hits": hs_hits, **(extra_signals or {})}
+               "matched_categories": list(scan["matched_categories"]), "matched_hard": list(scan["matched_hard"]),
+               "hotspot_hits": hs_hits, "external_minefield_hits": ext_list, **(extra_signals or {})}
     return {
         "schema_version": 1, "stage": stage, "tier": eff_tier, "raw_tier": raw_tier, "tier_label": meta["label"],
         "recommended": rec, "locked_by_user": locked, "override_source": ov_src, "override_sources": ov_srcs,
-        "quota_adjustment": q_adj, "quota_status": q_stat, "signals": signals, "reasons": reasons, "warnings": warnings + q_warns,
+        "quota_adjustment": q_adj, "quota_status": q_stat, "signals": signals, "external_minefield_hits": ext_list,
+        "reasons": reasons, "warnings": warnings + q_warns,
         "summary_line": f"自动选档：{tier_show}（{r_str}）→ A/写码 {'高危族' if rec['family'] == 'heavy' else '常规族'} {rec['a_effort']}，B {rec['b_effort']}",
     }
 
@@ -402,13 +472,14 @@ def _build_advice_payload(
 def assess_init_risk(
     target: pathlib.Path | str, whitelist_items: Optional[list[Any]],
     exchange_root: Optional[pathlib.Path | str], prefs_snapshot: Optional[dict[str, Any]] = None,
+    *, external_minefields_path: Optional[pathlib.Path | str] = None,
 ) -> dict[str, Any]:
     """Gate 1 (init-info): pure read-only initial risk assessment (never writes hotspots)."""
-    scan, hs_hits, tax, warns = _run_scan_and_hotspots(target, whitelist_items, exchange_root)
-    raw_tier, reasons = _pick_base_tier(scan, hs_hits, bool(whitelist_items), tax)
+    scan, hs_hits, ext_hits, tax, warns = _run_scan_and_hotspots(target, whitelist_items, exchange_root, external_minefields_path=external_minefields_path)
+    raw_tier, reasons = _pick_base_tier(scan, hs_hits, bool(whitelist_items), tax, ext_hits)
     return _build_advice_payload(
         stage="init", raw_tier=raw_tier, reasons=reasons, warnings=warns, scan=scan, hs_hits=hs_hits,
-        prefs=_load_prefs_readonly(prefs_snapshot), extra_signals={"whitelist_provided": bool(whitelist_items)},
+        ext_hits=ext_hits, prefs=_load_prefs_readonly(prefs_snapshot), extra_signals={"whitelist_provided": bool(whitelist_items)},
     )
 
 
@@ -456,12 +527,13 @@ def _classify_round_signals(rr: dict[str, Any]) -> dict[str, Any]:
 def reassess_post_round(
     exchange_dir: pathlib.Path | str, round_result: dict[str, Any], target: Optional[pathlib.Path | str],
     exchange_root: Optional[pathlib.Path | str], prefs_snapshot: Optional[dict[str, Any]] = None,
+    *, external_minefields_path: Optional[pathlib.Path | str] = None,
 ) -> dict[str, Any]:
     """Gate 2 (check-round): monotonic upgrade reassessment from round outcome + hotspots."""
     ctx_t, ctx_files, _ = _extract_exchange_context(pathlib.Path(exchange_dir))
     rel_cands = list(round_result.get("related_files") or []) or ctx_files
-    scan, hs_hits, tax, warns = _run_scan_and_hotspots(target if target is not None else ctx_t, rel_cands, exchange_root)
-    raw_tier, reasons = _pick_base_tier(scan, hs_hits, bool(rel_cands), tax)
+    scan, hs_hits, ext_hits, tax, warns = _run_scan_and_hotspots(target if target is not None else ctx_t, rel_cands, exchange_root, external_minefields_path=external_minefields_path)
+    raw_tier, reasons = _pick_base_tier(scan, hs_hits, bool(rel_cands), tax, ext_hits)
     prev = round_result.get("previous_tier") or round_result.get("init_tier")
     if isinstance(prev, str) and prev in TIER_RANK:
         raw_tier = _max_tier(raw_tier, prev)
@@ -477,7 +549,7 @@ def reassess_post_round(
             break
     return _build_advice_payload(
         stage="post_round", raw_tier=raw_tier, reasons=reasons, warnings=warns, scan=scan, hs_hits=hs_hits,
-        prefs=_load_prefs_readonly(prefs_snapshot),
+        ext_hits=ext_hits, prefs=_load_prefs_readonly(prefs_snapshot),
         extra_signals={"decision": rs["decision"], "r2_hard_dispute": rs["r2_hard_dispute"], "verify_v2_rework": rs["verify_v2_rework"]},
     )
 
@@ -504,10 +576,11 @@ def handle_check_round_routing(exchange_dir: pathlib.Path | str, st_info: dict[s
 def reassess_post_diff(
     target: pathlib.Path | str, changed_files: list[str], diff_stats: Optional[dict[str, Any]],
     diff_complete: bool, exchange_root: Optional[pathlib.Path | str], prefs_snapshot: Optional[dict[str, Any]] = None,
+    *, external_minefields_path: Optional[pathlib.Path | str] = None,
 ) -> dict[str, Any]:
     """Gate 3 (diff-baseline --preflight): pure read-only post-diff routing advice."""
-    scan, hs_hits, tax, warns = _run_scan_and_hotspots(target, changed_files, exchange_root)
-    raw_tier, reasons = _pick_base_tier(scan, hs_hits, bool(changed_files), tax)
+    scan, hs_hits, ext_hits, tax, warns = _run_scan_and_hotspots(target, changed_files, exchange_root, external_minefields_path=external_minefields_path)
+    raw_tier, reasons = _pick_base_tier(scan, hs_hits, bool(changed_files), tax, ext_hits)
     cl = diff_stats.get("changed_lines") if (isinstance(diff_stats, dict) and diff_stats.get("stats_complete", True) is not False) else None
     cl = cl if (not isinstance(cl, bool) and isinstance(cl, int) and cl >= 0) else None
     small_u200 = cl is not None and cl < 200
@@ -522,7 +595,7 @@ def reassess_post_diff(
     v_down = bool(diff_complete and small_u200 and TIER_META[raw_tier]["family"] != "heavy")
     return _build_advice_payload(
         stage="post_diff", raw_tier=raw_tier, reasons=reasons, warnings=warns, scan=scan, hs_hits=hs_hits,
-        prefs=_load_prefs_readonly(prefs_snapshot),
+        ext_hits=ext_hits, prefs=_load_prefs_readonly(prefs_snapshot),
         extra_signals={"changed_lines": cl, "diff_complete": bool(diff_complete), "small_diff_under_200": small_u200, "verify_downgrade_eligible": v_down},
         verify_downgrade_eligible=v_down, force_dual_verify=(not diff_complete),
     )

@@ -182,7 +182,8 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
                 leading.append(clause)
         return blocks
 
-    for ln in plan_text.splitlines():
+    from _audit_state import card_parse
+    for ln in card_parse.strip_rba_card_fences(plan_text).splitlines():
         s = ln.strip()
         if not s:
             # Blank line ends an active table, but preserves last_rev_ids for CommonMark loose nested lists
@@ -287,6 +288,13 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
             id_disps.setdefault(nid, set()).update(found_disps)
             if row_approved:
                 id_overrides.add(nid)
+
+    c_disps, c_invalid = card_parse.extract_card_plan_dispositions(plan_text)
+    if c_disps or c_invalid:
+        has_table = True
+        for nid, ds in c_disps.items():
+            id_disps.setdefault(nid, set()).update(ds)
+        invalid_disp_ids.update(c_invalid)
 
     effective_overrides = id_overrides - id_revoked
     conflicting = sorted(nid for nid, ds in id_disps.items() if len(ds) > 1)
