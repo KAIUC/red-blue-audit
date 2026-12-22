@@ -2634,5 +2634,124 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             self.assertEqual(len(data2["whitelist_summary"]["items"]), 20)
 
 
+class TestVerifyLedgerBoundaryFixes(unittest.TestCase):
+    """Regression coverage for verify_mode=dual vs fast, FAST_SKIPPED_R1 integrity, 00-task read error, and custom verify dirs."""
+
+    def test_fast_tier_honors_explicit_or_upgraded_verify_mode_dual(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            # Case A: fast + verify_mode=dual + diff_complete=false must NOT false-trigger SINGLE_B_VERIFY_DENIED.
+            v_dc = td / "verify-v1"
+            v_dc.mkdir()
+            _write_lf(
+                v_dc / "00-task.md",
+                "protocol=v2\n审查端数：2\n阶段：verify\nreview_tier=fast\nverify_mode=dual\ndiff_complete=false\n",
+            )
+            rc, out, err = _run_main(["check-round", str(v_dc)])
+            self.assertEqual(rc, 1, err + out)
+            d1 = json.loads(out)
+            self.assertFalse(d1["status"]["single_b_denied"])
+            self.assertFalse(d1["ledger"]["single_b_denied"])
+            self.assertFalse(any("SINGLE_B_VERIFY_DENIED" in a for a in d1["status"]["anomalies"]))
+
+            # Case B: fast + explicit verify_mode=dual + diff_complete=true must NOT exempt missing r1-agent-a.md.
+            v_dual = td / "verify-v2"
+            v_dual.mkdir()
+            _write_lf(
+                v_dual / "00-task.md",
+                "protocol=v2\n审查端数：2\n阶段：verify\nreview_tier=fast\nverify_mode=dual\ndiff_complete=true\n",
+            )
+            _write_lf(
+                v_dual / "r1-agent-b.md",
+                "盲审自证：独立读取源码核验\n改后复验通过（0 阻断，95/100）\n",
+            )
+            rc2, out2, err2 = _run_main(["check-round", str(v_dual)])
+            self.assertEqual(rc2, 1, err2 + out2)
+            d2 = json.loads(out2)
+            self.assertFalse(d2["status"]["fast_single_b_verify"])
+            self.assertFalse(d2["ledger"]["ok"])
+            self.assertEqual(d2["ledger"]["status"], "MISSING_R1")
+            self.assertIn("r1-agent-a.md", d2["ledger"]["missing_r1"])
+
+    def test_fast_skipped_r1_does_not_swallow_conflicting_dispositions_or_orphan_r2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            ex_conflict = td / "fast-conflict"
+            ex_conflict.mkdir()
+            _write_lf(ex_conflict / "00-task.md", "protocol=v2\n审查端数：2\n阶段：design\nreview_tier=fast\n")
+            _write_lf(
+                ex_conflict / "final-plan.md",
+                "# Final Plan\n\n| 编号 | 处置 | 说明 |\n| :--- | :--- | :--- |\n"
+                "| A-01 | 采纳 | fix |\n| A-01 | 驳回 | conflict |\n",
+            )
+            rc, out, err = _run_main(["check-round", str(ex_conflict)])
+            self.assertEqual(rc, 1, err + out)
+            d1 = json.loads(out)
+            self.assertFalse(d1["ledger"]["ok"])
+            self.assertEqual(d1["ledger"]["status"], "DISPOSITION_MISMATCH")
+            self.assertIn("A-1", d1["ledger"]["conflicting_dispositions"])
+
+            ex_r2 = td / "fast-orphan-r2"
+            ex_r2.mkdir()
+            _write_lf(ex_r2 / "00-task.md", "protocol=v2\n审查端数：2\n阶段：design\nreview_tier=fast\n")
+            _write_lf(ex_r2 / "r2-agent-a.md", "R2 with A-01 finding\n")
+            _write_lf(ex_r2 / "final-plan.md", "# Final Plan\nNo table.\n")
+            rc2, out2, err2 = _run_main(["check-round", str(ex_r2)])
+            self.assertEqual(rc2, 1, err2 + out2)
+            d2 = json.loads(out2)
+            self.assertFalse(d2["ledger"]["ok"])
+            self.assertEqual(d2["ledger"]["status"], "MISSING_R1")
+
+    def test_unreadable_task_file_triggers_read_error_instead_of_silent_downgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "unreadable-task"
+            ex.mkdir()
+            task_p = ex / "00-task.md"
+            _write_lf(task_p, "protocol=v2\n审查端数：2\nreview_tier=heavy\n")
+            _write_lf(ex / "r1-agent-a.md", "A ok\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：独立读取源码\nB ok\n")
+            _write_lf(ex / "final-plan.md", "# Plan\n")
+
+            orig_read = pathlib.Path.read_text
+
+            def _deny_task(self_p: pathlib.Path, *a, **kw):
+                if self_p.resolve() == task_p.resolve():
+                    raise PermissionError("simulated unreadable 00-task.md")
+                return orig_read(self_p, *a, **kw)
+
+            with mock.patch.object(pathlib.Path, "read_text", _deny_task):
+                ledger = st.check_ledger(ex)
+                status = st.inspect_exchange_status(ex)
+            self.assertFalse(ledger["ok"])
+            self.assertEqual(ledger["status"], "READ_ERROR")
+            self.assertIn("00-task.md", ledger["read_errors"])
+            self.assertIn("00-task.md unreadable", status["anomalies"])
+
+    def test_custom_named_verify_dir_enforces_parent_heavy_tier_and_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            parent = pathlib.Path(td) / "task-root"
+            custom_v = parent / "custom-verify"
+            custom_v.mkdir(parents=True)
+            _write_lf(parent / "00-task.md", "protocol=v2\n审查端数：2\n阶段：design\nreview_tier=heavy\n")
+            _write_lf(parent / "baseline.json", '{"mode": "git", "usable_for_diff": false}\n')
+            _write_lf(
+                custom_v / "00-task.md",
+                "protocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\nverify_mode=single_b\ndiff_complete=true\n",
+            )
+            _write_lf(
+                custom_v / "r1-agent-b.md",
+                "盲审自证：独立读取源码核验\n改后复验通过（0 阻断，95/100）\n",
+            )
+            rc, out, err = _run_main(["check-round", str(custom_v)])
+            self.assertEqual(rc, 1, err + out)
+            data = json.loads(out)
+            self.assertEqual(data["status"]["review_tier"], "heavy")
+            self.assertFalse(data["status"]["verify_diff_complete"])
+            self.assertTrue(data["status"]["single_b_denied"])
+            self.assertTrue(data["ledger"]["single_b_denied"])
+            self.assertFalse(data["ledger"]["ok"])
+            self.assertTrue(any("SINGLE_B_VERIFY_DENIED" in a for a in data["status"]["anomalies"]))
+
+
 if __name__ == "__main__":
     unittest.main()

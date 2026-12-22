@@ -217,26 +217,30 @@ def inspect_exchange_status(
     has_task = task_path.is_file()
 
     task_text = ""
-    if has_task:
+    if has_task or task_path.is_symlink():
         t_cached = _read_cached(task_path, cache)
         if t_cached is not None:
             task_text = t_cached
+        else:
+            anomalies.append("00-task.md unreadable")
 
     # F-10: single-window (single-agent) mode -- no Agent B exists by design.
     single_agent = _is_single_agent_task(task_text)
-    review_tier = _resolve_verify_review_tier(exchange_dir, task_text, file_cache=cache)
+    # F-11: verify-dir detection only from the directory name or explicit top
+    # metadata key-value lines (never free prose under 目标核心维度 or '无 verify-v3').
+    is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
+    review_tier = _resolve_verify_review_tier(
+        exchange_dir, task_text, force_check_parent=is_verify_dir, file_cache=cache
+    )
     review_layout = _task_review_layout(task_text)
     fix_used = _task_fix_used(task_text)
     verify_version = _extract_verify_version(exchange_dir, task_text)
     verify_budget_exhausted = (
         verify_version is not None and verify_version > MAX_VERIFY_VERSION
     )
-    # F-11: verify-dir detection only from the directory name or explicit top
-    # metadata key-value lines (never free prose under 目标核心维度 or '无 verify-v3').
-    is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
     verify_mode = _task_verify_mode(task_text)
     verify_diff_complete = (
-        _resolve_verify_diff_complete(exchange_dir, task_text)
+        _resolve_verify_diff_complete(exchange_dir, task_text, is_verify_dir=is_verify_dir)
         if is_verify_dir
         else None
     )

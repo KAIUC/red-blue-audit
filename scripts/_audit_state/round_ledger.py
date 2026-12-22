@@ -37,11 +37,14 @@ def _task_diff_complete(task_text: str) -> Optional[bool]:
 
 
 def _resolve_verify_diff_complete(
-    exchange_dir: pathlib.Path, task_text: str
+    exchange_dir: pathlib.Path,
+    task_text: str,
+    *,
+    is_verify_dir: bool = False,
 ) -> Optional[bool]:
     """P4-04: combine 00-task.md diff_complete metadata with ALL existing sibling/parent baseline.json.
 
-    Checks both exchange_dir/baseline.json and (for verify-vN subdirs) parent/baseline.json
+    Checks both exchange_dir/baseline.json and (for verify subdirs) parent/baseline.json
     without short-circuiting so a sibling baseline cannot mask a corrupt/incomplete parent baseline.
     If any existing baseline fails parsing, has usable_for_diff=False, or has incomplete reasons,
     returns False. If neither baseline.json nor task metadata exists, returns None for compatibility.
@@ -51,7 +54,7 @@ def _resolve_verify_diff_complete(
     cand_local = exchange_dir / "baseline.json"
     if cand_local.exists() or cand_local.is_symlink():
         candidates.append(cand_local)
-    if VERIFY_SUBDIR_RE.match(exchange_dir.name):
+    if is_verify_dir or VERIFY_SUBDIR_RE.match(exchange_dir.name):
         cand_parent = exchange_dir.parent / "baseline.json"
         if (cand_parent.exists() or cand_parent.is_symlink()) and cand_parent != cand_local:
             candidates.append(cand_parent)
@@ -98,6 +101,7 @@ def _resolve_single_b_verify_policy(
     single_b_requested = bool(
         is_verify_dir
         and not verify_budget_exhausted
+        and verify_mode != "dual"
         and (review_tier == "fast" or verify_mode == "single_b")
     )
     raw_reasons: list[str] = []
@@ -325,19 +329,21 @@ def check_ledger(
     # F-03/F-10: task metadata drives single-agent and new-protocol gating.
     task_text = ""
     task_path = exchange_dir / "00-task.md"
-    if task_path.is_file():
-        _tt = _read_cached(task_path, cache)
+    if task_path.is_file() or task_path.is_symlink():
+        _tt = _read_track(task_path)
         if _tt:
             task_text = _tt
     single_agent = _is_single_agent_task(task_text)
     new_protocol = _is_new_protocol_task(task_text)
-    review_tier = _resolve_verify_review_tier(exchange_dir, task_text, file_cache=cache)
+    is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
+    review_tier = _resolve_verify_review_tier(
+        exchange_dir, task_text, force_check_parent=is_verify_dir, file_cache=cache
+    )
     review_layout = _task_review_layout(task_text)
     verify_version = _extract_verify_version(exchange_dir, task_text)
     verify_budget_exhausted = (
         verify_version is not None and verify_version > MAX_VERIFY_VERSION
     )
-    is_verify_dir = _is_verify_exchange_dir(exchange_dir, task_text)
 
     max_a_round = 0
     max_b_round = 0
@@ -357,7 +363,7 @@ def check_ledger(
             pass
     verify_mode = _task_verify_mode(task_text)
     verify_diff_complete = (
-        _resolve_verify_diff_complete(exchange_dir, task_text)
+        _resolve_verify_diff_complete(exchange_dir, task_text, is_verify_dir=is_verify_dir)
         if is_verify_dir
         else None
     )
@@ -544,11 +550,14 @@ def check_ledger(
     missing_a = _display_sorted(hist_a_ids - tracked_a_ids, a_display)
     missing_b = _display_sorted(hist_b_ids - tracked_b_ids, b_display)
 
+    r1_a_path = exchange_dir / "r1-agent-a.md"
+    r1_b_path = exchange_dir / "r1-agent-b.md"
     fast_design_skip = bool(
         review_tier == "fast"
         and not is_verify_dir
-        and not (exchange_dir / "r1-agent-a.md").exists()
-        and not (exchange_dir / "r1-agent-b.md").exists()
+        and not round_files
+        and not (r1_a_path.exists() or r1_a_path.is_symlink())
+        and not (r1_b_path.exists() or r1_b_path.is_symlink())
         and has_final
         and final_plan_text is not None
         and bool(final_plan_text.strip())
@@ -568,8 +577,7 @@ def check_ledger(
         and not missing_disposition_ids
         and not disposition_mismatches
     )
-    if fast_design_skip and not read_errors and not incomplete_r1:
-        ok = True
+    if fast_design_skip and ok:
         ledger_status = "FAST_SKIPPED_R1"
     elif read_errors:
         ledger_status = "READ_ERROR"
