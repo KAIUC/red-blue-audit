@@ -1412,5 +1412,59 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
                     self.assertIsNone(re.search(pat, content, re.I), f"hardcoded model name ({label}) in {doc.name}")
 
 
+class TestIdeationDebateContract(unittest.TestCase):
+    """Contracts for the cold ideation-debate shard and SKILL.md routing pointer."""
+
+    def test_skill_routing_and_byte_budget(self) -> None:
+        raw = (ROOT / "SKILL.md").read_bytes()
+        self.assertLessEqual(len(raw), 12288, f"SKILL.md = {len(raw)} B > 12288 B cap")
+        text = raw.decode("utf-8")
+        end = text.find("\n---", 3)
+        self.assertGreater(end, 0, "SKILL.md frontmatter is not closed")
+        fm = text[:end]
+        self.assertIn("红蓝跳跃性思维", fm)
+        self.assertIn("./references/ideation-debate.md", text)
+
+    def test_ideation_debate_shard_contracts(self) -> None:
+        shard_path = ROOT / "references" / "ideation-debate.md"
+        self.assertTrue(shard_path.is_file(), "missing references/ideation-debate.md")
+        raw = shard_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM in ideation-debate.md")
+        self.assertNotIn(b"\r", raw, "CRLF/CR in ideation-debate.md")
+        text = raw.decode("utf-8")
+        for token in (
+            "红蓝跳跃性思维",
+            "当前发言窗口亲自担任（严格只读）",
+            'reviewer_a.tool="subagent"',
+            "read_file",
+            "~/.gemini/red-blue-audit.user.json",
+            "reviewer_b",
+            "prefs show",
+            "codexBridge",
+            "codex_dispatch",
+            "免单独一轮 2 秒探活",
+            "reasoning_effort",
+            "dshHeadlessBridge",
+            "opencodeHeadlessBridge",
+            "opencodeBridge",
+            "audit-exchange",
+            "baseline.json",
+            "reply_file",
+            "/btw",
+            "`3–6` 个核心文件白名单",
+            "纯脑暴模式：零读盘、零调命令行，直接纯输出方案",
+            "颠覆性替代路径",
+            "3 个隐藏死穴",
+            "<= 1500",
+            "<= 4 KB",
+            "至多 1 轮定点质询（R2）",
+            "<= 800",
+            "出提示词",
+            "严禁伪造 B 结论",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
+
+
 if __name__ == "__main__":
     unittest.main()

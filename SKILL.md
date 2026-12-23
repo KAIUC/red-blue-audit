@@ -1,7 +1,7 @@
 ---
 name: red-blue-audit
 description: >-
-  当用户消息以「红蓝对抗」开头、输入 /red-blue-audit、明确点名启动「红蓝对抗 / 双模型盲审」，
+  当用户消息以「红蓝对抗」开头、以「红蓝跳跃性思维」开头做双脑方案对抗、输入 /red-blue-audit、明确点名启动「红蓝对抗 / 双模型盲审」，
   或单独发送「codex账号」（含 codex号/切codex账号/账号模式）查看与切换无头 Codex 账号模式时立即触发；
   消息以「技能推荐」开头时先让位给技能推荐与前置技能，待前置收口后再承接启动；
   日常写代码、Bug 排查、架构评审或仅讨论概念时严禁自动激活；不用于 strict-review（单窗终审）或 swarm-delivery（蜂巢并发）。
@@ -25,6 +25,7 @@ description: >-
 - 低频冷分片（正交视角、定时器、本机 CLI 隔离中继；全自动热路径免预读）→ [`channel-fallback-and-cli.md`](./references/channel-fallback-and-cli.md)
 - 手动/半自动/模式 4 转主窗模板（全自动热路径免预读）→ [`templates-manual-handoff.md`](./references/templates-manual-handoff.md)
 - 可选宿主 `SessionStart` 引导钩子 → [`onboarding-hook.md`](./references/onboarding-hook.md)
+- 「红蓝跳跃性思维」双脑方案对抗（当前窗只读 A + 偏好 B，主窗与侧边窗纯内存直出，热路径免预读）→ [`ideation-debate.md`](./references/ideation-debate.md)
 
 ---
 
