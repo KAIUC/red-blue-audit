@@ -1576,5 +1576,69 @@ class TestR2RefineDocContracts(unittest.TestCase):
                 self.assertIn(token, proto)
 
 
+class TestFourGradientAndSafeFallbackDocContracts(unittest.TestCase):
+    """Doc contracts for four-gradient reviewer_b routing, two-layer safe fallback, and untouched ux-menu."""
+
+    def test_channel_mcp_four_gradient_and_pointer_contracts(self) -> None:
+        ch_hot = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        for token in (
+            "四梯度",
+            "`medium`/`high`/`xhigh`/`max`",
+            "codexBridge",
+            "dshHeadlessBridge",
+            "opencodeHeadlessBridge",
+            "reasoning_effort",
+            "variant",
+            "ultra",
+            "b_verify_v1_effort",
+            "b_verify_v2_effort",
+            "跨通道两层安全降级",
+            "channel-mcp-execution.md",
+            "压回 `xhigh`",
+        ):
+            with self.subTest(doc="channel-mcp.md", token=token):
+                self.assertIn(token, ch_hot)
+        # §2.3 item 3 must distinguish channel-specific effort parameters (not codex-only)
+        sec23_item3 = ch_hot[ch_hot.index("3. **阶段 4 改后独立盲验**"):ch_hot.index("\n---", ch_hot.index("3. **阶段 4 改后独立盲验**"))]
+        for token in ("codexBridge", "dshHeadlessBridge", "reasoning_effort", "opencodeHeadlessBridge", "variant"):
+            with self.subTest(doc="channel-mcp.md#2.3.3", token=token):
+                self.assertIn(token, sec23_item3)
+
+    def test_channel_mcp_execution_verify_and_two_layer_fallback_contracts(self) -> None:
+        ch_exec = (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        for token in (
+            "b_verify_v1_effort",
+            "b_verify_v2_effort",
+            "prev_round_blocked=true",
+            "diff_complete=false",
+            "严禁触发 `verify-v3`",
+            "跨通道两层安全降级防线",
+            "第 1 层 · 派单前静态折返",
+            "opencodeHeadlessBridge",
+            "opencodeBridge",
+            "外置 `cli`",
+            "静态折返为 `xhigh`",
+            "第 2 层 · 明确拒参单次重派",
+            "推理强度参数不支持",
+            "尚未启动",
+            "重派 **1 次**",
+            "严禁自动重派",
+            "严禁无限降级",
+            "严禁回写用户偏好文件",
+        ):
+            with self.subTest(doc="channel-mcp-execution.md", token=token):
+                self.assertIn(token, ch_exec)
+        pack_line = next(ln for ln in ch_exec.splitlines() if "一键装包与会话隔离" in ln)
+        for token in ("codexBridge", "dshHeadlessBridge", "reasoning_effort", "opencodeHeadlessBridge", "variant"):
+            with self.subTest(doc="channel-mcp-execution.md#pack", token=token):
+                self.assertIn(token, pack_line)
+
+    def test_ux_menu_untouched_and_line_limits_preserved(self) -> None:
+        ux_sha16 = hashlib.sha256((ROOT / "references" / "ux-menu-and-config.md").read_bytes()).hexdigest()[:16]
+        self.assertEqual(ux_sha16, "78a7e17c8b4f841d")
+        self.assertEqual(TestAuditStateModularStructure.MODULE_LINE_LIMITS["scripts/_audit_state/prefs.py"], 750)
+        self.assertEqual(TestAuditStateModularStructure.MODULE_LINE_LIMITS["scripts/_audit_state/risk_router.py"], 620)
+
+
 if __name__ == "__main__":
     unittest.main()

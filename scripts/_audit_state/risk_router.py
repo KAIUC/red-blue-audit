@@ -25,18 +25,19 @@ MAX_HOTSPOT_FILES, MAX_SETTLED_SESSIONS, HOTSPOT_COOLDOWN_STREAK = 32, 64, 3
 QUOTA_MAX_AGE_MS, QUOTA_LOW_THRESHOLD_PCT = 30 * 60 * 1000, 10.0
 
 _TIER_SPECS = (
-    ("base_light", "常规轻", "base", "Medium", "low", "medium", "medium", "medium", "fast", "single_b"),
-    ("base_medium", "常规中", "base", "High", "medium", "high", "high", "medium", "standard", "single_b"),
-    ("base_heavy", "常规重", "base", "XHigh", "medium", "high", "high", "high", "standard", "single_b"),
-    ("heavy_light", "高危轻", "heavy", "Medium", "high", "high", "high", "high", "heavy", "dual"),
-    ("heavy_medium", "高危中", "heavy", "High", "high", "high", "high", "xhigh", "heavy", "dual"),
-    ("heavy_heavy", "高危重", "heavy", "XHigh", "xhigh", "xhigh", "xhigh", "xhigh", "heavy", "dual"),
+    ("base_light", "常规轻", "base", "Medium", "low", "medium", "medium", "medium", "medium", "fast", "single_b"),
+    ("base_medium", "常规中", "base", "High", "medium", "high", "high", "medium", "high", "standard", "single_b"),
+    ("base_heavy", "常规重", "base", "XHigh", "medium", "high", "high", "xhigh", "high", "standard", "single_b"),
+    ("heavy_light", "高危轻", "heavy", "Medium", "high", "xhigh", "xhigh", "xhigh", "high", "heavy", "dual"),
+    ("heavy_medium", "高危中", "heavy", "High", "high", "xhigh", "xhigh", "max", "xhigh", "heavy", "dual"),
+    ("heavy_heavy", "高危重", "heavy", "XHigh", "xhigh", "max", "max", "max", "xhigh", "heavy", "dual"),
 )
 TIER_ORDER = tuple(s[0] for s in _TIER_SPECS)
 TIER_RANK = {name: i for i, name in enumerate(TIER_ORDER)}
 TIER_META = {
     s[0]: {"label": s[1], "family": s[2], "a_effort": s[3], "executor_effort": s[3], "executor_variant": s[4],
-           "b_effort": s[5], "b_r1_effort": s[6], "b_r2_effort": s[7], "review_tier": s[8], "verify_mode": s[9]}
+           "b_effort": s[5], "b_r1_effort": s[6], "b_r2_effort": s[7], "b_verify_v1_effort": s[8],
+           "review_tier": s[9], "verify_mode": s[10]}
     for s in _TIER_SPECS
 }
 
@@ -203,6 +204,21 @@ def _detect_user_locks(prefs: dict[str, Any]) -> tuple[bool, Optional[str], list
     return bool(sources), (sources[0] if sources else None), sources
 
 
+def _user_locked_b_max_keys(prefs: dict[str, Any]) -> tuple[list[str], set[str]]:
+    sec = prefs.get("reviewer_b")
+    if not isinstance(sec, dict):
+        return [], set()
+    labels: list[str] = []
+    protected: set[str] = set()
+    if sec.get("r1_effort") == "max":
+        labels.append("reviewer_b.r1_effort")
+        protected.update(("b_effort", "b_r1_effort"))
+    if sec.get("r2_effort") == "max":
+        labels.append("reviewer_b.r2_effort")
+        protected.update(("b_r2_effort", "b_verify_v2_effort"))
+    return labels, protected
+
+
 _QUOTA_JSON_CACHE: dict[tuple[str, int, int], Optional[dict[str, Any]]] = {}
 
 
@@ -240,12 +256,17 @@ def _check_quota_waterline(
              for k in ("heavy_model", "model") if isinstance(prefs[s].get(k), str) and prefs[s][k].strip()]
     if not cands:
         return tier, None, status, []
-    base, fw = re.sub(r"\s*\([^)]*\)\s*$", "", cands[0]).strip().lower(), re.split(r"[\s/._:()-]+", cands[0])[0].lower()
-    matched = next((p for p in pools if isinstance(p, dict) and base and any(base in str(m).lower() for m in (p.get("models") or []))), None)
-    if matched is None and fw:
-        matched = next((p for p in pools if isinstance(p, dict) and any(
-            fw in h for h in [str(p.get("family") or "").lower(), str(p.get("poolKey") or "").lower()] + [str(m).lower() for m in (p.get("models") or [])]
-        )), None)
+    _norm = lambda s: " ".join(s.split()).lower()
+    _base = lambda s: re.sub(r"\s*\([^)]*\)\s*$", "", _norm(s)).strip()
+    cand_full, cand_base = _norm(cands[0]), _base(cands[0])
+    dict_pools = [p for p in pools if isinstance(p, dict)]
+    matched = next((p for p in dict_pools if cand_full in {_norm(m) for m in (p.get("models") or []) if isinstance(m, str) and m.strip()}), None)
+    if matched is None and cand_base:
+        matched = next((
+            p for p in dict_pools
+            if cand_base in {_base(m) for m in (p.get("models") or []) if isinstance(m, str) and m.strip()}
+            or cand_base in {_norm(p[k]) for k in ("family", "poolKey") if isinstance(p.get(k), str) and p[k].strip()}
+        ), None)
     if matched is None:
         return tier, None, status, []
     def _pct(pk: str, fk: str, fl: str) -> Optional[float]:
@@ -334,19 +355,37 @@ def _build_advice_payload(
     *, stage: str, raw_tier: str, reasons: list[str], warnings: list[str], scan: dict[str, Any],
     hs_hits: list[dict[str, Any]], prefs: dict[str, Any], ext_hits: Optional[list[dict[str, Any]]] = None,
     extra_signals: Optional[dict[str, Any]] = None, verify_downgrade_eligible: Optional[bool] = None,
-    force_dual_verify: bool = False,
+    verify_v2_escalate: bool = False, force_dual_verify: bool = False,
 ) -> dict[str, Any]:
     scan_truncated = bool(scan.get("scan_truncated"))
     total_cands = int(scan.get("total_source_candidates", len(scan["source_files"])))
     locked, ov_src, ov_srcs = _detect_user_locks(prefs)
     eff_tier, q_adj, q_stat, q_warns = _check_quota_waterline(prefs, raw_tier, scan_truncated=scan_truncated)
     meta = dict(TIER_META[eff_tier])
-    rec: dict[str, Any] = {k: meta[k] for k in ("family", "a_effort", "executor_effort", "executor_variant", "b_effort", "b_r1_effort", "b_r2_effort", "review_tier")}
+    rec: dict[str, Any] = {k: meta[k] for k in ("family", "a_effort", "executor_effort", "executor_variant", "b_effort", "b_r1_effort", "b_r2_effort", "b_verify_v1_effort", "review_tier")}
     rec["verify_mode"] = "dual" if (force_dual_verify or meta["family"] == "heavy") else meta["verify_mode"]
     if verify_downgrade_eligible is not None:
-        rec["b_verify_v2_effort"] = "medium" if verify_downgrade_eligible else ("xhigh" if eff_tier == "heavy_heavy" else "high")
-    downgraded = q_adj == "downgraded_heavy_light_to_base_xhigh"
-    r_str = ("、".join(reasons) if reasons else "常规基线") + ("；高危池余量<10%平滑让渡" if downgraded else "") + ("；用户已锁档优先" if locked else "")
+        if meta["family"] == "heavy":
+            rec["b_verify_v2_effort"] = "max" if (verify_v2_escalate and eff_tier in ("heavy_medium", "heavy_heavy")) else meta["b_verify_v1_effort"]
+        elif eff_tier == "base_light":
+            rec["b_verify_v2_effort"] = "medium"
+        else:
+            rec["b_verify_v2_effort"] = "medium" if verify_downgrade_eligible else "high"
+    locked_b_max_labels, protected_b_max = _user_locked_b_max_keys(prefs)
+    if q_stat.get("low_quota") and eff_tier in ("heavy_medium", "heavy_heavy"):
+        clamped_fields = [fld for fld in ("b_effort", "b_r1_effort", "b_r2_effort", "b_verify_v1_effort", "b_verify_v2_effort") if rec.get(fld) == "max" and not (locked and fld in protected_b_max)]
+        for fld in clamped_fields:
+            rec[fld] = "xhigh"
+        if clamped_fields:
+            q_adj = "low_quota_clamped_b_max_to_xhigh"
+            if locked and locked_b_max_labels:
+                q_warns = [f"匹配高危池余量低于 10%，按底线死保当前高危档位与双审不降级；用户显式锁定 {'/'.join(locked_b_max_labels)}=max 仅提示告警不强覆写，其余未锁定的 B 强度 max（{', '.join(clamped_fields)}）已压回 xhigh。"]
+            else:
+                q_warns = [f"匹配高危池余量低于 10%，按底线死保当前高危档位与双审不降级，已将自动推荐中的 B 强度 max（{', '.join(clamped_fields)}）压回 xhigh。"]
+        elif locked and locked_b_max_labels:
+            q_warns = [f"匹配高危池余量低于 10%，按底线死保当前高危档位与双审不降级；用户显式锁定 {'/'.join(locked_b_max_labels)}=max，仅提示告警不强覆写用户锁档。"]
+    downgraded, clamped = (q_adj == "downgraded_heavy_light_to_base_xhigh"), (q_adj == "low_quota_clamped_b_max_to_xhigh")
+    r_str = ("、".join(reasons) if reasons else "常规基线") + ("；高危池余量<10%平滑让渡" if downgraded else "") + ("；高危池余量<10%保高危并将B max压回xhigh" if clamped else "") + ("；用户已锁档优先" if locked else "")
     tier_show = f"{TIER_META[raw_tier]['label']}→{meta['label']}" if downgraded else meta["label"]
     ext_list = list(ext_hits or [])
     trunc_warns = [f"源码候选数（{total_cands}）超过单次内容扫描上限（{MAX_SCAN_FILES}），已截断并禁止静默降级为低风险。"] if scan_truncated else []
@@ -423,6 +462,52 @@ def _classify_round_signals(rr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _find_prev_round_dir(
+    session_dir: pathlib.Path, verify_plan: Optional[dict[str, Any]],
+    *, is_verify_fn: Optional[Any] = None, version_fn: Optional[Any] = None,
+) -> Optional[pathlib.Path]:
+    root = verify_plan["verify_dir_path"].parent if verify_plan is not None else session_dir
+    skip_dir = verify_plan["verify_dir_path"] if verify_plan is not None else None
+    vp_ver = int(verify_plan.get("verify_version") or 1) if verify_plan is not None else 1
+    want_v = (vp_ver - 1) if vp_ver > 1 else None
+    is_v = is_verify_fn or (lambda p, _t: bool(re.fullmatch(r"verify-v([1-9]\d*)", p.name, re.I)))
+    get_v = version_fn or (lambda p, _t: int(m.group(1)) if (m := re.fullmatch(r"verify-v([1-9]\d*)", p.name, re.I)) else None)
+    def _rnd_mt(d: pathlib.Path) -> Optional[int]:
+        try:
+            mts = [f.stat().st_mtime_ns for f in d.iterdir() if f.is_file() and re.fullmatch(r"r\d+-agent-[ab]\.md", f.name, re.I)]
+            return max(mts) if mts else None
+        except OSError:
+            return None
+    def _head8k(p: pathlib.Path) -> str:
+        try:
+            with (p / "00-task.md").open("r", encoding="utf-8-sig", errors="replace") as fh:
+                return fh.read(8192)
+        except OSError:
+            return ""
+    for base_dir in ([root] + ([session_dir] if session_dir != root else [])):
+        try:
+            if not base_dir.is_dir():
+                continue
+            v_cands = [(int(get_v(p, t) or 0), mt, p.name, p) for p in base_dir.iterdir() if p.is_dir() and p != skip_dir and (mt := _rnd_mt(p)) is not None and is_v(p, (t := _head8k(p)))]
+            if v_cands:
+                pool = ([c for c in v_cands if c[0] == want_v] if want_v is not None else []) or v_cands
+                return max(pool, key=lambda c: (c[0], c[1], c[2]))[3]
+            if _rnd_mt(base_dir) is not None:
+                return base_dir
+        except OSError:
+            continue
+    return None
+
+
+def _is_round_status_blocked(st: dict[str, Any]) -> bool:
+    rs = _classify_round_signals(st)
+    if rs["verify_blocked"] or rs["r2_hard_dispute"] or rs["multi_blockers"] or st.get("decision") in ("USER_DECIDE", "CONTINUE_DISPUTE"):
+        return True
+    ban = st.get("b_analysis") if isinstance(st.get("b_analysis"), dict) else {}
+    return bool(any(isinstance(x, dict) and (x.get("verdict") == "BLOCKED" or bool(x.get("p0_ids"))) for x in (ban.get("verify_a"), ban.get("verify_b")))
+                or any(v in ("ADOPT", "USER_DECIDE") for v in (ban.get("verify_dispositions") or {}).values()))
+
+
 def reassess_post_round(
     exchange_dir: pathlib.Path | str, round_result: dict[str, Any], target: Optional[pathlib.Path | str],
     exchange_root: Optional[pathlib.Path | str], prefs_snapshot: Optional[dict[str, Any]] = None,
@@ -477,6 +562,7 @@ def reassess_post_diff(
     diff_complete: bool, exchange_root: Optional[pathlib.Path | str], prefs_snapshot: Optional[dict[str, Any]] = None,
     *, external_minefields_path: Optional[pathlib.Path | str] = None,
     preloaded_texts: Optional[dict[str, str]] = None,
+    prev_round_blocked: bool = False,
     _git_probe: Optional[tuple[str, Optional[pathlib.Path], Optional[str]]] = None,
 ) -> dict[str, Any]:
     """Gate 3 (diff-baseline --preflight): pure read-only post-diff routing advice."""
@@ -498,10 +584,19 @@ def reassess_post_diff(
     if not diff_complete:
         raw_tier = TIER_ORDER[min(len(TIER_ORDER) - 1, max(TIER_RANK[raw_tier] + 1, TIER_RANK["heavy_medium"]))]
         reasons.append("diff_complete=false 强制抬升双盲")
-    v_down = bool(diff_complete and small_u200 and not scan.get("scan_truncated") and TIER_META[raw_tier]["family"] != "heavy")
+    prev_blocked = bool(prev_round_blocked)
+    if prev_blocked:
+        reasons.append("上轮存在阻塞项禁降档")
+    v_down = bool(diff_complete and small_u200 and not prev_blocked and not scan.get("scan_truncated") and TIER_META[raw_tier]["family"] != "heavy")
     return _build_advice_payload(
         stage="post_diff", raw_tier=raw_tier, reasons=reasons, warnings=warns, scan=scan, hs_hits=hs_hits,
         ext_hits=ext_hits, prefs=_load_prefs_readonly(prefs_snapshot),
-        extra_signals={"changed_lines": cl, "diff_complete": bool(diff_complete), "small_diff_under_200": small_u200, "verify_downgrade_eligible": v_down},
-        verify_downgrade_eligible=v_down, force_dual_verify=(not diff_complete),
+        extra_signals={
+            "changed_lines": cl, "diff_complete": bool(diff_complete),
+            "small_diff_under_200": small_u200, "prev_round_blocked": prev_blocked,
+            "verify_downgrade_eligible": v_down,
+        },
+        verify_downgrade_eligible=v_down,
+        verify_v2_escalate=(prev_blocked or not diff_complete),
+        force_dual_verify=(not diff_complete),
     )

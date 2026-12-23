@@ -23,12 +23,16 @@
 
 ---
 
-## 二、阶段 4 改后独立盲验、智能分流硬锁与 `verify-v2` 降级链
+## 二、阶段 4 改后独立盲验、智能分流硬锁、`verify-v2` 降级链与跨通道两层安全降级防线
 
-- **阶段 4 首次盲验（`verify-v1`）与阶段 4 回归收口（`verify-v2`）档位裁决**：
-  - `verify-v1`：无高危风险的小改/文档/单模块/常规提示词或前端调整落 `medium`；跨模块核心业务逻辑用 `high`；涉及安全、凭据、并发锁或复杂架构升 `xhigh`。
-  - `verify-v2`：按裁决顺序：用户显式锁档 > 高危安全/权限保高档 > `diff_complete=false` 禁局部放行 > 纯回归或总 diff `<200` 行（按实际净增删行数统计，严格界定 199/200/201 边界：199 行命中、200/201 行不因行数降档）强制内联脱敏精简 diff 并默认自动降 `medium`；DSH 将外部传入的 `medium` 映射为实际 `high`，须明示请求档与实际生效档。
-- **一键装包与会话隔离**：优先跑 `diff-baseline --preflight --block-user-paths --write-verify-task "<EXCHANGE_DIR>/verify-v{V}"`（`<1s` 原子写 `verify-v{V}/00-task.md`，内含体检单、脱敏白名单、`<200` 行内联 diff 与元数据头；二次脱敏命中强抑 `inline_diff` 标 `suppressed_due_to_sanitize_findings`；`heavy`/`diff_complete=false` 自动覆写 `verify_mode=dual`）。`verify-v1` 与 `verify-v2` 均**省略 `session_id` 强开全新只读会话**，按 2.2 表**必须显式传入 `reasoning_effort`**（严禁省略防回退 `ultra`），`wait_seconds=0` 起跑 / `75` 收卷；`verify-v2` 仅按修复文件行号切片核验（严禁对同一修复点继续构造新的矛盾假样本二次狙击、严禁翻扫已核销模块，纯回归或 `<200` 行默认降 `medium`）。审查端直采体检单与主机单测，**无需重复敲命令核查编码/换行/文件清单与缓存扫描**。
+- **阶段 4 首次盲验（`verify-v1`）与阶段 4 回归收口（`verify-v2`）四梯度档位裁决**（直采脚本 `b_verify_v1_effort` / `b_verify_v2_effort`）：
+  - `verify-v1`：常规轻（无高危风险的小改/文档/单模块/常规提示词或前端调整）落 `medium`；常规中、常规重与高危轻用 `high`；高危中、高危重用 `xhigh`（涉及安全、凭据、并发锁或复杂架构的 `heavy_medium`/`heavy_heavy` 固定起于 `xhigh`，不自动升 `max`）。
+  - `verify-v2`：按裁决顺序：用户显式锁档 > 高危安全/权限保高档 > `diff_complete=false` 禁局部放行 > 纯回归或总 diff `<200` 行（按实际净增删行数统计，严格界定 199/200/201 边界：199 行命中、200/201 行不因行数降档）强制内联脱敏精简 diff 并默认自动降 `medium`（若上轮存在阻塞 `prev_round_blocked=true` 同样禁止常规档降级，维持 `high`）；高危档默认同 `b_verify_v1_effort`（`heavy_light=high`、`heavy_medium`/`heavy_heavy=xhigh`），仅当**派发前**存在上轮阻塞（`prev_round_blocked=true`）或 `diff_complete=false` 且属于 `heavy_medium`/`heavy_heavy` 时才升至 `max`（且严禁触发 `verify-v3`）；已知有效配额池余量 `<10%` 时死保高危双审并将自动推荐中的 `max` 压回 `xhigh`（用户显式锁定 `reviewer_b.r1_effort`/`r2_effort="max"` 仅附提示告警不强覆写，未知/未接入配额池绝不压级）；DSH 将外部传入的 `medium` 映射为实际 `high`，须明示请求档与实际生效档。
+- **跨通道两层安全降级防线（`max` 放行、静态折返与拒参单次重派）**：
+  1. **第 1 层 · 派单前静态折返**：原生支持 `max` 的无头桥接通道（`codexBridge` / `dshHeadlessBridge` 传 `reasoning_effort`，`opencodeHeadlessBridge` 传 `variant`）默认放行 `max`；未确认支持 `max` 的通道（桌面 `opencodeBridge`、外置 `cli`）或已知不支持 `max` 的底层模型，必须在派单前静态折返为 `xhigh`（严禁盲传 `max`）。
+  2. **第 2 层 · 明确拒参单次重派**：仅当通道明确返回「推理强度参数不支持」且确认任务**尚未启动**时，自动降回 `xhigh` 重派 **1 次**；其他参数错误、超时、断连或回执失败等状态未知情形**严禁自动重派**（死守写入/执行状态未知红线）；若降回 `xhigh` 后通道仍报不支持则直接报错暂停，**严禁无限降级**。
+  3. **仅记录双档、严禁回写偏好**：两层降级全程仅在运行摘要与交接记录中明示请求档与实际生效档，**严禁回写用户偏好文件**。
+- **一键装包与会话隔离**：优先跑 `diff-baseline --preflight --block-user-paths --write-verify-task "<EXCHANGE_DIR>/verify-v{V}"`（`<1s` 原子写 `verify-v{V}/00-task.md`，内含体检单、脱敏白名单、`<200` 行内联 diff 与元数据头；二次脱敏命中强抑 `inline_diff` 标 `suppressed_due_to_sanitize_findings`；`heavy`/`diff_complete=false` 自动覆写 `verify_mode=dual`）。`verify-v1` 与 `verify-v2` 均**省略 `session_id` 强开全新只读会话**，按 2.2 表依通道显式传参（`codexBridge` / `dshHeadlessBridge` **必须显式传入 `reasoning_effort`**，`opencodeHeadlessBridge` 传 `variant`，严禁省略防回退 `ultra`），`wait_seconds=0` 起跑 / `75` 收卷；`verify-v2` 仅按修复文件行号切片核验（严禁对同一修复点继续构造新的矛盾假样本二次狙击、严禁翻扫已核销模块，纯回归或 `<200` 行默认降 `medium`）。审查端直采体检单与主机单测，**无需重复敲命令核查编码/换行/文件清单与缓存扫描**。
 - **改后智能分流与脚本硬锁**：设计期 R1 死守 A + B 双盲；改后 `standard`（及 `fast`）默认走主机全量单测 + 体检单 + 单 B 盲验（`verify_mode=single_b`、`fast_single_b_verify`，强拦 `[REVIEW-INCOMPLETE]` 与盲审自证；A 仅在 B 报真阻塞或门禁异常时点读复核，存真实 `r1-agent-a.md` 自动恢复双端裁决）。命中 3 条红线必升 `verify_mode=dual`：① 高危安全/鉴权/凭据/并发锁/资金或数据迁移或 `review_tier=heavy`；② 缺离线单测基线或无单测证据；③ `diff_complete=false`。①（`heavy`）与 ③（`diff_complete=false`，联合任务单与同级/父级 `baseline.json`）受脚本硬锁 `SINGLE_B_VERIFY_DENIED`；`verify-v3+` 触发 `VERIFY_BUDGET_EXHAUSTED`。
 - **放行与合批直写**：首段与结论直写「**无真实可触发阻塞 Bug 即放行**」与「**无真实触发路径不认 P0**」（同 §2.3 第 1 项三类降级入「剩余风险备忘」，禁 `[P0]`/`A-/B-` ID），无真阻塞 **5 行内签过**（首行 `盲审自证` + 前 3 行纯文本 `改后复验通过（0 阻断，XX/100）`），真阻塞每条 **3–4 行**；同 §2.3 保留 E1 实测与合批，软上限 `verify-v1 <=12`（推 `6–10`）/ `verify-v2 <=6`（推 `3–5`）。
 

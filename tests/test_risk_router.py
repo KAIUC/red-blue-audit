@@ -263,7 +263,10 @@ class TestLayer1PrecisionMatrix(_IsolatedRouterTestCase):
         self.assertEqual(advice["tier"], "heavy_heavy")
         self.assertEqual(advice["recommended"]["family"], "heavy")
         self.assertEqual(advice["recommended"]["a_effort"], "XHigh")
-        self.assertEqual(advice["recommended"]["b_effort"], "xhigh")
+        self.assertEqual(advice["recommended"]["b_effort"], "max")
+        self.assertEqual(advice["recommended"]["b_r1_effort"], "max")
+        self.assertEqual(advice["recommended"]["b_r2_effort"], "max")
+        self.assertEqual(advice["recommended"]["b_verify_v1_effort"], "xhigh")
         self.assertGreaterEqual(len(advice["signals"]["matched_categories"]), 2)
 
     def test_init_info_without_whitelist_defaults_base_medium_and_summary(self) -> None:
@@ -564,13 +567,23 @@ class TestLayer3QuotaAndTaxonomyFaultTolerance(_IsolatedRouterTestCase):
                 adv_hm = rr.assess_init_risk(self.proj, ["src/auth_only.py"], self.ex_root, prefs_snapshot=prefs)
                 self.assertEqual(adv_hm["tier"], "heavy_medium")
                 self.assertEqual(adv_hm["recommended"]["family"], "heavy")
-                self.assertEqual(adv_hm["quota_adjustment"], "low_quota_warning_preserved_heavy")
-                self.assertTrue(any("10%" in w for w in adv_hm["warnings"]))
+                self.assertEqual(adv_hm["recommended"]["verify_mode"], "dual")
+                self.assertEqual(adv_hm["recommended"]["b_effort"], "xhigh")
+                self.assertEqual(adv_hm["recommended"]["b_r1_effort"], "xhigh")
+                self.assertEqual(adv_hm["recommended"]["b_r2_effort"], "xhigh")
+                self.assertEqual(adv_hm["recommended"]["b_verify_v1_effort"], "xhigh")
+                self.assertEqual(adv_hm["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+                self.assertTrue(any("10%" in w and "xhigh" in w for w in adv_hm["warnings"]))
 
                 adv_hh = rr.assess_init_risk(self.proj, ["src/multi.py"], self.ex_root, prefs_snapshot=prefs)
                 self.assertEqual(adv_hh["tier"], "heavy_heavy")
                 self.assertEqual(adv_hh["recommended"]["family"], "heavy")
-                self.assertEqual(adv_hh["quota_adjustment"], "low_quota_warning_preserved_heavy")
+                self.assertEqual(adv_hh["recommended"]["verify_mode"], "dual")
+                self.assertEqual(adv_hh["recommended"]["b_effort"], "xhigh")
+                self.assertEqual(adv_hh["recommended"]["b_r1_effort"], "xhigh")
+                self.assertEqual(adv_hh["recommended"]["b_r2_effort"], "xhigh")
+                self.assertEqual(adv_hh["recommended"]["b_verify_v1_effort"], "xhigh")
+                self.assertEqual(adv_hh["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
 
     def test_high_quota_and_invalid_snapshots_skip_silently(self) -> None:
         _write_lf(self.proj / "src" / "regex_only.py", "import re\nPAT = re.compile(r'abc')\n")
@@ -745,6 +758,390 @@ class TestStage1ScanPrioritizationAndTruncation(_IsolatedRouterTestCase):
         self.assertTrue(adv_diff["signals"]["scan_truncated"])
         self.assertFalse(adv_diff["signals"]["verify_downgrade_eligible"])
         self.assertNotEqual(adv_diff["recommended"].get("b_verify_v2_effort"), "medium")
+
+
+class TestFourGradientReviewerBAndLowQuotaClamping(_IsolatedRouterTestCase):
+    """Four-gradient reviewer_b efforts, verify-v1/v2 escalation, and low-quota max clamping."""
+
+    def test_six_tier_four_gradient_matrix_and_verify_v1(self) -> None:
+        _write_lf(self.proj / "tiny" / "a.py", "x = 1\n")
+        _write_lf(self.proj / "mid" / "m.py", "\n".join(f"v{i} = {i}" for i in range(40)) + "\n")
+        _write_lf(self.proj / "mod_a" / "u.py", "def f(x):\n    return x\n")
+        _write_lf(self.proj / "mod_b" / "v.py", "def g(y):\n    return y\n")
+        _write_lf(self.proj / "soft" / "re_only.py", "import re\nP = re.compile(r'a')\n")
+        _write_lf(self.proj / "sec" / "auth.py", "def chk(t):\n    secret_key = 'k'\n    return t == secret_key\n")
+        _write_lf(self.proj / "multi" / "core.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+
+        cases = (
+            ("base_light", ["tiny/a.py"], "medium", "medium", "medium", "medium", "fast", "single_b"),
+            ("base_medium", ["mid/m.py"], "high", "high", "medium", "high", "standard", "single_b"),
+            ("base_heavy", ["mod_a/u.py", "mod_b/v.py"], "high", "high", "xhigh", "high", "standard", "single_b"),
+            ("heavy_light", ["soft/re_only.py"], "xhigh", "xhigh", "xhigh", "high", "heavy", "dual"),
+            ("heavy_medium", ["sec/auth.py"], "xhigh", "xhigh", "max", "xhigh", "heavy", "dual"),
+            ("heavy_heavy", ["multi/core.py"], "max", "max", "max", "xhigh", "heavy", "dual"),
+        )
+        for tier, rels, b_eff, b_r1, b_r2, b_v1, r_tier, v_mode in cases:
+            with self.subTest(tier=tier):
+                adv = rr.assess_init_risk(self.proj, rels, self.ex_root)
+                self.assertEqual(adv["tier"], tier)
+                rec = adv["recommended"]
+                self.assertEqual(rec["b_effort"], b_eff)
+                self.assertEqual(rec["b_r1_effort"], b_r1)
+                self.assertEqual(rec["b_r2_effort"], b_r2)
+                self.assertEqual(rec["b_verify_v1_effort"], b_v1)
+                self.assertEqual(rec["review_tier"], r_tier)
+                self.assertEqual(rec["verify_mode"], v_mode)
+                self.assertNotIn("b_verify_v2_effort", rec)
+
+    def test_post_diff_verify_v1_v2_prev_round_blocked_and_escalation(self) -> None:
+        _write_lf(self.proj / "tiny" / "a.py", "x = 1\n")
+        _write_lf(self.proj / "mid" / "m.py", "\n".join(f"v{i} = {i}" for i in range(40)) + "\n")
+        _write_lf(self.proj / "mod_a" / "u.py", "a = 1\n")
+        _write_lf(self.proj / "mod_b" / "v.py", "b = 2\n")
+        _write_lf(self.proj / "soft" / "re_only.py", "import re\nP = re.compile(r'a')\n")
+        _write_lf(self.proj / "sec" / "auth.py", "def chk(t):\n    secret_key = 'k'\n    return t == secret_key\n")
+        _write_lf(self.proj / "multi" / "core.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+
+        # Regular tiers: <200 complete unblocked -> medium; base_light always stays medium;
+        # base_medium / base_heavy with prev_round_blocked=True forbid downgrade -> high.
+        adv_base_ok = rr.reassess_post_diff(
+            self.proj, ["mod_a/u.py", "mod_b/v.py"], {"stats_complete": True, "changed_lines": 50}, True, self.ex_root,
+        )
+        self.assertEqual(adv_base_ok["tier"], "base_heavy")
+        self.assertTrue(adv_base_ok["signals"]["verify_downgrade_eligible"])
+        self.assertEqual(adv_base_ok["recommended"]["b_verify_v1_effort"], "high")
+        self.assertEqual(adv_base_ok["recommended"]["b_verify_v2_effort"], "medium")
+
+        adv_light_blk = rr.reassess_post_diff(
+            self.proj, ["tiny/a.py"], {"stats_complete": True, "changed_lines": 10}, True, self.ex_root,
+            prev_round_blocked=True,
+        )
+        self.assertEqual(adv_light_blk["tier"], "base_light")
+        self.assertTrue(adv_light_blk["signals"]["prev_round_blocked"])
+        self.assertFalse(adv_light_blk["signals"]["verify_downgrade_eligible"])
+        self.assertEqual(adv_light_blk["recommended"]["b_verify_v1_effort"], "medium")
+        self.assertEqual(adv_light_blk["recommended"]["b_verify_v2_effort"], "medium")
+
+        for exp_tier, rels in (("base_medium", ["mid/m.py"]), ("base_heavy", ["mod_a/u.py", "mod_b/v.py"])):
+            with self.subTest(blocked_regular_tier=exp_tier):
+                adv_reg_blk = rr.reassess_post_diff(
+                    self.proj, rels, {"stats_complete": True, "changed_lines": 10}, True, self.ex_root,
+                    prev_round_blocked=True,
+                )
+                self.assertEqual(adv_reg_blk["tier"], exp_tier)
+                self.assertTrue(adv_reg_blk["signals"]["prev_round_blocked"])
+                self.assertFalse(adv_reg_blk["signals"]["verify_downgrade_eligible"])
+                self.assertEqual(adv_reg_blk["recommended"]["b_verify_v2_effort"], "high")
+
+        # heavy_light: stays high even if prev_round_blocked=True
+        adv_hl_blk = rr.reassess_post_diff(
+            self.proj, ["soft/re_only.py"], {"stats_complete": True, "changed_lines": 10}, True, self.ex_root,
+            prev_round_blocked=True,
+        )
+        self.assertEqual(adv_hl_blk["tier"], "heavy_light")
+        self.assertEqual(adv_hl_blk["recommended"]["b_verify_v1_effort"], "high")
+        self.assertEqual(adv_hl_blk["recommended"]["b_verify_v2_effort"], "high")
+
+        # heavy_medium & heavy_heavy: default xhigh; prev_round_blocked or diff_complete=False escalates to max
+        for tier, rel in (("heavy_medium", "sec/auth.py"), ("heavy_heavy", "multi/core.py")):
+            with self.subTest(tier=tier):
+                adv_def = rr.reassess_post_diff(
+                    self.proj, [rel], {"stats_complete": True, "changed_lines": 15}, True, self.ex_root,
+                )
+                self.assertEqual(adv_def["tier"], tier)
+                self.assertEqual(adv_def["recommended"]["b_verify_v1_effort"], "xhigh")
+                self.assertEqual(adv_def["recommended"]["b_verify_v2_effort"], "xhigh")
+
+                adv_blk = rr.reassess_post_diff(
+                    self.proj, [rel], {"stats_complete": True, "changed_lines": 15}, True, self.ex_root,
+                    prev_round_blocked=True,
+                )
+                self.assertEqual(adv_blk["recommended"]["b_verify_v1_effort"], "xhigh")
+                self.assertEqual(adv_blk["recommended"]["b_verify_v2_effort"], "max")
+
+                adv_inc = rr.reassess_post_diff(
+                    self.proj, [rel], {"stats_complete": True, "changed_lines": 15}, False, self.ex_root,
+                )
+                self.assertEqual(adv_inc["recommended"]["verify_mode"], "dual")
+                self.assertEqual(adv_inc["recommended"]["b_verify_v1_effort"], "xhigh")
+                self.assertEqual(adv_inc["recommended"]["b_verify_v2_effort"], "max")
+
+    def test_low_quota_unknown_pool_and_user_locked_b_max_protection(self) -> None:
+        _write_lf(self.proj / "sec" / "auth.py", "def chk(t):\n    secret_key = 'k'\n    return t == secret_key\n")
+        _write_lf(self.proj / "multi" / "core.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+        self._write_quota_snapshot(pct_5h=5.0, pct_weekly=5.0)
+
+        # 1) Unknown / unmapped quota pool MUST NOT clamp max
+        unknown_prefs = {"reviewer_a": {"heavy_model": "UnknownFamily (High)", "model": "UnknownFast (High)"}}
+        for prefs in ({}, unknown_prefs):
+            adv_unk = rr.assess_init_risk(self.proj, ["multi/core.py"], self.ex_root, prefs_snapshot=prefs)
+            self.assertEqual(adv_unk["tier"], "heavy_heavy")
+            self.assertIsNone(adv_unk["quota_adjustment"])
+            self.assertEqual(adv_unk["recommended"]["b_effort"], "max")
+            self.assertEqual(adv_unk["recommended"]["b_r1_effort"], "max")
+            self.assertEqual(adv_unk["recommended"]["b_r2_effort"], "max")
+
+        # 2) Post-diff escalated verify-v2 max clamps back to xhigh under known low quota while preserving dual heavy
+        adv_pd_low = rr.reassess_post_diff(
+            self.proj, ["multi/core.py"], {"stats_complete": True, "changed_lines": 15}, False, self.ex_root,
+            prefs_snapshot=self._heavy_prefs(),
+        )
+        self.assertEqual(adv_pd_low["tier"], "heavy_heavy")
+        self.assertEqual(adv_pd_low["recommended"]["family"], "heavy")
+        self.assertEqual(adv_pd_low["recommended"]["verify_mode"], "dual")
+        self.assertEqual(adv_pd_low["recommended"]["b_verify_v2_effort"], "xhigh")
+        self.assertEqual(adv_pd_low["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+
+        # 3) User explicitly locking both r1_effort=max and r2_effort=max: warn only, never overwrite
+        locked_both = self._heavy_prefs(reviewer_b={"r1_effort": "max", "r2_effort": "max"})
+        adv_both = rr.assess_init_risk(self.proj, ["multi/core.py"], self.ex_root, prefs_snapshot=locked_both)
+        self.assertTrue(adv_both["locked_by_user"])
+        self.assertEqual(adv_both["recommended"]["b_effort"], "max")
+        self.assertEqual(adv_both["recommended"]["b_r1_effort"], "max")
+        self.assertEqual(adv_both["recommended"]["b_r2_effort"], "max")
+        self.assertEqual(adv_both["quota_adjustment"], "low_quota_warning_preserved_heavy")
+        self.assertTrue(any("不强覆写" in w and "10%" in w for w in adv_both["warnings"]))
+
+        # 4) User locking only r1_effort=max: preserve r1/b_effort=max, clamp unlocked r2 to xhigh
+        locked_r1 = self._heavy_prefs(reviewer_b={"r1_effort": "max"})
+        adv_r1 = rr.assess_init_risk(self.proj, ["multi/core.py"], self.ex_root, prefs_snapshot=locked_r1)
+        self.assertTrue(adv_r1["locked_by_user"])
+        self.assertEqual(adv_r1["recommended"]["b_effort"], "max")
+        self.assertEqual(adv_r1["recommended"]["b_r1_effort"], "max")
+        self.assertEqual(adv_r1["recommended"]["b_r2_effort"], "xhigh")
+        self.assertEqual(adv_r1["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+        self.assertTrue(any("不强覆写" in w and "b_r2_effort" in w for w in adv_r1["warnings"]))
+
+        # 5) User locking only reviewer_a.effort (NOT reviewer_b max): still clamps B max to xhigh
+        locked_a_only = self._heavy_prefs()
+        locked_a_only["reviewer_a"]["effort"] = "high"
+        adv_a_only = rr.assess_init_risk(self.proj, ["sec/auth.py"], self.ex_root, prefs_snapshot=locked_a_only)
+        self.assertTrue(adv_a_only["locked_by_user"])
+        self.assertEqual(adv_a_only["recommended"]["b_r2_effort"], "xhigh")
+        self.assertEqual(adv_a_only["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+
+    def test_unknown_model_substring_does_not_match_low_quota_pool(self) -> None:
+        _write_lf(self.proj / "multi" / "core.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+        _write_json(
+            self.quota_path,
+            {
+                "quotas": {
+                    "meta": {"isStale": False, "refreshFailed": False, "fetchedAtMs": int(time.time() * 1000) - 1000},
+                    "pools": [
+                        {
+                            "family": "SuperNova",
+                            "poolKey": "supernova_pool",
+                            "models": ["SuperNova (High)", "SuperNova (XHigh)"],
+                            "has5h": True,
+                            "remainingPct": 5.0,
+                            "hasWeekly": True,
+                            "weeklyRemainingPct": 5.0,
+                        },
+                    ],
+                }
+            },
+        )
+        for bad_model in ("Nova", "Nova (High)", "SuperNova Pro (High)"):
+            with self.subTest(model=bad_model):
+                adv = rr.assess_init_risk(
+                    self.proj, ["multi/core.py"], self.ex_root,
+                    prefs_snapshot={"reviewer_a": {"heavy_model": bad_model}},
+                )
+                self.assertEqual(adv["tier"], "heavy_heavy")
+                self.assertFalse(adv["quota_status"]["low_quota"])
+                self.assertIsNone(adv["quota_adjustment"])
+                self.assertEqual(adv["recommended"]["b_effort"], "max")
+                self.assertEqual(adv["recommended"]["b_r1_effort"], "max")
+                self.assertEqual(adv["recommended"]["b_r2_effort"], "max")
+
+        for exact_model in ("SuperNova (High)", "SuperNova", "supernova_pool"):
+            with self.subTest(exact_model=exact_model):
+                adv_hit = rr.assess_init_risk(
+                    self.proj, ["multi/core.py"], self.ex_root,
+                    prefs_snapshot={"reviewer_a": {"heavy_model": exact_model}},
+                )
+                self.assertTrue(adv_hit["quota_status"]["low_quota"])
+                self.assertEqual(adv_hit["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+                self.assertEqual(adv_hit["recommended"]["b_effort"], "xhigh")
+
+    def test_whitespace_padded_max_cannot_bypass_low_quota_clamping(self) -> None:
+        _write_lf(self.proj / "multi" / "core.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+        self._write_quota_snapshot(pct_5h=5.0, pct_weekly=5.0)
+        padded_prefs = self._heavy_prefs(reviewer_b={"r1_effort": "max ", "r2_effort": " max"})
+        adv = rr.assess_init_risk(self.proj, ["multi/core.py"], self.ex_root, prefs_snapshot=padded_prefs)
+        self.assertEqual(adv["tier"], "heavy_heavy")
+        self.assertEqual(adv["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+        self.assertEqual(adv["recommended"]["b_effort"], "xhigh")
+        self.assertEqual(adv["recommended"]["b_r1_effort"], "xhigh")
+        self.assertEqual(adv["recommended"]["b_r2_effort"], "xhigh")
+
+    def test_cli_preflight_write_verify_task_escalates_dual_and_passes_prev_round_blocked(self) -> None:
+        # 1) Blocker regression: standard tier + 15-line auth change + 5% low quota ->
+        #    reassess_post_diff runs BEFORE verify_pack so generated 00-task.md is dual/heavy (not single_b).
+        _write_lf(self.proj / "src" / "app.py", "def ok():\n    return 1\n")
+        sess_auth = self.ex_root / "sess-auth-escalate"
+        _write_json(self.fake_prefs, self._heavy_prefs())
+        self._write_quota_snapshot(pct_5h=5.0, pct_weekly=5.0)
+        rc_i, _, err_i = _run_main([
+            "init-info", "--target", str(self.proj), "--project", "demo", "--task", "std-to-dual",
+            "--write-dir", str(sess_auth),
+        ])
+        self.assertEqual(rc_i, 0, err_i)
+        _write_lf(sess_auth / "00-task.md", "protocol=v2\nreview_tier=standard\n")
+        auth_lines = ["def verify_token(tok: str) -> bool:"] + [f"    step_{i} = {i}" for i in range(12)] + [
+            "    secret_key = 'k'",
+            "    return tok == secret_key",
+        ]
+        _write_lf(self.proj / "src" / "auth_gate.py", "\n".join(auth_lines) + "\n")
+        ver1 = sess_auth / "verify-v1"
+        rc_d, out_d, err_d = _run_main([
+            "diff-baseline", str(self.proj), str(sess_auth / "baseline.json"),
+            "--preflight", "--block-user-paths", "--write-verify-task", str(ver1),
+        ])
+        self.assertEqual(rc_d, 1, err_d + out_d)
+        data = json.loads(out_d)
+        adv = data["verify_routing_advice"]
+        vt = data["verify_task"]
+        self.assertEqual(adv["tier"], "heavy_medium")
+        self.assertEqual(adv["recommended"]["verify_mode"], "dual")
+        self.assertEqual(adv["quota_adjustment"], "low_quota_clamped_b_max_to_xhigh")
+        self.assertTrue(vt["written"])
+        self.assertEqual(vt["review_tier"], "heavy")
+        self.assertEqual(vt["effective_verify_mode"], "dual")
+        self.assertEqual(vt["b_verify_v1_effort"], "xhigh")
+        self.assertEqual(vt["b_verify_v2_effort"], "xhigh")
+        task_txt = (ver1 / "00-task.md").read_text(encoding="utf-8")
+        self.assertIn("review_tier=heavy", task_txt)
+        self.assertIn("verify_mode=dual", task_txt)
+
+        # 2) Major regression: heavy_heavy + prior verify-v1 blocked -> preflight passes prev_round_blocked=True -> b_verify_v2_effort=max
+        self._write_quota_snapshot(pct_5h=80.0, pct_weekly=80.0)
+        proj_hh = self.tmp / "proj_hh"
+        proj_hh.mkdir(parents=True, exist_ok=True)
+        _write_lf(proj_hh / "core" / "gate.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+        sess_hh = self.ex_root / "sess-hh-blocked"
+        rc_i2, _, err_i2 = _run_main([
+            "init-info", "--target", str(proj_hh), "--project", "demo", "--task", "hh-blk",
+            "--write-dir", str(sess_hh),
+        ])
+        self.assertEqual(rc_i2, 0, err_i2)
+        _write_lf(sess_hh / "00-task.md", "protocol=v2\nreview_tier=heavy\n")
+        _write_lf(proj_hh / "core" / "gate.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k2'\nos.replace('a', 'b')\n")
+
+        # 2a) Clean verify-v1 pass -> prev_round_blocked=False -> stays xhigh (no false positive)
+        v1_clean = sess_hh / "verify-v1"
+        _write_lf(v1_clean / "00-task.md", "protocol=v2\n阶段：verify-v1\nreview_tier=heavy\nverify_mode=dual\n")
+        _write_lf(v1_clean / "r1-agent-a.md", "改后复验通过（0 阻断，96/100）\n")
+        _write_lf(v1_clean / "r1-agent-b.md", "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n")
+        rc_ok, out_ok, err_ok = _run_main([
+            "diff-baseline", str(proj_hh), str(sess_hh / "baseline.json"), "--preflight",
+        ])
+        self.assertEqual(rc_ok, 1, err_ok + out_ok)
+        d_ok = json.loads(out_ok)
+        self.assertFalse(d_ok["verify_routing_advice"]["signals"]["prev_round_blocked"])
+        self.assertEqual(d_ok["verify_routing_advice"]["recommended"]["b_verify_v2_effort"], "xhigh")
+
+        # 2b) Blocked verify-v1 -> preflight passes prev_round_blocked=True -> b_verify_v2_effort=max
+        _write_lf(v1_clean / "r1-agent-b.md", "盲审自证：未读取对端目录。\n- [P0] B-01 鉴权并发绕过阻断发布\n")
+        v2_dir = sess_hh / "verify-v2"
+        rc_blk, out_blk, err_blk = _run_main([
+            "diff-baseline", str(proj_hh), str(sess_hh / "baseline.json"),
+            "--preflight", "--block-user-paths", "--write-verify-task", str(v2_dir),
+        ])
+        self.assertEqual(rc_blk, 1, err_blk + out_blk)
+        d_blk = json.loads(out_blk)
+        self.assertEqual(d_blk["verify_routing_advice"]["tier"], "heavy_heavy")
+        self.assertTrue(d_blk["verify_routing_advice"]["signals"]["prev_round_blocked"])
+        self.assertEqual(d_blk["verify_routing_advice"]["recommended"]["b_verify_v2_effort"], "max")
+        self.assertEqual(d_blk["verify_task"]["effective_verify_mode"], "dual")
+        self.assertEqual(d_blk["verify_task"]["b_verify_v2_effort"], "max")
+
+    def test_cli_preflight_detects_custom_verify_dir_blocked_and_clean(self) -> None:
+        self._write_quota_snapshot(pct_5h=80.0, pct_weekly=80.0)
+        # (A) heavy_heavy with custom-named verify dir: blocked -> max, clean -> xhigh
+        proj_hh = self.tmp / "proj_custom_hh"
+        proj_hh.mkdir(parents=True, exist_ok=True)
+        _write_lf(proj_hh / "core" / "gate.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k'\nos.replace('a', 'b')\n")
+        sess_hh = self.ex_root / "sess-custom-hh"
+        rc_i, _, err_i = _run_main([
+            "init-info", "--target", str(proj_hh), "--project", "demo", "--task", "custom-hh",
+            "--write-dir", str(sess_hh),
+        ])
+        self.assertEqual(rc_i, 0, err_i)
+        _write_lf(sess_hh / "00-task.md", "protocol=v2\nreview_tier=heavy\n")
+        _write_lf(proj_hh / "core" / "gate.py", "import os, threading\nmu = threading.Lock()\nsecret_key = 'k2'\nos.replace('a', 'b')\n")
+
+        custom_v1 = sess_hh / "custom-recheck-v1"
+        _write_lf(custom_v1 / "00-task.md", "protocol=v2\n阶段：verify-v1\nreview_tier=heavy\nverify_mode=dual\n")
+        _write_lf(custom_v1 / "r1-agent-a.md", "改后复验通过（0 阻断，95/100）\n")
+        _write_lf(custom_v1 / "r1-agent-b.md", "盲审自证：未读取对端目录。\n- [P0] B-01 自定义复验目录检出并发阻塞\n")
+        rc_hb, out_hb, err_hb = _run_main([
+            "diff-baseline", str(proj_hh), str(sess_hh / "baseline.json"), "--preflight",
+        ])
+        self.assertEqual(rc_hb, 1, err_hb + out_hb)
+        d_hb = json.loads(out_hb)
+        self.assertEqual(d_hb["verify_routing_advice"]["tier"], "heavy_heavy")
+        self.assertTrue(d_hb["verify_routing_advice"]["signals"]["prev_round_blocked"])
+        self.assertEqual(d_hb["verify_routing_advice"]["recommended"]["b_verify_v2_effort"], "max")
+
+        _write_lf(custom_v1 / "r1-agent-b.md", "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n")
+        rc_hc, out_hc, err_hc = _run_main([
+            "diff-baseline", str(proj_hh), str(sess_hh / "baseline.json"), "--preflight",
+        ])
+        self.assertEqual(rc_hc, 1, err_hc + out_hc)
+        d_hc = json.loads(out_hc)
+        self.assertFalse(d_hc["verify_routing_advice"]["signals"]["prev_round_blocked"])
+        self.assertEqual(d_hc["verify_routing_advice"]["recommended"]["b_verify_v2_effort"], "xhigh")
+
+        # (B) base_medium (<200 lines in git repo) with custom-named verify dir:
+        #     blocked -> high (no downgrade), clean -> medium
+        import subprocess
+        proj_bm = self.tmp / "proj_custom_bm"
+        proj_bm.mkdir(parents=True, exist_ok=True)
+        _write_lf(proj_bm / "pkg" / "worker.py", "\n".join(f"v{i} = {i}" for i in range(40)) + "\n")
+        for git_cmd in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "t@example.invalid"],
+            ["git", "config", "user.name", "Tester"],
+            ["git", "add", "."],
+            ["git", "commit", "-q", "-m", "init"],
+        ):
+            subprocess.run(git_cmd, cwd=proj_bm, check=True, capture_output=True)
+        sess_bm = self.ex_root / "sess-custom-bm"
+        rc_i2, _, err_i2 = _run_main([
+            "init-info", "--target", str(proj_bm), "--project", "demo", "--task", "custom-bm",
+            "--write-dir", str(sess_bm),
+        ])
+        self.assertEqual(rc_i2, 0, err_i2)
+        _write_lf(sess_bm / "00-task.md", "protocol=v2\nreview_tier=standard\n")
+        _write_lf(proj_bm / "pkg" / "worker.py", "\n".join(f"v{i} = {i + 1}" for i in range(40)) + "\n")
+
+        custom_bm = sess_bm / "auth-recheck"
+        _write_lf(custom_bm / "00-task.md", "protocol=v2\n阶段：verify-v1\nreview_tier=standard\nverify_mode=dual\n")
+        _write_lf(custom_bm / "r1-agent-a.md", "改后复验通过（0 阻断，95/100）\n")
+        _write_lf(custom_bm / "r1-agent-b.md", "盲审自证：未读取对端目录。\n- [P0] B-01 自定义目录常规中阻塞\n")
+        rc_bb, out_bb, err_bb = _run_main([
+            "diff-baseline", str(proj_bm), str(sess_bm / "baseline.json"), "--preflight",
+        ])
+        self.assertEqual(rc_bb, 1, err_bb + out_bb)
+        d_bb = json.loads(out_bb)
+        self.assertEqual(d_bb["verify_routing_advice"]["tier"], "base_medium")
+        self.assertTrue(d_bb["verify_routing_advice"]["signals"]["small_diff_under_200"])
+        self.assertTrue(d_bb["verify_routing_advice"]["signals"]["prev_round_blocked"])
+        self.assertFalse(d_bb["verify_routing_advice"]["signals"]["verify_downgrade_eligible"])
+        self.assertEqual(d_bb["verify_routing_advice"]["recommended"]["b_verify_v2_effort"], "high")
+
+        _write_lf(custom_bm / "r1-agent-b.md", "盲审自证：未读取对端目录。\n改后复验通过（0 阻断，96/100）\n")
+        rc_bc, out_bc, err_bc = _run_main([
+            "diff-baseline", str(proj_bm), str(sess_bm / "baseline.json"), "--preflight",
+        ])
+        self.assertEqual(rc_bc, 1, err_bc + out_bc)
+        d_bc = json.loads(out_bc)
+        self.assertEqual(d_bc["verify_routing_advice"]["tier"], "base_medium")
+        self.assertTrue(d_bc["verify_routing_advice"]["signals"]["small_diff_under_200"])
+        self.assertFalse(d_bc["verify_routing_advice"]["signals"]["prev_round_blocked"])
+        self.assertTrue(d_bc["verify_routing_advice"]["signals"]["verify_downgrade_eligible"])
+        self.assertEqual(d_bc["verify_routing_advice"]["recommended"]["b_verify_v2_effort"], "medium")
 
 
 if __name__ == "__main__":

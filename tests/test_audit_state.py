@@ -1499,6 +1499,57 @@ class TestPrefsReviewTierAndExecutorVariant(unittest.TestCase):
                         self.assertEqual(rc_bad, 2)
                         self.assertIn("effort", err_bad)
 
+    def test_reviewer_b_max_effort_allowed_and_isolated_from_a_and_executor(self) -> None:
+        from _audit_state import prefs as prefs_mod
+        with tempfile.TemporaryDirectory() as td:
+            prefs = self._prefs(pathlib.Path(td))
+            with mock.patch.object(st, "USER_PREFS_PATH", prefs):
+                for key in ("reviewer_b.r1_effort", "reviewer_b.r2_effort"):
+                    rc_ok, out_ok, err_ok = _run_main(["prefs", "set", key, "max"])
+                    self.assertEqual(rc_ok, 0, out_ok + err_ok)
+
+                rc_show, out_show, err_show = _run_main(["prefs", "show"])
+                self.assertEqual(rc_show, 0, err_show)
+                shown = json.loads(out_show)
+                self.assertEqual(shown["effective"]["reviewer_b"]["r1_effort"], "max")
+                self.assertEqual(shown["effective"]["reviewer_b"]["r1_effort_source"], "user-pref:reviewer_b.r1_effort")
+                self.assertEqual(shown["effective"]["reviewer_b"]["r2_effort"], "max")
+                self.assertEqual(shown["effective"]["reviewer_b"]["r2_effort_source"], "user-pref:reviewer_b.r2_effort")
+
+                snap = prefs_mod._resolve_effective_prefs_snapshot()
+                self.assertEqual(snap["reviewer_b_r1_effort"], "max")
+                self.assertEqual(snap["reviewer_b_r1_effort_source"], "user-pref:reviewer_b.r1_effort")
+                self.assertEqual(snap["reviewer_b_r2_effort"], "max")
+                self.assertEqual(snap["reviewer_b_r2_effort_source"], "user-pref:reviewer_b.r2_effort")
+                menu_md, _meta = prefs_mod._build_startup_menu()
+                self.assertIn("锁定 max", menu_md)
+
+                # Isolation: reviewer_a.effort and executor.variant MUST strictly reject "max"
+                for bad_key, token in (("reviewer_a.effort", "effort"), ("executor.variant", "executor.variant")):
+                    with self.subTest(bad_key=bad_key):
+                        rc_rej, _out_rej, err_rej = _run_main(["prefs", "set", bad_key, "max"])
+                        self.assertEqual(rc_rej, 2)
+                        self.assertIn(token, err_rej)
+
+                # Even if manually injected into prefs JSON, show/snapshot reject "max" for A and executor
+                raw = json.loads(prefs.read_text(encoding="utf-8"))
+                raw["reviewer_a"] = {"effort": "max"}
+                raw["executor"] = {"variant": "max"}
+                _write_lf(prefs, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+                rc_s2, out_s2, _err_s2 = _run_main(["prefs", "show"])
+                self.assertEqual(rc_s2, 0)
+                s2 = json.loads(out_s2)
+                self.assertEqual(s2["effective"]["reviewer_a"]["effort"], "")
+                self.assertEqual(s2["effective"]["reviewer_a"]["effort_source"], "default")
+                self.assertEqual(s2["effective"]["executor"]["variant"], "")
+                self.assertEqual(s2["effective"]["executor"]["variant_source"], "default")
+                self.assertEqual(s2["effective"]["reviewer_b"]["r1_effort"], "max")
+                self.assertEqual(s2["effective"]["reviewer_b"]["r2_effort"], "max")
+                snap2 = prefs_mod._resolve_effective_prefs_snapshot()
+                self.assertEqual(snap2["executor_variant"], "")
+                self.assertEqual(snap2["reviewer_b_r1_effort"], "max")
+                self.assertEqual(snap2["reviewer_b_r2_effort"], "max")
+
 
 class TestReviewTierFastAndVerifyBudget(unittest.TestCase):
     def test_fast_design_skips_r1_when_final_plan_nonempty_and_no_r1(self) -> None:

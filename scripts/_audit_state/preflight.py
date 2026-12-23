@@ -555,34 +555,15 @@ def _build_diff_preflight(
             candidate = collected[:16000]
             inline_block_user_paths = bool(args.block_user_paths or force_block_user_paths)
             mem_findings = gate._scan_text_lines(
-                candidate,
-                "inline_diff",
-                allow_private_ip=bool(args.allow_private_ip),
-                block_user_paths=inline_block_user_paths,
+                candidate, "inline_diff", allow_private_ip=bool(args.allow_private_ip), block_user_paths=inline_block_user_paths,
             )
             if not mem_findings:
-                # Unified diff prefixes add/del lines with '+'/'-', which would
-                # hide 'key=value' anchors from the line scanner; scan a marker
-                # stripped view as well so deleted/added secrets are caught.
-                unprefixed = []
-                for ln in candidate.split("\n"):
-                    if ln.startswith(("+++", "---")):
-                        unprefixed.append(ln)
-                    elif ln.startswith(("+", "-")):
-                        unprefixed.append(ln[1:])
-                    else:
-                        unprefixed.append(ln)
+                # Strip +/- unified diff markers so deleted/added secrets are caught too.
+                unprefixed = [ln if ln.startswith(("+++", "---")) else (ln[1:] if ln.startswith(("+", "-")) else ln) for ln in candidate.split("\n")]
                 mem_findings = gate._scan_text_lines(
-                    "\n".join(unprefixed),
-                    "inline_diff",
-                    allow_private_ip=bool(args.allow_private_ip),
-                    block_user_paths=inline_block_user_paths,
+                    "\n".join(unprefixed), "inline_diff", allow_private_ip=bool(args.allow_private_ip), block_user_paths=inline_block_user_paths,
                 )
-            if mem_findings:
-                inline_diff = None
-                inline_omitted_reason = "suppressed_due_to_sanitize_findings"
-            else:
-                inline_diff = candidate
+            inline_diff, inline_omitted_reason = (None, "suppressed_due_to_sanitize_findings") if mem_findings else (candidate, None)
 
     complete = bool(
         diff_complete and stats_complete and pycache["scan_complete"]
@@ -596,6 +577,17 @@ def _build_diff_preflight(
         "complete": complete,
         "ok": bool(complete and encoding["ok"] and pycache["ok"] and sanitize["ok"]),
     }
+
+
+def _detect_prev_round_blocked(session_dir: pathlib.Path, verify_plan: Optional[dict[str, Any]]) -> bool:
+    """Read-only check whether the latest prior round in the session ended blocked."""
+    from _audit_state.risk_router import _find_prev_round_dir, _is_round_status_blocked
+    from _audit_state.round_parse import _extract_verify_version, _is_verify_exchange_dir
+    cand = _find_prev_round_dir(session_dir, verify_plan, is_verify_fn=_is_verify_exchange_dir, version_fn=_extract_verify_version)
+    if cand is None:
+        return False
+    from _audit_state.round_status import inspect_exchange_status
+    return _is_round_status_blocked(inspect_exchange_status(cand))
 
 
 def cmd_diff_baseline(args: argparse.Namespace) -> int:
@@ -674,33 +666,39 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
         incomplete_reasons.extend(baseline_incomplete_reasons(data, label=label))
 
     run_preflight = bool(args.preflight or verify_plan is not None)
+    saved_session_dir = args.saved.resolve().parent
+    prev_blocked = _detect_prev_round_blocked(saved_session_dir, verify_plan) if run_preflight else False
     if incomplete_reasons:
         payload: dict[str, Any] = {
             "drifted": None, "drifts": [], "changed_files": [],
             "diff_complete": False, "incomplete": incomplete_reasons,
         }
+        advice_inc: Optional[dict[str, Any]] = None
         if run_preflight:
             payload["preflight"] = _build_diff_preflight(args, saved, current, resolved_target, [], False)
+            from _audit_state.risk_router import reassess_post_diff
+            advice_inc = reassess_post_diff(
+                resolved_target, [], payload.get("preflight"), False, saved_session_dir.parent, prev_round_blocked=prev_blocked,
+            )
+            payload["verify_routing_advice"] = advice_inc
         if verify_plan is not None:
+            rec_inc = (advice_inc or {}).get("recommended") if isinstance(advice_inc, dict) else {}
+            eff_tier_inc = "heavy" if (isinstance(rec_inc, dict) and (rec_inc.get("review_tier") == "heavy" or rec_inc.get("verify_mode") == "dual")) else verify_plan["review_tier"]
             req_mode = verify_plan["requested_verify_mode"]
-            override_reasons: list[str] = []
-            if req_mode == "single_b":
-                if verify_plan["review_tier"] == "heavy":
-                    override_reasons.append("SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification")
-                override_reasons.append("SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification")
+            override_reasons = (
+                (["SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification"] if eff_tier_inc == "heavy" else [])
+                + ["SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification"]
+            ) if req_mode == "single_b" else []
             payload["verify_task"] = {
                 "written": False, "path": str(verify_plan["task_file_path"]),
-                "verify_version": verify_plan["verify_version"], "review_tier": verify_plan["review_tier"],
+                "verify_version": verify_plan["verify_version"], "review_tier": eff_tier_inc,
                 "requested_verify_mode": req_mode, "effective_verify_mode": "dual",
                 "verify_mode_overridden": bool(override_reasons), "override_reasons": override_reasons,
                 "diff_complete": False, "inline_diff_included": False,
                 "inline_diff_omitted_reason": "incomplete_baseline", "changed_files_count": 0,
+                "b_verify_v1_effort": rec_inc.get("b_verify_v1_effort") if isinstance(rec_inc, dict) else None,
+                "b_verify_v2_effort": rec_inc.get("b_verify_v2_effort") if isinstance(rec_inc, dict) else None,
             }
-        if run_preflight:
-            from _audit_state.risk_router import reassess_post_diff
-            payload["verify_routing_advice"] = reassess_post_diff(
-                resolved_target, [], payload.get("preflight"), False, args.saved.resolve().parent.parent
-            )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 2
     drifts = diff_baselines(saved, current)
@@ -711,6 +709,7 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
     }
     preflight_data: Optional[dict[str, Any]] = None
     preloaded_texts: dict[str, str] = {}
+    advice: Optional[dict[str, Any]] = None
     if run_preflight:
         preflight_data = _build_diff_preflight(
             args, saved, current, resolved_target, changed_files, diff_complete,
@@ -718,7 +717,18 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
             preloaded_texts_out=preloaded_texts, prefetched_diff_raw=prefetched_diff_raw,
         )
         payload["preflight"] = preflight_data
+        from _audit_state.risk_router import reassess_post_diff
+        c_root = current.get("git_root")
+        cur_git_probe = ("git", pathlib.Path(c_root), None) if (current.get("mode") == "git" and isinstance(c_root, str) and c_root) else ("non-git", None, None)
+        advice = reassess_post_diff(
+            resolved_target, changed_files, preflight_data, diff_complete, saved_session_dir.parent,
+            preloaded_texts=preloaded_texts, prev_round_blocked=prev_blocked, _git_probe=cur_git_probe,
+        )
+        payload["verify_routing_advice"] = advice
     if verify_plan is not None and preflight_data is not None:
+        rec = (advice or {}).get("recommended") if isinstance(advice, dict) else None
+        if isinstance(rec, dict) and (rec.get("review_tier") == "heavy" or rec.get("verify_mode") == "dual"):
+            verify_plan["review_tier"] = "heavy"
         vt_info, vt_err = _assemble_and_write_verify_task(
             args=args, plan=verify_plan, drifted=bool(drifts),
             changed_files=changed_files, diff_complete=diff_complete, preflight=preflight_data,
@@ -726,15 +736,9 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
         if vt_err is not None or vt_info is None:
             print(f"[ERROR] {vt_err}", file=sys.stderr)
             return 2
+        if isinstance(rec, dict):
+            vt_info["b_verify_v1_effort"] = rec.get("b_verify_v1_effort")
+            vt_info["b_verify_v2_effort"] = rec.get("b_verify_v2_effort")
         payload["verify_task"] = vt_info
-    if run_preflight:
-        from _audit_state.risk_router import reassess_post_diff
-        ex_root = args.saved.resolve().parent.parent
-        c_root = current.get("git_root")
-        cur_git_probe = ("git", pathlib.Path(c_root), None) if (current.get("mode") == "git" and isinstance(c_root, str) and c_root) else ("non-git", None, None)
-        payload["verify_routing_advice"] = reassess_post_diff(
-            resolved_target, changed_files, preflight_data, diff_complete, ex_root,
-            preloaded_texts=preloaded_texts, _git_probe=cur_git_probe,
-        )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 1 if drifts else 0

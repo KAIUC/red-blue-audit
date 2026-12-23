@@ -17,17 +17,17 @@
 - **只读 B**：`codexBridge` 首派免单独 2 秒探活直跑；其余只读桥（`dshHeadlessBridge` `read-only`、`opencodeHeadlessBridge`/`opencodeBridge` `agent="plan"` 必传 `directory`）切换前 2 秒探活。**「只审不改」且 B 在线跳写码探测。**
 - **写码端**：9 项全开放、无头优先、受控备胎（含 `self_subagent`），详规见 [`channel-mcp-execution.md`](./channel-mcp-execution.md) 第一节。
 - **防呆与后台子代理 Agent A 兼顾主窗协议（`reviewer_a.tool="subagent"`）**：外派 A 须硬只读锁、同源提醒且阶段 4 强开新会话；① **前情客观透传**（3–6 条写 `00-task.md`）；② 双族 6 档用标准高档只读模型 `reviewer_a.model`/`heavy_model` 自动 2×3 映射，不可用回退同族或 `Model="inherit"`（详表见 `channel-mcp-execution.md`）；③ **带证交卷免重读**（精确位置+3–8 行摘录）；④ **A/B 对称瘦身**。
-- **自动升降与热路径**：`reviewer_b.r1_effort`/`r2_effort` 留空按 2.2 **随任务轻重自动升降**（无高危风险的小改/文档/单模块/常规提示词或前端调整→`medium`、跨模块核心业务逻辑→`high`、安全/凭据/并发锁/复杂架构或二轮分歧→`xhigh`），调 `codex_dispatch` **必须显式传入 `reasoning_effort`**（严禁省略防回退 `ultra`）。直出 `startup_menu`（`--whitelist-files` 仅客观元数据导航，严禁预裁切源码正文替代独立取证），三关直采 `routing_advice`/`stage_routing_advice`/`verify_routing_advice` 及 `summary_line`；高危池 `<10%` 仅 `heavy_light` 让渡，扫描截断严禁降档。
+- **自动升降与热路径**：`reviewer_b.r1_effort`/`r2_effort` 留空按 2.2 四梯度（`medium`/`high`/`xhigh`/`max`）**随任务轻重自动升降**（无高危风险的小改/文档/单模块/常规提示词或前端调整→`medium`、跨模块核心业务逻辑→`high`、安全/凭据/并发锁/复杂架构或高危二轮/重→`xhigh`/`max`），**必须显式传入 `reasoning_effort`**（`opencodeHeadlessBridge` 传 `variant`，禁省防回退 `ultra`）。直出 `startup_menu`（`--whitelist-files` 仅客观元数据导航，严禁预裁切源码正文替代独立取证），三关直采 `routing_advice`/`stage_routing_advice`/`verify_routing_advice` 及 `summary_line`；已知池 `<10%` 仅 `heavy_light` 让渡、高危中/重死保双审且自动 `max` 压回 `xhigh`（截断禁降）。
 
 ### 2.2 分层推理强度锁定（严禁改本机全局配置）
 
-> 每次 `codex_dispatch` **必须显式传入 `reasoning_effort`**，严禁省略防回退 `ultra`；写码端 `executor.variant` 映射见 [`channel-mcp-execution.md`](./channel-mcp-execution.md) 第一节。
+> `codexBridge`/`dshHeadlessBridge` **必须显式传入 `reasoning_effort`**，`opencodeHeadlessBridge` 传 `variant`（禁省防回退 `ultra`）；跨通道两层安全降级与 `executor.variant` 见 [`channel-mcp-execution.md`](./channel-mcp-execution.md)。
 
-| 阶段 / 烈度 | Codex `reasoning_effort` |
+| 阶段 / 烈度 | Agent B 四梯度（`reasoning_effort` / `variant`） |
 | :--- | :--- |
-| R1 / `verify-v1` | 无高危风险的小改/文档/单模块/常规提示词或前端调整→`medium`；跨模块核心业务逻辑→`high`；安全/凭据/并发锁/复杂架构→`xhigh` |
-| R2+ 收敛 | 高危/二轮分歧→`xhigh`；跨模块中危→`high`；无高危常规/少量签收→`medium` |
-| `verify-v2` | 用户锁档 > 高危保高档 > `diff_complete=false` 禁放行 > 纯回归或 `<200` 行默认 `medium`（见 `channel-mcp-execution.md` 第二节） |
+| R1 | 无高危风险的小改/文档/单模块/常规提示词或前端调整→`medium`；跨模块核心业务逻辑→`high`；安全/凭据/并发锁/复杂架构→`xhigh`（高危重→`max`） |
+| R2+ 收敛 | 常规轻/中→`medium`（分歧抬 `high`）；常规重/高危轻→`xhigh`；高危中/重→`max` |
+| `verify-v1`/`v2` | 直采 `b_verify_v1_effort`/`b_verify_v2_effort`（轻 `medium`、常规中/重与高危轻 `high`、高危中/重 `xhigh`；`verify-v2` 常规 `<200` 降 `medium`，高危中/重遇阻塞或 `diff_complete=false` 升 `max`） |
 
 ### 2.3 全程无人值守 MCP 派单速查（阶段流程以 `SKILL.md` 为权威）
 
@@ -37,7 +37,7 @@
 2. **写码端派单（无头优先，仅非「只审不改」）**：
    - 仅派 2.1 `WORKSPACE`（禁 2.2 `PUBLISH`），单根绑定禁 `add_dirs`、独占 `reply_file`、切备胎 2 秒探活、写入未知禁重派、未清 `pending_publish` 禁发 `✅✅✅已完成修改✅✅✅`。详规见 [`channel-mcp-execution.md`](./channel-mcp-execution.md) 第一节。
 3. **阶段 4 改后独立盲验**：
-   - `diff-baseline --preflight --block-user-paths --write-verify-task "<EXCHANGE_DIR>/verify-v{V}"`；`verify-v1`/`verify-v2` 均省 `session_id` 强开新只读会话且**必须显式传入 `reasoning_effort`**；常规单 B（`verify_mode=single_b`），`review_tier=heavy`/缺离线单测基线/`diff_complete=false` 硬锁 `verify_mode=dual`（`SINGLE_B_VERIFY_DENIED`）。详规见 [`channel-mcp-execution.md`](./channel-mcp-execution.md) 第二节。
+   - `diff-baseline --preflight --block-user-paths --write-verify-task "<EXCHANGE_DIR>/verify-v{V}"`；`verify-v1`/`verify-v2` 均省 `session_id` 强开新只读会话，按通道传参（`codexBridge`/`dshHeadlessBridge` **必须显式传入 `reasoning_effort`**，`opencodeHeadlessBridge` 传 `variant`）；常规单 B（`verify_mode=single_b`），`review_tier=heavy`/缺离线单测基线/`diff_complete=false` 硬锁 `verify_mode=dual`（`SINGLE_B_VERIFY_DENIED`）。详规见 [`channel-mcp-execution.md`](./channel-mcp-execution.md) 第二节。
 
 ---
 

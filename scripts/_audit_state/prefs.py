@@ -42,6 +42,7 @@ _PREFS_EXECUTOR_TOOLS = frozenset({
     "manual",
 })
 _PREFS_EFFORT_ENUM = frozenset({"xhigh", "high", "medium", "low", ""})
+_PREFS_REVIEWER_B_EFFORT_ENUM = _PREFS_EFFORT_ENUM | frozenset({"max"})
 _PREFS_EXECUTOR_VARIANT_ENUM = _PREFS_EFFORT_ENUM | frozenset({"auto"})
 # F-03: ordered executor fallback list (empty [] = default legacy downgrade chain).
 _PREFS_EXECUTOR_FALLBACK_TOKENS = _PREFS_EXECUTOR_TOOLS | frozenset({"pause"})
@@ -156,8 +157,16 @@ def _prefs_set_validator(key: str) -> Optional[tuple[Any, str]]:
         return (lambda v: v in _PREFS_REVIEWER_B_TOOLS, "reviewer_b.tool must be one of: codexBridge, dshHeadlessBridge, opencodeHeadlessBridge, opencodeBridge, cli, manual")
     if key == "reviewer_b.model":
         return (lambda v: "\x00" not in v, "reviewer_b.model must be a string (empty to clear)")
-    if key in ("reviewer_a.effort", "reviewer_b.r1_effort", "reviewer_b.r2_effort"):
-        return (lambda v: v in _PREFS_EFFORT_ENUM, "effort/variant must be one of: xhigh, high, medium, low, or empty (clear)")
+    if key == "reviewer_a.effort":
+        return (
+            lambda v: v in _PREFS_EFFORT_ENUM,
+            "reviewer_a.effort must be one of: xhigh, high, medium, low, or empty (clear)",
+        )
+    if key in ("reviewer_b.r1_effort", "reviewer_b.r2_effort"):
+        return (
+            lambda v: v in _PREFS_REVIEWER_B_EFFORT_ENUM,
+            "reviewer_b effort must be one of: max, xhigh, high, medium, low, or empty (clear)",
+        )
     if key == "executor.variant":
         return (
             lambda v: v in _PREFS_EXECUTOR_VARIANT_ENUM,
@@ -266,10 +275,10 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
     )
     rb_model, _ = _resolve_role_pref(data, "reviewer_b", "model", "")
     rb_r1, rb_r1_src = _resolve_role_pref(
-        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_EFFORT_ENUM
+        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     rb_r2, rb_r2_src = _resolve_role_pref(
-        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_EFFORT_ENUM
+        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     ex_tool, _ = _resolve_role_pref(
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
@@ -439,10 +448,10 @@ def _cmd_prefs_show() -> int:
     )
     rb_model, rb_model_src = _resolve_role_pref(data, "reviewer_b", "model", "")
     rb_r1, rb_r1_src = _resolve_role_pref(
-        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_EFFORT_ENUM
+        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     rb_r2, rb_r2_src = _resolve_role_pref(
-        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_EFFORT_ENUM
+        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     ex_tool, ex_tool_src = _resolve_role_pref(
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
