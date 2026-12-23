@@ -666,5 +666,86 @@ class TestHistoricalReplayEvaluation(_IsolatedRouterTestCase):
         self.assertLess(doc_test_fp / doc_test_total, 0.10, "doc/test false-positive rate must be <10%")
 
 
+class TestStage1ScanPrioritizationAndTruncation(_IsolatedRouterTestCase):
+    """Stage 1: filter-before-truncate, deterministic priority+diversity sort, and no silent downgrade."""
+
+    def test_60_docs_cannot_crowd_out_61st_high_risk_source(self) -> None:
+        rels: list[str] = []
+        for idx in range(60):
+            rel = f"docs/guide_{idx:02d}.md"
+            _write_lf(self.proj / rel, "# doc\n")
+            rels.append(rel)
+        high_rel = "src/auth.py"
+        _write_lf(self.proj / high_rel, "def verify(t):\n    return t == access_token\n")
+        rels.append(high_rel)
+
+        adv = rr.assess_init_risk(self.proj, rels, self.ex_root)
+        self.assertEqual(adv["recommended"]["family"], "heavy")
+        self.assertIn("auth_secret", adv["signals"]["matched_hard"])
+        self.assertEqual(adv["signals"]["source_files_count"], 1)
+        self.assertEqual(adv["signals"]["low_weight_files_count"], 60)
+        self.assertFalse(adv["signals"]["scan_truncated"])
+
+    def test_path_risk_priority_and_top_dir_diversity_under_truncation(self) -> None:
+        rels: list[str] = []
+        for idx in range(48):
+            rel = f"a_mod/file_{idx:02d}.py"
+            _write_lf(self.proj / rel, f"VAL_{idx} = {idx}\n")
+            rels.append(rel)
+        # Late top-level dir with normal name but risky content (saved by round-robin top-dir diversity)
+        diverse_rel = "z_core/runner.py"
+        _write_lf(self.proj / diverse_rel, "import os\nos.replace('a', 'b')\n")
+        rels.append(diverse_rel)
+        # Late file with risky path name (saved by path-risk priority bucket 0)
+        prio_rel = "z_sec/jwt_helper.py"
+        _write_lf(self.proj / prio_rel, "x = 1\n")
+        rels.append(prio_rel)
+
+        adv = rr.assess_init_risk(self.proj, rels, self.ex_root)
+        self.assertTrue(adv["signals"]["scan_truncated"])
+        self.assertEqual(adv["signals"]["total_source_candidates"], 50)
+        self.assertEqual(adv["signals"]["source_files_count"], rr.MAX_SCAN_FILES)
+        self.assertIn("auth_secret", adv["signals"]["matched_hard"])
+        self.assertIn("atomic_io_injection", adv["signals"]["matched_hard"])
+        self.assertEqual(adv["tier"], "heavy_heavy")
+        self.assertTrue(any("截断" in r for r in adv["reasons"]))
+        self.assertTrue(any("截断" in w for w in adv["warnings"]))
+
+    def test_scan_truncated_forbids_silent_downgrade_across_all_gates(self) -> None:
+        rels: list[str] = []
+        for idx in range(45):
+            rel = f"pkg/mod_{idx:02d}.py"
+            _write_lf(self.proj / rel, f"x = {idx}\n")
+            rels.append(rel)
+
+        # Gate 1: truncated scan never drops to base_light even under low cap
+        with mock.patch.object(rr, "MAX_SCAN_FILES", 1), mock.patch("_audit_state.risk_scan.MAX_SCAN_FILES", 1):
+            adv_tiny_cap = rr.assess_init_risk(self.proj, rels[:2], self.ex_root)
+        self.assertTrue(adv_tiny_cap["signals"]["scan_truncated"])
+        self.assertNotEqual(adv_tiny_cap["tier"], "base_light")
+        self.assertEqual(adv_tiny_cap["tier"], "base_medium")
+        self.assertTrue(any("截断" in r for r in adv_tiny_cap["reasons"]))
+
+        # Gate 1 + low quota: truncated heavy_light must NOT downgrade to base_heavy
+        _write_lf(self.proj / "pkg/mod_00.py", "import re\nPAT = re.compile('abc')\n")
+        self._write_quota_snapshot(pct_5h=4.0, pct_weekly=4.0)
+        prefs = {"reviewer_a": {"heavy_model": "FlagshipFamily (High)", "model": "FastFamily (High)"}}
+        with mock.patch.object(rr, "MAX_SCAN_FILES", 1), mock.patch("_audit_state.risk_scan.MAX_SCAN_FILES", 1):
+            adv_quota = rr.assess_init_risk(self.proj, rels[:2], self.ex_root, prefs_snapshot=prefs)
+        self.assertTrue(adv_quota["signals"]["scan_truncated"])
+        self.assertEqual(adv_quota["raw_tier"], "heavy_light")
+        self.assertEqual(adv_quota["tier"], "heavy_light")
+        self.assertEqual(adv_quota["quota_adjustment"], "low_quota_warning_preserved_heavy")
+
+        # Gate 3: truncated post-diff with small changed_lines (<200) must NOT allow verify downgrade
+        _write_lf(self.proj / "pkg/mod_00.py", "x = 0\n")
+        adv_diff = rr.reassess_post_diff(
+            self.proj, rels, {"changed_lines": 50, "stats_complete": True}, True, self.ex_root
+        )
+        self.assertTrue(adv_diff["signals"]["scan_truncated"])
+        self.assertFalse(adv_diff["signals"]["verify_downgrade_eligible"])
+        self.assertNotEqual(adv_diff["recommended"].get("b_verify_v2_effort"), "medium")
+
+
 if __name__ == "__main__":
     unittest.main()

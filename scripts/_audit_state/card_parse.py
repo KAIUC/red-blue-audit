@@ -8,6 +8,7 @@ from typing import Any, Optional
 CARD_SCHEMA_VERSION, DEFAULT_REPORT_BYTE_BUDGET, LARGE_REPO_REPORT_BYTE_BUDGET, R1_LINE_CLUSTER_DISTANCE = 1, 8192, 16384, 10
 
 _CARD_FENCE_RE = re.compile(r"(?m)^[ \t]*```json:rba-card[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$", re.DOTALL)
+_CARD_OPEN_RE = re.compile(r"(?m)^[ \t]*```json:rba-card[ \t]*\r?(?:\n|$)")
 _ROUND_REPORT_RE = re.compile(r"^r([1-9]\d*)-agent-([ab])\.md$", re.IGNORECASE)
 _ID_RE = re.compile(r"^([AB])-?(\d{1,3})$", re.IGNORECASE)
 _FILE_LINE_RE = re.compile(r"^(.*?)(?:\s*[:：]\s*[Ll]?(\d+)(?:\s*[-–~]\s*[Ll]?(\d+))?)?$")
@@ -33,6 +34,10 @@ _DISP_MAP = {
     "待拍板": "USER_DECIDE", "待用户拍板": "USER_DECIDE", "用户拍板": "USER_DECIDE", "user_decide": "USER_DECIDE",
 }
 _SEV_RANK = {"p0": 3, "high": 2, "medium": 1, "low": 0}
+_VALID_SEVERITIES = frozenset({
+    "p0", "p1", "p2", "p3", "blocker", "critical", "high", "medium", "med", "low", "info", "nit",
+    "阻断", "严重", "高", "高危", "中", "中危", "低", "低危",
+})
 _FINDING_STR_FIELDS = ("id", "severity", "evidence", "file_line", "claim", "fix")
 
 
@@ -95,13 +100,26 @@ def _card_fail(error: Optional[str], *, present: bool = True, protocol_error: Op
 
 
 def strip_rba_card_fences(text: str) -> str:
-    """Blank out ```json:rba-card blocks while preserving line numbers for legacy regexes."""
-    return _CARD_FENCE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text) if isinstance(text, str) and text else ""
+    """Blank out closed and unclosed ```json:rba-card blocks while preserving line numbers."""
+    if not isinstance(text, str) or not text:
+        return ""
+    stripped = _CARD_FENCE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    if (m_open := _CARD_OPEN_RE.search(stripped)) is not None:
+        tail = stripped[m_open.start():]
+        stripped = stripped[:m_open.start()] + ("\n" * tail.count("\n"))
+    return stripped
 
 
-def extract_rba_card(text: str, *, expected_round: Optional[int] = None) -> dict[str, Any]:
+def extract_rba_card(
+    text: str, *, expected_round: Optional[int] = None, require_finding_details: bool = True,
+) -> dict[str, Any]:
     """Parse an exclusive ```json:rba-card fenced block with strict schema & R1 guard."""
-    if not isinstance(text, str) or not text or not (m := _CARD_FENCE_RE.search(text)):
+    if not isinstance(text, str) or not text:
+        return _card_fail(None, present=False)
+    m = _CARD_FENCE_RE.search(text)
+    if not m:
+        if _CARD_OPEN_RE.search(text):
+            return _card_fail("unclosed_card_fence")
         return _card_fail(None, present=False)
     try:
         data = json.loads(m.group(1))
@@ -121,6 +139,10 @@ def extract_rba_card(text: str, *, expected_round: Optional[int] = None) -> dict
         if cond:
             return _card_fail(err)
 
+    verdict_norm = verdict.strip().lower()
+    if verdict_norm == "blocked" and not findings:
+        return _card_fail("blocked_without_findings")
+
     clean_findings: list[dict[str, Any]] = []
     for item in findings:
         if not isinstance(item, dict):
@@ -135,9 +157,19 @@ def extract_rba_card(text: str, *, expected_round: Optional[int] = None) -> dict
             if val is not None and not isinstance(val, str):
                 return _card_fail(f"invalid_finding_field:{fld}")
             norm_item[fld] = "" if val is None else val.strip()
+        if require_finding_details:
+            sev_l = norm_item["severity"].lower()
+            if not sev_l or sev_l not in _VALID_SEVERITIES:
+                return _card_fail("missing_required_finding_field:severity")
+            if rnd == 1:
+                if not norm_item["claim"]:
+                    return _card_fail("missing_required_finding_field:claim")
+                has_loc = bool(_parse_file_line(norm_item["file_line"])[0]) or _is_valid_evidence(norm_item["evidence"])
+                if not has_loc:
+                    return _card_fail("missing_required_finding_field:location")
         clean_findings.append(norm_item)
 
-    card = {"schema_version": CARD_SCHEMA_VERSION, "round": rnd, "agent": agent.strip().lower(), "verdict": verdict.strip().lower(), "findings": clean_findings}
+    card = {"schema_version": CARD_SCHEMA_VERSION, "round": rnd, "agent": agent.strip().lower(), "verdict": verdict_norm, "findings": clean_findings}
     return {"present": True, "valid": True, "fallback_used": False, "error": None, "protocol_error": None, "card": card}
 
 
@@ -280,7 +312,7 @@ def extract_b_card_signoff_rows(b_text: str) -> list[dict[str, Any]]:
 
 def extract_card_plan_dispositions(plan_text: str) -> tuple[dict[str, set[str]], set[str]]:
     """Extract final-plan card dispositions only (never grants USER_APPROVE_TOKENS)."""
-    res = extract_rba_card(plan_text)
+    res = extract_rba_card(plan_text, require_finding_details=False)
     if not res["valid"]:
         return {}, set()
     disps, invalid = {}, set()
@@ -292,51 +324,3 @@ def extract_card_plan_dispositions(plan_text: str) -> tuple[dict[str, set[str]],
         else:
             invalid.add(nid)
     return disps, invalid
-
-
-def _read_text_for_summary(path: pathlib.Path, file_cache: Optional[dict[pathlib.Path, Optional[str]]]) -> str:
-    if file_cache is not None and path in file_cache:
-        return file_cache[path] or ""
-    if not path.is_file() or path.is_symlink():
-        return ""
-    try:
-        txt = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return ""
-    if file_cache is not None:
-        file_cache[path] = txt
-    return txt
-
-
-def build_check_round_card_summary(
-    exchange_dir: pathlib.Path, st_info: dict[str, Any], stage_routing: Optional[dict[str, Any]] = None,
-    *, file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
-) -> dict[str, Any]:
-    """Aggregate structured cards, R1 reconciliation, and report size metrics for check-round."""
-    cards_meta, r1_cards, r1_proto_err = {}, {"a": None, "b": None}, None
-    if exchange_dir.is_dir():
-        try:
-            paths = sorted(exchange_dir.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            paths = []
-        for p in paths:
-            if not (m := _ROUND_REPORT_RE.fullmatch(p.name)) or p.is_symlink() or not p.is_file():
-                continue
-            rnd, ag = int(m.group(1)), m.group(2).lower()
-            parsed = extract_rba_card(_read_text_for_summary(p, file_cache), expected_round=rnd)
-            card = parsed["card"]
-            cards_meta[p.name] = {"present": parsed["present"], "valid": parsed["valid"], "fallback_used": parsed["fallback_used"], "error": parsed["error"], "protocol_error": parsed["protocol_error"], "round": card["round"] if card else rnd, "agent": card["agent"] if card else ag, "verdict": card["verdict"] if card else None, "findings_count": len(card["findings"]) if card else 0}
-            if rnd == 1:
-                r1_proto_err = r1_proto_err or parsed["protocol_error"]
-                if parsed["valid"] and card["agent"] == ag:
-                    r1_cards[ag] = card
-
-    sig = (stage_routing.get("signals") if isinstance(stage_routing, dict) else None) or {}
-    raw_tier, matched_hard = str((stage_routing or {}).get("raw_tier") or ""), set(sig.get("matched_hard") or [])
-    task_txt = _read_text_for_summary(exchange_dir / "00-task.md", file_cache)
-    high_risk_locked = bool(st_info.get("review_tier") == "heavy" or st_info.get("single_b_block_reasons") or raw_tier.startswith("heavy") or bool(matched_hard & _CORE_HARD_CATS) or bool(matched_hard) or bool(_HIGH_RISK_TASK_RE.search(task_txt)))
-    b_an = st_info.get("b_analysis") if isinstance(st_info.get("b_analysis"), dict) else {}
-    blocked_reason = "anomalies_present" if st_info.get("anomalies") else ("verify_budget_exhausted" if st_info.get("verify_budget_exhausted") else ("r1_review_incomplete" if b_an.get("r1_review_incomplete") else r1_proto_err))
-    large_repo = bool(int(sig.get("source_files_count") or 0) >= 10 or int(sig.get("source_lines") or 0) >= 2000 or int(sig.get("top_dirs_count") or 0) >= 4)
-    report_bytes, size_warnings = inspect_report_size_budget(exchange_dir, large_repo=large_repo)
-    return {"structured_cards": cards_meta, "r1_reconciliation": reconcile_r1_cards(r1_cards["a"], r1_cards["b"], high_risk_locked=high_risk_locked, blocked_reason=blocked_reason), "report_bytes": report_bytes, "size_budget_warnings": size_warnings}

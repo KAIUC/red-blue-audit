@@ -25,6 +25,8 @@ import io
 import json
 import os
 import pathlib
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,142 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import audit_state as st  # noqa: E402
+import sanitize_gate as sg  # noqa: E402
+
+
+def _run_sanitize_inproc(argv: list[str]) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = sg.main(argv)
+    except SystemExit as exc:
+        code = exc.code
+        rc = code if isinstance(code, int) else (0 if code is None else 2)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _rmtree_force(path: pathlib.Path) -> None:
+    if not path.exists():
+        return
+
+    def _onerr(func, p, _exc) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(p)
+
+    shutil.rmtree(path, onerror=_onerr)
+
+
+_SHARED_GIT_TPL_DIR: pathlib.Path | None = None
+_SHARED_GIT_AVAIL: bool | None = None
+
+
+def _clean_git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_AUTHOR_NAME"] = "tester"
+    env["GIT_AUTHOR_EMAIL"] = "tester@example.org"
+    env["GIT_COMMITTER_NAME"] = "tester"
+    env["GIT_COMMITTER_EMAIL"] = "tester@example.org"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    return env
+
+
+def _build_clean_baseline_json(repo: pathlib.Path) -> dict:
+    from _audit_state import baseline as bl_mod
+    lh = bl_mod._read_local_git_head(repo.resolve())
+    assert lh is not None and lh[0] == "git" and lh[2]
+    r_str = str(repo.resolve())
+    data = {
+        "mode": "git", "target": r_str, "git_root": r_str,
+        "branch": lh[3], "head": lh[2][:7], "head_full": lh[2],
+        "status_porcelain": [], "dirty_sha256": {}, "incomplete": False, "errors": [],
+    }
+    data["manifest_sha256"] = bl_mod._compute_manifest_sha256(data)
+    data["usable_for_diff"] = True
+    return data
+
+
+def _get_git_template(kind: str) -> pathlib.Path | None:
+    """Build module-shared clean git repo templates concurrently once and copy in ~3ms per test."""
+    global _SHARED_GIT_TPL_DIR, _SHARED_GIT_AVAIL
+    if _SHARED_GIT_AVAIL is False:
+        return None
+    if _SHARED_GIT_TPL_DIR is None or not _SHARED_GIT_TPL_DIR.is_dir():
+        import atexit
+        td = pathlib.Path(tempfile.mkdtemp(prefix="rba_gittpl_"))
+        atexit.register(_rmtree_force, td)
+        empty = td / "empty"
+        empty.mkdir()
+        empty_tpl = td / "_empty_tpl"
+        empty_tpl.mkdir()
+        env = _clean_git_env()
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(empty), "init", "-q", f"--template={empty_tpl}"],
+                capture_output=True, text=True, env=env, check=False, timeout=10,
+            )
+        except OSError:
+            _SHARED_GIT_AVAIL = False
+            return None
+        if r.returncode != 0:
+            _SHARED_GIT_AVAIL = False
+            return None
+        _SHARED_GIT_AVAIL = True
+        cfg_p = empty / ".git" / "config"
+        cfg_txt = cfg_p.read_text(encoding="utf-8", errors="replace")
+        cfg_txt += "\n[user]\n\temail = tester@example.org\n\tname = tester\n[core]\n\tautocrlf = false\n"
+        _write_lf(cfg_p, cfg_txt)
+
+        specs = {
+            "base": [("base.txt", b"base\n")],
+            "secret": [("cfg.txt", ("pass" + "word" + " = FakeUnitTestSecret#123\nsafe = 1\n").encode("utf-8"))],
+            "git_clean": [("a.txt", b"a\nb\nc\n")],
+            "del_ren": [("del.txt", b"d1\nd2\n"), ("old.txt", b"r1\nr2\n"), ("bin.dat", b"\x00\x01\x02")],
+        }
+        repos: dict[str, pathlib.Path] = {}
+        for name, files in specs.items():
+            rp = td / name
+            shutil.copytree(empty, rp)
+            for fname, raw_b in files:
+                (rp / fname).write_bytes(raw_b)
+            repos[name] = rp
+
+        for git_args in (["add", "-A"], ["commit", "-q", "-m", "init"]):
+            procs = [
+                subprocess.Popen(
+                    ["git", "-C", str(rp), *git_args],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                )
+                for rp in repos.values()
+            ]
+            for p in procs:
+                p.communicate(timeout=15)
+                if p.returncode != 0:
+                    _SHARED_GIT_AVAIL = False
+                    return None
+        for name, rp in repos.items():
+            bl_obj = _build_clean_baseline_json(rp)
+            _write_lf(td / f"{name}_baseline.json", json.dumps(bl_obj, ensure_ascii=False, indent=2) + "\n")
+        _SHARED_GIT_TPL_DIR = td
+    return _SHARED_GIT_TPL_DIR / kind
+
+
+def _write_base_baseline_fast(td: pathlib.Path, repo: pathlib.Path, sub: str = "wdir", tpl_name: str = "base_baseline.json") -> pathlib.Path:
+    """Reuse an immutable repo baseline template (updates target/git_root only)."""
+    tpl_bl = _get_git_template(tpl_name)
+    assert tpl_bl is not None
+    data = json.loads(tpl_bl.read_text(encoding="utf-8"))
+    r_str = str(repo.resolve())
+    data["target"] = r_str
+    data["git_root"] = r_str
+    wdir = td / sub
+    wdir.mkdir(parents=True, exist_ok=True)
+    saved = wdir / "baseline.json"
+    _write_lf(saved, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return saved
 
 
 def _write_lf(path: pathlib.Path, text: str) -> None:
@@ -1211,18 +1349,10 @@ class TestPrefsMemory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            repo.mkdir()
-            try:
-                proc = subprocess.run(
-                    ["git", "init", "-q", str(repo)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            except OSError:
+            tpl_empty = _get_git_template("empty")
+            if tpl_empty is None:
                 self.skipTest("git not available")
-            if proc.returncode != 0:
-                self.skipTest("git init unavailable in this environment")
+            shutil.copytree(tpl_empty, repo)
             target = repo / "subproject"
             target.mkdir()
             root = repo / "exchange-root"
@@ -1546,29 +1676,25 @@ class TestDiffBaselinePreflight(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_clean_git_env(),
             check=False,
             timeout=15,
         )
         if proc.returncode != 0:
             self.skipTest(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
 
-    def _init_repo(self, repo: pathlib.Path) -> None:
-        if not self._git_available():
+    def _init_repo(self, repo: pathlib.Path, *, with_base: bool = False) -> None:
+        tpl = _get_git_template("base" if with_base else "empty")
+        if tpl is None:
             self.skipTest("git not available")
-        repo.mkdir(parents=True, exist_ok=True)
-        self._git(repo, "init", "-q")
-        self._git(repo, "config", "user.email", "tester@example.org")
-        self._git(repo, "config", "user.name", "tester")
-        self._git(repo, "config", "core.autocrlf", "false")
+        shutil.copytree(tpl, repo)
 
     def _make_baseline(self, td: pathlib.Path, repo: pathlib.Path) -> pathlib.Path:
         wdir = td / "wdir"
-        rc, out, err = _run_main(
-            ["init-info", "--target", str(repo), "--project", "p", "--task", "t",
-             "--write-dir", str(wdir)]
-        )
-        self.assertEqual(rc, 0, out + err)
-        return wdir / "baseline.json"
+        wdir.mkdir(parents=True, exist_ok=True)
+        saved = wdir / "baseline.json"
+        _write_lf(saved, json.dumps(st.compute_baseline(repo), ensure_ascii=False, indent=2) + "\n")
+        return saved
 
     def _preflight(self, repo: pathlib.Path, saved: pathlib.Path, *extra: str):
         rc, out, err = _run_main(
@@ -1580,11 +1706,11 @@ class TestDiffBaselinePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "a.txt", "a\nb\nc\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            tpl = _get_git_template("git_clean")
+            if tpl is None:
+                self.skipTest("git not available")
+            shutil.copytree(tpl, repo)
+            saved = _write_base_baseline_fast(td, repo, "wdir", tpl_name="git_clean_baseline.json")
 
             rc0, data0, _err0, _out0 = self._preflight(repo, saved)
             self.assertEqual(rc0, 0, data0)
@@ -1615,16 +1741,13 @@ class TestDiffBaselinePreflight(unittest.TestCase):
             self.assertNotIn(str(repo), out1)
 
     def test_changed_lines_199_200_201_boundaries(self) -> None:
-        for n in (199, 200, 201):
-            with self.subTest(lines=n):
-                with tempfile.TemporaryDirectory() as td:
-                    td = pathlib.Path(td)
-                    repo = td / "repo"
-                    self._init_repo(repo)
-                    _write_lf(repo / "base.txt", "base\n")
-                    self._git(repo, "add", "-A")
-                    self._git(repo, "commit", "-q", "-m", "init")
-                    saved = self._make_baseline(td, repo)
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "wdir")
+            for n in (199, 200, 201):
+                with self.subTest(lines=n):
                     new_text = "".join(f"line{i:03d}\n" for i in range(n))
                     _write_lf(repo / "new.txt", new_text)
                     rc, data, _err, _out = self._preflight(repo, saved)
@@ -1643,13 +1766,11 @@ class TestDiffBaselinePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "del.txt", "d1\nd2\n")
-            _write_lf(repo / "old.txt", "r1\nr2\n")
-            (repo / "bin.dat").write_bytes(b"\x00\x01\x02")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            tpl = _get_git_template("del_ren")
+            if tpl is None:
+                self.skipTest("git not available")
+            shutil.copytree(tpl, repo)
+            saved = _write_base_baseline_fast(td, repo, "wdir", tpl_name="del_ren_baseline.json")
             (repo / "del.txt").unlink()
             self._git(repo, "mv", "old.txt", "new.txt")
             (repo / "bin.dat").write_bytes(b"\x00\x09\x09")
@@ -1671,11 +1792,8 @@ class TestDiffBaselinePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "wdir")
             (repo / "bom.txt").write_bytes(b"\xef\xbb\xbfok\n")
             (repo / "crlf.txt").write_bytes(b"a\r\nb\r\n")
             (repo / "bad.txt").write_bytes(b"\xff\xfe\n")
@@ -1694,12 +1812,10 @@ class TestDiffBaselinePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / ".gitignore", "__pycache__/\n*.pyc\n")
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            (repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+            _write_lf(repo / ".git" / "info" / "exclude", "__pycache__/\n*.pyc\n")
+            saved = _write_base_baseline_fast(td, repo, "wdir")
             cache_dir = repo / "pkg" / "__pycache__"
             cache_dir.mkdir(parents=True)
             (cache_dir / "x.cpython-311.pyc").write_bytes(b"\x00\x01")
@@ -1724,11 +1840,8 @@ class TestDiffBaselinePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "wdir")
             _write_lf(repo / "secret.txt", f"{pwd_prefix}{probe_value}\n")
             rc, data, _err, out = self._preflight(repo, saved, "--block-user-paths")
             self.assertEqual(rc, 1, data)
@@ -1743,14 +1856,23 @@ class TestDiffBaselinePreflight(unittest.TestCase):
             self.assertNotIn(probe_value, out)
             self.assertEqual(data["preflight"]["inline_diff_omitted_reason"], "sanitize_not_ok")
 
+            # Add binary file to same repo -> exit_code=2 (skip + finding)
+            (repo / "data.bin").write_bytes(b"\x00\x01\x02")
+            rc_b, data_b, _err_b, _out_b = self._preflight(repo, saved)
+            self.assertEqual(rc_b, 1, data_b)
+            san_b = data_b["preflight"]["sanitize"]
+            self.assertGreaterEqual(san_b["findings_count"], 1)
+            self.assertGreaterEqual(san_b["skipped_count"], 1)
+            self.assertEqual(san_b["exit_code"], 2)
+
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "cfg.txt", f"{pwd_prefix}{probe_value}\nsafe = 1\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            tpl = _get_git_template("secret")
+            if tpl is None:
+                self.skipTest("git not available")
+            shutil.copytree(tpl, repo)
+            saved = _write_base_baseline_fast(td, repo, "wdir", tpl_name="secret_baseline.json")
             _write_lf(repo / "cfg.txt", "safe = 1\n")
             rc, data, _err, out = self._preflight(repo, saved)
             self.assertEqual(rc, 1, data)
@@ -1761,23 +1883,6 @@ class TestDiffBaselinePreflight(unittest.TestCase):
                 pf["inline_diff_omitted_reason"], "suppressed_due_to_sanitize_findings"
             )
             self.assertNotIn(probe_value, out)
-
-        with tempfile.TemporaryDirectory() as td:
-            td = pathlib.Path(td)
-            repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
-            _write_lf(repo / "secret.txt", f"{pwd_prefix}{probe_value}\n")
-            (repo / "data.bin").write_bytes(b"\x00\x01\x02")
-            rc, data, _err, _out = self._preflight(repo, saved)
-            self.assertEqual(rc, 1, data)
-            san = data["preflight"]["sanitize"]
-            self.assertGreaterEqual(san["findings_count"], 1)
-            self.assertGreaterEqual(san["skipped_count"], 1)
-            self.assertEqual(san["exit_code"], 2)
 
     def test_non_git_modified_stats_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1800,11 +1905,8 @@ class TestDiffBaselinePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "wdir")
 
             rc_plain, out_plain, _err_plain = _run_main(
                 ["diff-baseline", str(repo), str(saved)]
@@ -2220,12 +2322,11 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             text=True,
         )
 
-    def _init_repo(self, repo: pathlib.Path) -> None:
-        repo.mkdir(parents=True, exist_ok=True)
-        self._git(repo, "init", "-q")
-        self._git(repo, "config", "user.email", "tester@example.org")
-        self._git(repo, "config", "user.name", "Tester")
-        self._git(repo, "config", "core.autocrlf", "false")
+    def _init_repo(self, repo: pathlib.Path, *, with_base: bool = False) -> None:
+        tpl = _get_git_template("base" if with_base else "empty")
+        if tpl is None:
+            self.skipTest("git not available")
+        shutil.copytree(tpl, repo)
 
     def _make_baseline(self, td: pathlib.Path, repo: pathlib.Path) -> pathlib.Path:
         ex = td / "exchange"
@@ -2242,11 +2343,8 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "line0\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "exchange")
 
             # 199 lines added -> inline_diff included, <1s elapsed, UTF-8 no BOM strict LF.
             _write_lf(repo / "add199.txt", "".join(f"row-{i}\n" for i in range(199)))
@@ -2290,14 +2388,8 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             self.assertNotIn(str(repo), text)
 
             # Generated 00-task.md must pass sanitize_gate.py --block-user-paths with 0 findings.
-            sg_proc = subprocess.run(
-                [sys.executable, "-B", str(SCRIPTS_DIR / "sanitize_gate.py"), "--block-user-paths", str(task_file)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            self.assertEqual(sg_proc.returncode, 0, sg_proc.stdout + sg_proc.stderr)
+            sg_rc, sg_out, sg_err = _run_sanitize_inproc(["--block-user-paths", str(task_file)])
+            self.assertEqual(sg_rc, 0, sg_out + sg_err)
 
             # Second write to same verify-v1 refuses overwrite (exit 2).
             rc_dup, _out_dup, err_dup = _run_main([
@@ -2325,16 +2417,15 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             self.assertNotIn("```diff", (ver2 / "00-task.md").read_text(encoding="utf-8"))
 
     def test_write_verify_task_sanitize_suppresses_inline_diff(self) -> None:
-        probe_value = "FakeUnitTestSecret#456"
-        pwd_prefix = "pass" + "word" + " = "
+        probe_value = "FakeUnitTestSecret#123"
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "cfg.txt", f"{pwd_prefix}{probe_value}\nsafe = 1\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            tpl = _get_git_template("secret")
+            if tpl is None:
+                self.skipTest("git not available")
+            shutil.copytree(tpl, repo)
+            saved = _write_base_baseline_fast(td, repo, "exchange", tpl_name="secret_baseline.json")
             _write_lf(repo / "cfg.txt", "safe = 1\n")
             ver1 = td / "exchange" / "verify-v1"
             rc, out, err = _run_main([
@@ -2356,11 +2447,8 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "exchange")
             _write_lf(repo / "base.txt", "changed\n")
 
             # Heavy tier forces verify_mode=dual even when single_b requested.
@@ -2446,11 +2534,8 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td = pathlib.Path(td)
             repo = td / "repo"
-            self._init_repo(repo)
-            _write_lf(repo / "base.txt", "base\n")
-            self._git(repo, "add", "-A")
-            self._git(repo, "commit", "-q", "-m", "init")
-            saved = self._make_baseline(td, repo)
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "exchange")
             _write_lf(td / "exchange" / "00-task.md", "protocol=v2\nreview_tier=heavy\n")
             _write_lf(repo / "base.txt", "changed\n")
 
@@ -2481,12 +2566,9 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 td = pathlib.Path(td)
                 repo = td / "repo"
-                self._init_repo(repo)
-                _write_lf(repo / "note.txt", "clean\n")
-                self._git(repo, "add", "-A")
-                self._git(repo, "commit", "-q", "-m", "init")
-                saved = self._make_baseline(td, repo)
-                _write_lf(repo / "note.txt", f"ref = {user_path_sample}\n")
+                self._init_repo(repo, with_base=True)
+                saved = _write_base_baseline_fast(td, repo, "exchange")
+                _write_lf(repo / "base.txt", f"ref = {user_path_sample}\n")
 
                 # Pure --preflight without --block-user-paths preserves existing non-forced behavior.
                 rc_pf, out_pf, err_pf = _run_main([
@@ -2512,33 +2594,24 @@ class TestOneShotVerifyTaskAndStartupMenu(unittest.TestCase):
                 task_file = ver_u / "00-task.md"
                 task_body = task_file.read_text(encoding="utf-8")
                 self.assertNotIn(user_path_sample, task_body)
-                sg_proc = subprocess.run(
-                    [sys.executable, "-B", str(SCRIPTS_DIR / "sanitize_gate.py"), "--block-user-paths", str(task_file)],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(sg_proc.returncode, 0, sg_proc.stdout + sg_proc.stderr)
+                sg_rc, sg_out, sg_err = _run_sanitize_inproc(["--block-user-paths", str(task_file)])
+                self.assertEqual(sg_rc, 0, sg_out + sg_err)
 
         # 3. Non-diff sanitize findings (e.g. email in changed filename) must refuse to write 00-task.md
         # and exit 2 both when inline_diff is initially present (<200 lines) and when absent (>=200 lines).
         bad_email_name = "notify_admin@" + "realcorp.io.txt"
-        for label, line_count in (("with_inline_diff", 2), ("without_inline_diff", 205)):
-            with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as td:
-                    td = pathlib.Path(td)
-                    repo = td / "repo"
-                    self._init_repo(repo)
-                    _write_lf(repo / "base.txt", "base\n")
-                    self._git(repo, "add", "-A")
-                    self._git(repo, "commit", "-q", "-m", "init")
-                    saved = self._make_baseline(td, repo)
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            repo = td / "repo"
+            self._init_repo(repo, with_base=True)
+            saved = _write_base_baseline_fast(td, repo, "exchange")
+            for label, line_count in (("with_inline_diff", 2), ("without_inline_diff", 205)):
+                with self.subTest(case=label):
                     _write_lf(
                         repo / bad_email_name,
                         "".join(f"safe-{i}\n" for i in range(line_count)),
                     )
-                    ver_dirty = td / "exchange" / "verify-v1"
+                    ver_dirty = td / f"exchange-{label}" / "verify-v1"
                     rc_d, _out_d, err_d = _run_main([
                         "diff-baseline", str(repo), str(saved),
                         "--preflight", "--block-user-paths",
@@ -3430,6 +3503,388 @@ class TestR2RefineAutoAdoptAndLedger(unittest.TestCase):
         self.assertEqual(data["status"]["decision"], "USER_DECIDE")
         self.assertTrue(ba["circuit_breaker_triggered"])
         self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+
+class TestStage1InitInfoLargeRepoGuard(unittest.TestCase):
+    """Stage 1: init-info omits large per-file baseline maps on stdout unless --full-baseline is set."""
+
+    def test_large_repo_omits_files_by_default_and_full_baseline_restores(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proj = root / "bigproj"
+            proj.mkdir()
+            for idx in range(210):
+                _write_lf(proj / f"f_{idx:03d}.py", f"V = {idx}\n")
+            ex_root = root / "exroot"
+            ex_root.mkdir()
+            fake_prefs = root / "prefs.json"
+
+            with mock.patch.dict(os.environ, {"RED_BLUE_AUDIT_ROOT": str(ex_root)}, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                rc1, out1, err1 = _run_main([
+                    "init-info", "--target", str(proj), "--project", "big", "--task", "guard",
+                ])
+                self.assertEqual(rc1, 0, err1 + out1)
+                data1 = json.loads(out1)
+                self.assertTrue(data1["baseline_files_omitted"])
+                self.assertTrue(data1["baseline"].get("files_omitted"))
+                self.assertNotIn("files", data1["baseline"])
+                self.assertEqual(data1["baseline_summary"]["file_count"], 210)
+                self.assertLess(len(out1.encode("utf-8")), 16384)
+
+                rc2, out2, err2 = _run_main([
+                    "init-info", "--target", str(proj), "--project", "big", "--task", "guard",
+                    "--full-baseline",
+                ])
+                self.assertEqual(rc2, 0, err2 + out2)
+                data2 = json.loads(out2)
+                self.assertFalse(data2["baseline_files_omitted"])
+                self.assertEqual(len(data2["baseline"]["files"]), 210)
+                self.assertGreater(len(out2.encode("utf-8")), len(out1.encode("utf-8")))
+
+                # --write-dir always persists the complete baseline.json regardless of omission threshold
+                wdir = ex_root / "run-full-disk"
+                rc3, out3, err3 = _run_main([
+                    "init-info", "--target", str(proj), "--project", "big", "--task", "guard",
+                    "--write-dir", str(wdir),
+                ])
+                self.assertEqual(rc3, 0, err3 + out3)
+                saved = json.loads((wdir / "baseline.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(saved["files"]), 210)
+                self.assertNotIn("files_omitted", saved)
+
+    def test_bytes_threshold_triggers_omission_while_small_repo_stays_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            small_proj = root / "small"
+            small_proj.mkdir()
+            _write_lf(small_proj / "a.py", "x = 1\n")
+
+            long_proj = root / "longpaths"
+            long_proj.mkdir()
+            deep = "d" * 40 + "/" + "e" * 40 + "/" + "f" * 40
+            for idx in range(95):
+                p = long_proj / deep / f"long_module_name_{idx:03d}.py"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                _write_lf(p, f"n = {idx}\n")
+
+            ex_root = root / "exroot"
+            ex_root.mkdir()
+            fake_prefs = root / "prefs.json"
+
+            with mock.patch.dict(os.environ, {"RED_BLUE_AUDIT_ROOT": str(ex_root)}, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                rc_s, out_s, err_s = _run_main([
+                    "init-info", "--target", str(small_proj), "--project", "sm", "--task", "t",
+                ])
+                self.assertEqual(rc_s, 0, err_s + out_s)
+                ds = json.loads(out_s)
+                self.assertFalse(ds["baseline_files_omitted"])
+                self.assertIn("a.py", ds["baseline"]["files"])
+
+                rc_l, out_l, err_l = _run_main([
+                    "init-info", "--target", str(long_proj), "--project", "lg", "--task", "t",
+                ])
+                self.assertEqual(rc_l, 0, err_l + out_l)
+                dl = json.loads(out_l)
+                self.assertTrue(dl["baseline_files_omitted"])
+                self.assertNotIn("files", dl["baseline"])
+                self.assertEqual(dl["baseline_summary"]["file_count"], 95)
+
+
+class TestStage2TaskWriterCompactAndPreflight(unittest.TestCase):
+    """Stage 2: init-info --write-task/--compact, single-pass preflight cache, and exempt pruning."""
+
+    def test_write_task_atomic_sanitized_and_find_active_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            _write_lf(proj / "src.py", "def add(a, b):\n    return a + b\n")
+            ex_root = root / "exroot"
+            ex_root.mkdir()
+            wdir = ex_root / "proj-task1"
+            fake_prefs = root / "prefs.json"
+
+            with mock.patch.dict(os.environ, {"RED_BLUE_AUDIT_ROOT": str(ex_root)}, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                # 1) Reject in-repo --write-task
+                rc_in, _, err_in = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "t1",
+                    "--write-dir", str(wdir), "--write-task", str(proj / "00-task.md"),
+                ])
+                self.assertEqual(rc_in, 2)
+                self.assertIn("outside", err_in)
+                self.assertFalse((wdir / "baseline.json").exists())
+
+                # 2) Reject secret in --goal (no dirty baseline.json or 00-task.md written)
+                fake_tok = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8"
+                rc_sec, _, err_sec = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "t1",
+                    "--write-dir", str(wdir), "--write-task", "--goal", f"token={fake_tok}",
+                ])
+                self.assertEqual(rc_sec, 2)
+                self.assertIn("sanitize", err_sec.lower())
+                self.assertFalse((wdir / "00-task.md").exists())
+                self.assertFalse((wdir / "baseline.json").exists())
+
+                # 3) Reject local user path in free-text --goal and spoofed header prefix in --constraints
+                fake_upath = "C:\\Users\\realperson99\\secret.txt"
+                rc_up, _, err_up = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "t1",
+                    "--write-dir", str(wdir), "--write-task", "--goal", f"inspect {fake_upath}",
+                ])
+                self.assertEqual(rc_up, 2)
+                self.assertIn("LEAK-USER-PATH", err_up)
+                self.assertFalse((wdir / "00-task.md").exists())
+                rc_spoof, _, err_spoof = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "t1",
+                    "--write-dir", str(wdir), "--write-task",
+                    "--goal", "safe goal",
+                    "--constraints", f"**目标项目绝对路径**：`{fake_upath}`",
+                ])
+                self.assertEqual(rc_spoof, 2)
+                self.assertIn("LEAK-USER-PATH", err_spoof)
+                self.assertFalse((wdir / "00-task.md").exists())
+
+                # 4) Valid atomic write with --goal, --constraints, --scope, --whitelist-files
+                rc_ok, out_ok, err_ok = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "t1",
+                    "--write-dir", str(wdir), "--write-task",
+                    "--goal", "Review addition helper edge cases",
+                    "--constraints", "Keep public signature unchanged",
+                    "--constraints", "Zero third-party dependencies",
+                    "--scope", "src.py",
+                    "--whitelist-files", "src.py",
+                ])
+                self.assertEqual(rc_ok, 0, err_ok + out_ok)
+                data_ok = json.loads(out_ok)
+                self.assertTrue(data_ok["task_file"]["written"])
+                self.assertTrue(data_ok["task_file"]["sanitized"])
+                self.assertEqual(data_ok["task_file"]["constraints_count"], 2)
+                task_path = wdir / "00-task.md"
+                raw_task = task_path.read_bytes()
+                self.assertFalse(raw_task.startswith(b"\xef\xbb\xbf"))
+                self.assertNotIn(b"\r", raw_task)
+                txt = raw_task.decode("utf-8")
+                self.assertIn("protocol=v2", txt)
+                self.assertIn("Keep public signature unchanged", txt)
+                self.assertIn("Zero third-party dependencies", txt)
+                self.assertIn("src.py", txt)
+
+                # 5) Refuse overwrite when 00-task.md already exists
+                wdir2 = ex_root / "proj-task-existing"
+                wdir2.mkdir()
+                _write_lf(wdir2 / "00-task.md", "existing\n")
+                rc_ex, _, err_ex = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "t2",
+                    "--write-dir", str(wdir2), "--write-task",
+                ])
+                self.assertEqual(rc_ex, 2)
+                self.assertIn("exists", err_ex.lower())
+
+                # 6) find-active works both with path header and with baseline.json fallback
+                rc_fa, out_fa, err_fa = _run_main([
+                    "check-round", "--find-active", str(proj), "--root", str(ex_root),
+                ])
+                self.assertIn(rc_fa, (0, 1), err_fa + out_fa)
+                fa_data = json.loads(out_fa)
+                self.assertEqual(
+                    pathlib.Path(fa_data["status"]["exchange_dir"]).resolve(),
+                    wdir.resolve(),
+                )
+                # Strip target path header -> baseline.json fallback still resolves it
+                stripped = "\n".join(
+                    ln for ln in txt.splitlines() if "目标项目绝对路径" not in ln
+                ) + "\n"
+                _write_lf(task_path, stripped)
+                rc_fa2, out_fa2, err_fa2 = _run_main([
+                    "check-round", "--find-active", str(proj), "--root", str(ex_root),
+                ])
+                self.assertIn(rc_fa2, (0, 1), err_fa2 + out_fa2)
+                fa2_data = json.loads(out_fa2)
+                self.assertEqual(
+                    pathlib.Path(fa2_data["status"]["exchange_dir"]).resolve(),
+                    wdir.resolve(),
+                )
+
+    def test_compact_init_info_reduces_payload_over_40_percent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            _write_lf(proj / "app.py", "def run():\n    return 1\n")
+            ex_root = root / "exroot"
+            ex_root.mkdir()
+            fake_prefs = root / "prefs.json"
+
+            with mock.patch.dict(os.environ, {"RED_BLUE_AUDIT_ROOT": str(ex_root)}, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                w1 = ex_root / "run-full"
+                rc1, out1, err1 = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "c1",
+                    "--write-dir", str(w1),
+                ])
+                self.assertEqual(rc1, 0, err1 + out1)
+                w2 = ex_root / "run-compact"
+                rc2, out2, err2 = _run_main([
+                    "init-info", "--target", str(proj), "--project", "proj", "--task", "c2",
+                    "--write-dir", str(w2), "--compact",
+                ])
+                self.assertEqual(rc2, 0, err2 + out2)
+                full_b = len(out1.encode("utf-8"))
+                comp_b = len(out2.encode("utf-8"))
+                self.assertLessEqual(comp_b, full_b * 0.60, f"compact={comp_b} B not <= 60% of full={full_b} B")
+                dc = json.loads(out2)
+                self.assertNotIn("startup_menu", dc)
+                self.assertNotIn("startup_menu_meta", dc)
+                for key in ("exchange_dir", "slugs", "baseline_summary", "baseline_file", "routing_advice"):
+                    self.assertIn(key, dc)
+                self.assertIn("tier", dc["routing_advice"])
+                self.assertIn("recommended", dc["routing_advice"])
+
+    def test_preflight_single_pass_disk_read_and_cache_invalidation(self) -> None:
+        from _audit_state import preflight as pf_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            _write_lf(proj / "base.py", "x = 1\n")
+            ex_dir = root / "ex"
+            fake_prefs = root / "prefs.json"
+
+            with mock.patch.dict(os.environ, {"RED_BLUE_AUDIT_ROOT": str(root / "er")}, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                rc_i, _, err_i = _run_main([
+                    "init-info", "--target", str(proj), "--project", "p", "--task", "sp",
+                    "--write-dir", str(ex_dir),
+                ])
+                self.assertEqual(rc_i, 0, err_i)
+
+                new_file = proj / "added_mod.py"
+                _write_lf(new_file, "def compute(n):\n    return n * 2\n")
+                target_norm = os.path.normcase(str(new_file.resolve()))
+
+                orig_open = pathlib.Path.open
+                open_hits: list[str] = []
+
+                def _counting_open(self_p: pathlib.Path, *a, **kw):
+                    try:
+                        if os.path.normcase(str(self_p.resolve())) == target_norm:
+                            open_hits.append("open")
+                    except OSError:
+                        pass
+                    return orig_open(self_p, *a, **kw)
+
+                # Separate compute_baseline (drift check) from _build_diff_preflight + reassess_post_diff
+                saved = st.load_saved_baseline(ex_dir / "baseline.json")
+                current = st.compute_baseline(proj)
+                changed, dcomp, _ = st.compute_changed_files(saved, current, target=proj.resolve())
+                args_ns = mock.Mock(allow_private_ip=False, block_user_paths=False)
+                preloaded: dict[str, str] = {}
+                with mock.patch.object(pathlib.Path, "open", _counting_open):
+                    pf = pf_mod._build_diff_preflight(
+                        args_ns, saved, current, proj.resolve(), changed, dcomp,
+                        preloaded_texts_out=preloaded,
+                    )
+                    from _audit_state.risk_router import reassess_post_diff
+                    adv = reassess_post_diff(
+                        proj.resolve(), changed, pf, dcomp, root / "er",
+                        preloaded_texts=preloaded,
+                    )
+                self.assertEqual(len(open_hits), 1, f"expected 1 read for added_mod.py, got {len(open_hits)}")
+                self.assertEqual(pf["lines_added"], 2)
+                self.assertTrue(pf["encoding"]["ok"])
+                self.assertTrue(pf["sanitize"]["ok"])
+                self.assertIn("def compute(n):", pf["inline_diff"] or "")
+                self.assertEqual(adv["signals"]["source_files_count"], 1)
+
+                # Cache invalidates automatically when mtime_ns/size changes
+                cache: dict = {}
+                r1 = pf_mod._read_file_once_cached(new_file, cache, 5 * 1024 * 1024)
+                self.assertEqual(r1["line_count"], 2)
+                _write_lf(new_file, "a = 1\nb = 2\nc = 3\n")
+                r2 = pf_mod._read_file_once_cached(new_file, cache, 5 * 1024 * 1024)
+                self.assertEqual(r2["line_count"], 3)
+
+    def test_preflight_prunes_untouched_dist_but_exempts_changed_build_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            _write_lf(proj / "app.py", "x = 1\n")
+            # Untouched dist/ with a .pyc inside should be pruned
+            (proj / "dist" / "__pycache__").mkdir(parents=True)
+            (proj / "dist" / "__pycache__" / "ignored.pyc").write_bytes(b"\x00\x01")
+            ex_dir = root / "ex"
+            fake_prefs = root / "prefs.json"
+
+            with mock.patch.dict(os.environ, {"RED_BLUE_AUDIT_ROOT": str(root / "er")}, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                rc_i, _, err_i = _run_main([
+                    "init-info", "--target", str(proj), "--project", "p", "--task", "pr",
+                    "--write-dir", str(ex_dir),
+                ])
+                self.assertEqual(rc_i, 0, err_i)
+
+                # Modify app.py only -> dist/__pycache__ pruned, pycache ok
+                _write_lf(proj / "app.py", "x = 2\n")
+                rc1, out1, err1 = _run_main([
+                    "diff-baseline", str(proj), str(ex_dir / "baseline.json"), "--preflight",
+                ])
+                self.assertEqual(rc1, 1, err1 + out1)
+                d1 = json.loads(out1)
+                self.assertTrue(d1["preflight"]["pycache"]["ok"])
+                self.assertEqual(d1["preflight"]["pycache"]["pyc_files"], 0)
+
+                # Now add a changed file inside build/mod/ AND drop __pycache__ there -> MUST be exempted & caught!
+                (proj / "build" / "mod" / "__pycache__").mkdir(parents=True)
+                _write_lf(proj / "build" / "mod" / "a.py", "y = 1\n")
+                (proj / "build" / "mod" / "__pycache__" / "a.pyc").write_bytes(b"\x00\x02")
+                rc2, out2, err2 = _run_main([
+                    "diff-baseline", str(proj), str(ex_dir / "baseline.json"), "--preflight",
+                ])
+                self.assertEqual(rc2, 1, err2 + out2)
+                d2 = json.loads(out2)
+                self.assertFalse(d2["preflight"]["pycache"]["ok"])
+                self.assertGreaterEqual(d2["preflight"]["pycache"]["pycache_dirs"], 1)
+                self.assertGreaterEqual(d2["preflight"]["pycache"]["pyc_files"], 1)
+                self.assertTrue(any("build/mod/__pycache__" in a for a in d2["preflight"]["pycache"]["artifacts"]))
+
+    def test_real_subprocess_cli_smoke_covers_four_subcommands(self) -> None:
+        """Keep a real subprocess CLI smoke for check-round (init-info/diff-baseline/prefs covered in test_doc_contracts)."""
+        entry = str(SCRIPTS_DIR / "audit_state.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            _write_lf(proj / "app.py", "def ok():\n    return 1\n")
+            ex_dir = root / "ex-cli"
+            fake_home = root / "home"
+            fake_home.mkdir()
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["USERPROFILE"] = str(fake_home)
+            env["RED_BLUE_AUDIT_ROOT"] = str(root / "exroot")
+            env.pop("RED_BLUE_AUDIT_MODE", None)
+            env.pop("RED_BLUE_AUDIT_TIER", None)
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(st, "USER_PREFS_PATH", fake_home / "prefs.json"):
+                rc_i, out_i, err_i = _run_main([
+                    "init-info", "--target", str(proj), "--project", "p", "--task", "cli",
+                    "--write-dir", str(ex_dir), "--write-task", "--compact",
+                ])
+                self.assertEqual(rc_i, 0, err_i + out_i)
+                self.assertTrue(json.loads(out_i)["task_file"]["written"])
+            _write_lf(ex_dir / "r1-agent-a.md", "零发现\n")
+            _write_lf(ex_dir / "r1-agent-b.md", "盲审自证：未读取对端目录。\n零发现\n")
+            p_cr = subprocess.run(
+                [sys.executable, "-B", entry, "check-round", str(ex_dir), "--expected-round", "1"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20,
+            )
+            self.assertEqual(p_cr.returncode, 0, p_cr.stdout + p_cr.stderr)
+            self.assertEqual(json.loads(p_cr.stdout)["status"]["decision"], "R1_FAST_CLOSE_ELIGIBLE")
 
 
 if __name__ == "__main__":

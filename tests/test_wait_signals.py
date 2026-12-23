@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -13,6 +15,10 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "wait_signals.py"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import wait_signals as ws  # noqa: E402
 
 
 def _write_lf(path: pathlib.Path, text: str) -> None:
@@ -31,16 +37,14 @@ def _signal_text(job_id: str, state: str, exit_code=None, finished_at="2026-01-0
 
 
 def _run(args: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        [sys.executable, "-B", str(SCRIPT), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = ws.main(args)
+    except SystemExit as exc:
+        code = exc.code
+        rc = code if isinstance(code, int) else (0 if code is None else 2)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
 
 
 class TestWaitSignals(unittest.TestCase):
@@ -73,7 +77,7 @@ class TestWaitSignals(unittest.TestCase):
                 text=True,
                 encoding="utf-8",
             )
-            time.sleep(0.2)
+            time.sleep(0.02)
             _write_lf(path, _signal_text("dsh-1a2b3c", "completed", 0))
             out, _err = proc.communicate(timeout=5)
             rc = proc.returncode
@@ -84,23 +88,24 @@ class TestWaitSignals(unittest.TestCase):
             self.assertLess(data["elapsed_seconds"], 1.0)
 
     def test_multi_file_with_one_failure_waits_for_others_then_exits_one(self) -> None:
+        import threading
         with tempfile.TemporaryDirectory() as td:
             failed = pathlib.Path(td) / "dsh-aaaa.signal.json"
             slow = pathlib.Path(td) / "dsh-bbbb.signal.json"
             _write_lf(failed, _signal_text("dsh-aaaa", "failed", 3))
-            proc = subprocess.Popen(
-                [sys.executable, "-B", str(SCRIPT), "--interval", "0.1", "--timeout", "5",
-                 str(failed), str(slow)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-            )
-            time.sleep(0.25)
-            self.assertIsNone(proc.poll(), "must not abort early on single batch failure")
+            result: dict[str, object] = {}
+
+            def _worker() -> None:
+                result["ret"] = _run(["--interval", "0.1", "--timeout", "5", str(failed), str(slow)])
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            time.sleep(0.03)
+            self.assertTrue(t.is_alive(), "must not abort early on single batch failure")
             _write_lf(slow, _signal_text("dsh-bbbb", "complete", 0))
-            out, _err = proc.communicate(timeout=5)
-            rc = proc.returncode
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+            rc, out, _err = result["ret"]  # type: ignore[misc]
             self.assertEqual(rc, 1, out)
             data = json.loads(out)
             self.assertEqual(data["status"], "done")
@@ -124,7 +129,7 @@ class TestWaitSignals(unittest.TestCase):
     def test_timeout_returns_124(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing = pathlib.Path(td) / "dsh-9999.signal.json"
-            rc, out, _err = _run(["--timeout", "0.05", "--interval", "0.1", str(missing)])
+            rc, out, _err = _run(["--timeout", "0.01", "--interval", "0.1", str(missing)])
             data = json.loads(out)
             self.assertEqual(rc, 124)
             self.assertEqual(data["status"], "timeout")
@@ -164,7 +169,7 @@ class TestWaitSignals(unittest.TestCase):
             _write_lf(oversized, _signal_text("p2", "complete", 0) + (" " * 5000))
             _write_lf(mismatch, _signal_text("dsh-ffffff", "complete", 0))
             rc, out, _err = _run([
-                "--interval", "0.1", "--timeout", "0.05",
+                "--interval", "0.1", "--timeout", "0.01",
                 str(invalid_json), str(oversized), str(mismatch),
             ])
             data = json.loads(out)
@@ -175,7 +180,7 @@ class TestWaitSignals(unittest.TestCase):
             hinted = pathlib.Path(td) / "hinted.json"
             _write_lf(hinted, _signal_text("other-job", "complete", 0))
             rc2, out2, _err2 = _run([
-                "--timeout", "0.05", "--interval", "0.1",
+                "--timeout", "0.01", "--interval", "0.1",
                 "--job", "expected-job", str(hinted),
             ])
             data2 = json.loads(out2)

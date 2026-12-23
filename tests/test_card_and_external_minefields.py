@@ -781,5 +781,269 @@ class TestExternalMinefieldsReadOnlyLoader(unittest.TestCase):
             self.assertEqual(_sha256_and_mtime(sym_path), before_sym)
 
 
+class TestStage3SingleSourceStrictGateAndRender(unittest.TestCase):
+    """Stage 3: strict single-source card health gates & independent deterministic rendering."""
+
+    def test_strict_card_field_validation_blocks_empty_blocked_and_missing_required(self) -> None:
+        # verdict=blocked with empty findings is rejected
+        r_blk = card_parse.extract_rba_card(_card_block(_r1_card("a", "blocked", [])), expected_round=1)
+        self.assertFalse(r_blk["valid"])
+        self.assertEqual(r_blk["error"], "blocked_without_findings")
+
+        # missing severity
+        r_sev = card_parse.extract_rba_card(
+            _card_block(_r1_card("a", "blocked", [{"id": "A-1", "claim": "bug", "file_line": "a.py:1"}])),
+            expected_round=1,
+        )
+        self.assertFalse(r_sev["valid"])
+        self.assertEqual(r_sev["error"], "missing_required_finding_field:severity")
+
+        # missing claim on R1
+        r_clm = card_parse.extract_rba_card(
+            _card_block(_r1_card("a", "blocked", [{"id": "A-1", "severity": "high", "file_line": "a.py:1"}])),
+            expected_round=1,
+        )
+        self.assertFalse(r_clm["valid"])
+        self.assertEqual(r_clm["error"], "missing_required_finding_field:claim")
+
+        # missing location on R1
+        r_loc = card_parse.extract_rba_card(
+            _card_block(_r1_card("a", "blocked", [{"id": "A-1", "severity": "high", "claim": "bug", "evidence": "E1"}])),
+            expected_round=1,
+        )
+        self.assertFalse(r_loc["valid"])
+        self.assertEqual(r_loc["error"], "missing_required_finding_field:location")
+
+    def test_r1_corrupt_card_cannot_silent_pass_and_valid_card_counts_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            target = root / "repo"
+            target.mkdir()
+            _write_lf(target / "app.py", "def f():\n    return 1\n")
+            env = _isolated_env(root / "home")
+
+            # Case 1: 1-line pass + truncated/corrupt card -> MUST be RESOLVE_ANOMALIES_FIRST
+            ex_bad = root / "ex_bad"
+            ex_bad.mkdir()
+            _write_lf(ex_bad / "00-task.md", _base_task_md(target))
+            _write_lf(ex_bad / "r1-agent-a.md", "结论：无阻断\n\n" + _card_block(_r1_card("a", "pass")))
+            _write_lf(ex_bad / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n无阻断\n\n" + _card_block('{"schema_version":1,"round":1'))
+            rc_bad, p_bad = _run_check_round(ex_bad, env, "--expected-round", "1")
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(p_bad["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+            self.assertFalse(p_bad["status"]["b_analysis"]["r1_zero_findings"])
+            self.assertTrue(any("invalid_json" in a for a in p_bad["status"]["anomalies"]))
+
+            # Case 2: single-source valid R1 card with finding (no Markdown list in prose) -> NOT zero findings
+            ex_val = root / "ex_val"
+            ex_val.mkdir()
+            _write_lf(ex_val / "00-task.md", _base_task_md(target))
+            _write_lf(ex_val / "r1-agent-a.md", "结论：发现问题\n\n" + _card_block(_r1_card("a", "blocked", [{
+                "id": "A-1", "severity": "high", "evidence": "E1", "file_line": "app.py:1",
+                "claim": "edge bug", "fix": "handle none",
+            }])))
+            _write_lf(ex_val / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n无阻断\n\n" + _card_block(_r1_card("b", "pass")))
+            rc_v, p_v = _run_check_round(ex_val, env, "--expected-round", "1")
+            self.assertEqual(rc_v, 0)
+            self.assertEqual(p_v["status"]["b_analysis"]["r1_a_id_count"], 1)
+            self.assertFalse(p_v["status"]["b_analysis"]["r1_zero_findings"])
+            self.assertEqual(p_v["status"]["decision"], "R1_REVIEW_REQUIRED")
+
+    def test_r2_single_source_corrupt_blocked_and_verify_contradiction_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            target = root / "repo"
+            target.mkdir()
+            _write_lf(target / "app.py", "def f():\n    return 1\n")
+            env = _isolated_env(root / "home")
+
+            # R2 single-source valid card (no Markdown table) passes READY_FOR_FINAL
+            ex_r2_ok = root / "ex_r2_ok"
+            ex_r2_ok.mkdir()
+            _write_lf(ex_r2_ok / "00-task.md", _base_task_md(target))
+            _write_lf(ex_r2_ok / "r1-agent-a.md", "A-1 high app.py:1\n")
+            _write_lf(ex_r2_ok / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n零发现\n")
+            _write_lf(ex_r2_ok / "r2-agent-a.md", f"{ANCHOR_LINE}\n\n- A-1：高 PENDING_B\n")
+            _write_lf(ex_r2_ok / "r2-agent-b.md", f"{ANCHOR_LINE}\n全面达成一致（零剩余纷争）\n\n" + _card_block({
+                "schema_version": 1, "round": 2, "agent": "b", "verdict": "pass",
+                "findings": [{"id": "A-1", "severity": "high", "stance": "同意", "file_line": "app.py:1", "disposition": "采纳"}],
+            }))
+            rc_ok, p_ok = _run_check_round(ex_r2_ok, env, "--expected-round", "2")
+            self.assertEqual(rc_ok, 0, p_ok)
+            self.assertEqual(p_ok["status"]["decision"], "READY_FOR_FINAL")
+
+            # R2 corrupt card WITHOUT 4-col Markdown table -> blocked by anomaly
+            ex_r2_bad = root / "ex_r2_bad"
+            ex_r2_bad.mkdir()
+            _write_lf(ex_r2_bad / "00-task.md", _base_task_md(target))
+            _write_lf(ex_r2_bad / "r1-agent-a.md", "A-1 high app.py:1\n")
+            _write_lf(ex_r2_bad / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n零发现\n")
+            _write_lf(ex_r2_bad / "r2-agent-a.md", f"{ANCHOR_LINE}\n\n- A-1：高 PENDING_B\n")
+            _write_lf(ex_r2_bad / "r2-agent-b.md", f"{ANCHOR_LINE}\n全面达成一致（零剩余纷争）\n\n" + _card_block("{bad-json"))
+            rc_b, p_b = _run_check_round(ex_r2_bad, env, "--expected-round", "2")
+            self.assertEqual(rc_b, 1)
+            self.assertEqual(p_b["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+
+            # Verify-v1 header says PASS, but card verdict=blocked -> MUST NOT be VERIFY_PASS
+            ex_v = root / "ex_main" / "verify-v1"
+            ex_v.mkdir(parents=True)
+            _write_lf(ex_v / "00-task.md", (
+                "# verify\n\nprotocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\n"
+                "verify_mode=single_b\ndiff_complete=true\n"
+                f"- **目标项目绝对路径**：`{target.as_posix()}`\n"
+            ))
+            _write_lf(ex_v / "r1-agent-b.md", (
+                f"{BLIND_PROOF_LINE}\n改后复验通过（0 阻断，98/100）\n\n"
+                + _card_block(_r1_card("b", "blocked", [{
+                    "id": "B-1", "severity": "p0", "file_line": "app.py:1",
+                    "claim": "real crash", "fix": "guard",
+                }]))
+            ))
+            rc_v, p_v = _run_check_round(ex_v, env, "--expected-round", "1")
+            self.assertEqual(rc_v, 0)
+            self.assertEqual(p_v["status"]["decision"], "VERIFY_BLOCKED")
+
+            # Verify-v1 header says PASS, but card is corrupt -> RESOLVE_ANOMALIES_FIRST
+            _write_lf(ex_v / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n改后复验通过（0 阻断，98/100）\n\n" + _card_block("{broken"))
+            rc_vc, p_vc = _run_check_round(ex_v, env, "--expected-round", "1")
+            self.assertEqual(rc_vc, 1)
+            self.assertEqual(p_vc["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+
+    def test_card_render_outputs_roundtrip_through_round_parse_and_ledger(self) -> None:
+        from _audit_state import card_render
+
+        r1_c = _r1_card("a", "blocked", [{
+            "id": "A-1", "severity": "high", "evidence": "E1", "file_line": "src/app.py:42",
+            "claim": "missing guard", "fix": "add check",
+        }])
+        md1 = card_render.render_card_markdown(r1_c)
+        self.assertIn("| A-1 | 高 | `src/app.py:42` |", md1)
+
+        r2_c = {
+            "schema_version": 1, "round": 2, "agent": "b", "verdict": "pass",
+            "findings": [{
+                "id": "A-1", "severity": "high", "stance": "同意", "file_line": "src/app.py:42",
+                "claim": "confirmed", "fix": "add check", "disposition": "采纳",
+            }],
+        }
+        md2 = card_render.render_card_markdown(r2_c)
+        parsed_tbl = round_parse.parse_signoff_table(md2)
+        self.assertTrue(parsed_tbl["found"])
+        self.assertTrue(parsed_tbl["has_4col_row"])
+        self.assertTrue(parsed_tbl["has_md_table"])
+        self.assertEqual(parsed_tbl["rows"][0]["id"], "A-1")
+        self.assertEqual(parsed_tbl["rows"][0]["disposition"], "ADOPT")
+
+        rendered_from_txt, err = card_render.render_report_from_text(_card_block(r2_c), expected_round=2)
+        self.assertIsNone(err)
+        self.assertEqual(rendered_from_txt, md2)
+
+        bad_md, bad_err = card_render.render_report_from_text(_card_block("{corrupt"), expected_round=2)
+        self.assertIsNone(bad_md)
+        self.assertEqual(bad_err, "invalid_json")
+
+        plan_md = card_render.render_final_plan_skeleton([r1_c, r2_c], task_slug="demo-task")
+        led_parsed = round_ledger.parse_final_plan_dispositions(plan_md)
+        self.assertTrue(led_parsed["found"])
+        self.assertEqual(led_parsed["dispositions"], {"A-1": "ADOPT"})
+
+    def test_unclosed_truncated_card_fence_blocks_silent_pass_and_allows_md_fallback(self) -> None:
+        trunc_fence = '```json:rba-card\n{"schema_version":1,"round":1,"agent":"b","verdict":"blocked","findings":[{"id":"B-1","severity":"p0","claim":"truncated'
+        parsed_u = card_parse.extract_rba_card(f"{BLIND_PROOF_LINE}\n无阻断\n\n{trunc_fence}", expected_round=1)
+        self.assertTrue(parsed_u["present"])
+        self.assertFalse(parsed_u["valid"])
+        self.assertTrue(parsed_u["fallback_used"])
+        self.assertEqual(parsed_u["error"], "unclosed_card_fence")
+
+        # strip_rba_card_fences blanks unclosed tail while keeping line numbers & content above it
+        sample_unclosed = f"TOP_LINE\n{trunc_fence}\nSECOND_TAIL_LINE"
+        stripped = card_parse.strip_rba_card_fences(sample_unclosed)
+        self.assertIn("TOP_LINE", stripped)
+        self.assertNotIn("B-1", stripped)
+        self.assertNotIn("SECOND_TAIL_LINE", stripped)
+        self.assertEqual(stripped.count("\n"), sample_unclosed.count("\n"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            target = root / "repo"
+            target.mkdir()
+            _write_lf(target / "app.py", "def f():\n    return 1\n")
+            env = _isolated_env(root / "home")
+
+            # R1 single-source unclosed card MUST be RESOLVE_ANOMALIES_FIRST (never R1_FAST_CLOSE_ELIGIBLE)
+            ex_r1 = root / "ex_r1_unclosed"
+            ex_r1.mkdir()
+            _write_lf(ex_r1 / "00-task.md", _base_task_md(target))
+            _write_lf(ex_r1 / "r1-agent-a.md", "结论：无阻断\n\n" + _card_block(_r1_card("a", "pass")))
+            _write_lf(ex_r1 / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n无阻断\n\n{trunc_fence}")
+            rc1, p1 = _run_check_round(ex_r1, env, "--expected-round", "1")
+            self.assertEqual(rc1, 1)
+            self.assertEqual(p1["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+            self.assertFalse(p1["status"]["b_analysis"]["r1_zero_findings"])
+            self.assertTrue(any("unclosed_card_fence" in a for a in p1["status"]["anomalies"]))
+
+            # R2 single-source unclosed card WITHOUT 4-col MD table -> RESOLVE_ANOMALIES_FIRST
+            ex_r2_no_tbl = root / "ex_r2_no_tbl"
+            ex_r2_no_tbl.mkdir()
+            _write_lf(ex_r2_no_tbl / "00-task.md", _base_task_md(target))
+            _write_lf(ex_r2_no_tbl / "r1-agent-a.md", "A-1 high app.py:1\n")
+            _write_lf(ex_r2_no_tbl / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n零发现\n")
+            _write_lf(ex_r2_no_tbl / "r2-agent-a.md", f"{ANCHOR_LINE}\n\n- A-1：高 PENDING_B\n")
+            _write_lf(ex_r2_no_tbl / "r2-agent-b.md", f"{ANCHOR_LINE}\n全面达成一致（零剩余纷争）\n\n{trunc_fence}")
+            rc2a, p2a = _run_check_round(ex_r2_no_tbl, env, "--expected-round", "2")
+            self.assertEqual(rc2a, 1)
+            self.assertEqual(p2a["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+
+            # R2 with valid 4-col MD table above unclosed trailing card -> manual fallback READY_FOR_FINAL
+            ex_r2_fb = root / "ex_r2_fb"
+            ex_r2_fb.mkdir()
+            _write_lf(ex_r2_fb / "00-task.md", _base_task_md(target))
+            _write_lf(ex_r2_fb / "r1-agent-a.md", "A-1 high app.py:1\n")
+            _write_lf(ex_r2_fb / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n零发现\n")
+            _write_lf(ex_r2_fb / "r2-agent-a.md", f"{ANCHOR_LINE}\n\n- A-1：高 PENDING_B\n")
+            _write_lf(ex_r2_fb / "r2-agent-b.md", (
+                f"{ANCHOR_LINE}\n全面达成一致（零剩余纷争）\n\n"
+                "| 编号 | 表态枚举 | 独立定位或可描述E1观测 | 最终处置建议 |\n"
+                "| :--- | :---: | :--- | :---: |\n"
+                "| A-1 | 同意 | app.py:1 | 采纳 |\n\n"
+                f"{trunc_fence}"
+            ))
+            rc2b, p2b = _run_check_round(ex_r2_fb, env, "--expected-round", "2")
+            self.assertEqual(rc2b, 0, p2b)
+            self.assertEqual(p2b["status"]["decision"], "READY_FOR_FINAL")
+
+            # Verify PASS header + unclosed trailing card -> RESOLVE_ANOMALIES_FIRST (never VERIFY_PASS)
+            ex_v = root / "ex_main" / "verify-v1"
+            ex_v.mkdir(parents=True)
+            _write_lf(ex_v / "00-task.md", (
+                "# verify\n\nprotocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\n"
+                "verify_mode=single_b\ndiff_complete=true\n"
+                f"- **目标项目绝对路径**：`{target.as_posix()}`\n"
+            ))
+            _write_lf(ex_v / "r1-agent-b.md", f"{BLIND_PROOF_LINE}\n改后复验通过（0 阻断，98/100）\n\n{trunc_fence}")
+            rcv, pv = _run_check_round(ex_v, env, "--expected-round", "1")
+            self.assertEqual(rcv, 1)
+            self.assertEqual(pv["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+
+    def test_final_plan_minimal_id_disposition_card_compatible_without_override(self) -> None:
+        minimal_plan = (
+            "# 终审方案\n\n"
+            + _card_block({
+                "schema_version": 1,
+                "round": 2,
+                "agent": "a",
+                "verdict": "pass",
+                "findings": [{"id": "A-1", "disposition": "采纳 [USER-APPROVED]"}],
+            })
+        )
+        c_disps, c_invalid = card_parse.extract_card_plan_dispositions(minimal_plan)
+        self.assertEqual(c_disps, {"A-1": {"ADOPT"}})
+        self.assertEqual(c_invalid, set())
+        led_tbl = round_ledger.parse_final_plan_dispositions(minimal_plan)
+        self.assertTrue(led_tbl["found"])
+        self.assertEqual(led_tbl["dispositions"], {"A-1": "ADOPT"})
+        self.assertEqual(led_tbl["override_ids"], set())
+
+
 if __name__ == "__main__":
     unittest.main()

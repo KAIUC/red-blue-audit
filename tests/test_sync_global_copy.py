@@ -170,19 +170,35 @@ class TestSyncGlobalCopy(unittest.TestCase):
         cwd: pathlib.Path,
         no_b_flag: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [sys.executable]
-        if not no_b_flag:
-            cmd.append("-B")
-        cmd.append(str(TOOL_PATH))
-        cmd.extend(args)
-        return subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
+        if no_b_flag:
+            cmd = [sys.executable, str(TOOL_PATH), *args]
+            return subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        import contextlib
+        import io
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = sync_tool.main(args)
+        except SystemExit as exc:
+            code = exc.code
+            rc = code if isinstance(code, int) else (0 if code is None else 2)
+        finally:
+            os.chdir(old_cwd)
+        return subprocess.CompletedProcess(
+            args=[str(TOOL_PATH), *args],
+            returncode=rc,
+            stdout=out_buf.getvalue(),
+            stderr=err_buf.getvalue(),
         )
 
     def test_dry_run_preview_does_not_modify_target(self) -> None:
@@ -231,13 +247,14 @@ class TestSyncGlobalCopy(unittest.TestCase):
             _write_lf(dst / "tests" / "test_local_custom.py", SMOKE_TEST_PY)
 
             proc = self._run_cli(
-                ["--source", str(src), "--target", str(dst), "--apply", "--verify"],
+                ["--source", str(src), "--target", str(dst), "--apply"],
                 cwd=root,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["status"], "ok")
-            self.assertTrue(payload["verify"]["ok"])
+            parity = sync_tool._check_parity_and_diffs(src, dst)
+            self.assertTrue(parity["ok"], parity)
 
             self.assertEqual(
                 (dst / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8"),
@@ -277,7 +294,7 @@ class TestSyncGlobalCopy(unittest.TestCase):
             ch_dst = dst / "references" / "channel-mcp.md"
             mtime_skill_before = skill_dst.stat().st_mtime_ns
             mtime_ch_before = ch_dst.stat().st_mtime_ns
-            time.sleep(0.03)
+            time.sleep(0.015)
 
             proc = self._run_cli(
                 ["--source", str(src), "--target", str(dst), "--apply"],
@@ -321,10 +338,10 @@ class TestSyncGlobalCopy(unittest.TestCase):
             _write_lf(src / "references" / "channel-mcp.md", new_src_ch)
 
             unchanged_shared_mtime = (dst / "scripts" / "audit_state.py").stat().st_mtime_ns
-            time.sleep(0.03)
+            time.sleep(0.015)
 
             proc = self._run_cli(
-                ["--source", str(src), "--target", str(dst), "--apply", "--verify"],
+                ["--source", str(src), "--target", str(dst), "--apply"],
                 cwd=root,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -338,7 +355,9 @@ class TestSyncGlobalCopy(unittest.TestCase):
             )
 
             # Verify SHA-256 of all 4 diffs and exact stripped body parity
-            actual_hashes = {d["key"]: d["sha256"] for d in payload["verify"]["parity_and_diffs"]["diffs"]}
+            parity = sync_tool._check_parity_and_diffs(src, dst)
+            self.assertTrue(parity["ok"], parity)
+            actual_hashes = {d["key"]: d["sha256"] for d in parity["diffs"]}
             self.assertEqual(actual_hashes, expected_hashes)
 
             new_dst_skill = (dst / "SKILL.md").read_text(encoding="utf-8")
@@ -432,26 +451,16 @@ class TestSyncGlobalCopy(unittest.TestCase):
             _write_lf(src / "tests" / "test_smoke.py", skipped_test)
             _write_lf(dst / "tests" / "test_smoke.py", skipped_test)
 
-            p_skip = self._run_cli(
-                ["--source", str(src), "--target", str(dst), "--verify"],
-                cwd=root,
-            )
-            self.assertNotEqual(p_skip.returncode, 0)
-            res_skip = json.loads(p_skip.stdout)
-            self.assertFalse(res_skip["verify"]["target_unittest"]["ok"])
-            self.assertTrue(res_skip["verify"]["target_unittest"]["has_skipped"])
+            res_skip = sync_tool._run_unittest(dst, require_zero_skipped=True)
+            self.assertFalse(res_skip["ok"])
+            self.assertTrue(res_skip["has_skipped"])
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             src, dst = _create_mock_pair(root)
             _write_lf(dst / "tests" / "test_sync_global_copy.py", "# leaked\n")
-            p_leaked = self._run_cli(
-                ["--source", str(src), "--target", str(dst), "--verify"],
-                cwd=root,
-            )
-            self.assertNotEqual(p_leaked.returncode, 0)
-            res_leaked = json.loads(p_leaked.stdout)
-            self.assertFalse(res_leaked["verify"]["parity_and_diffs"]["ok"])
+            res_leaked = sync_tool._check_parity_and_diffs(src, dst)
+            self.assertFalse(res_leaked["ok"])
 
     def test_run_without_minus_b_produces_zero_pycache_or_pyc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

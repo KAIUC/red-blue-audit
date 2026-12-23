@@ -496,12 +496,14 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
     Sole deterministic authority alongside explicit ASCII protocol markers.
     """
     from _audit_state import card_parse
+    card_meta = card_parse.extract_rba_card(b_text, expected_round=2)
     card_rows = card_parse.extract_b_card_signoff_rows(b_text)
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     card_seen: set[str] = set()
     auth_card_idx: dict[str, int] = {}
     md_seen: set[str] = set()
+    md_4col_seen = False
     fallback_card_rows: list[dict[str, Any]] = []
     duplicate_ids: list[str] = []
     for _cr in card_rows:
@@ -561,6 +563,8 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         stance_cat, stance_tok = _normalize_stance(cells[1])
         evidence = cells[2] if len(cells) >= 3 else ""
         has_disp_col = len(cells) >= 4
+        if has_disp_col:
+            md_4col_seen = True
         disposition_raw = cells[3] if has_disp_col else ""
         disp_set = _extract_all_dispositions(disposition_raw) if has_disp_col else set()
         disposition = next(iter(disp_set)) if len(disp_set) == 1 else None
@@ -602,6 +606,10 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         "found": bool(rows),
         "has_formal_header": has_formal_header,
         "has_4col_row": any(r["has_disp_col"] for r in rows),
+        "has_md_table": md_4col_seen,
+        "card_present": bool(card_meta["present"]),
+        "card_valid": bool(card_meta["valid"]),
+        "card_error": card_meta["error"],
         "rows": rows,
         "duplicate_ids": duplicate_ids,
         "table_line_nos": table_line_nos,

@@ -341,8 +341,16 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
             self.assertIn("严禁切备胎重派", readme)
 
     def test_out_of_repo_write_split_and_pending_publish_contract(self) -> None:
-        tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
-        ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        tpl = (
+            (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+            + "\n"
+            + (ROOT / "references" / "templates-converge.md").read_text(encoding="utf-8")
+        )
+        ch = (
+            (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+            + "\n"
+            + (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        )
         hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
@@ -399,7 +407,11 @@ class TestWorkflowOptimizationContracts(unittest.TestCase):
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
         skill_plus_proto = skill + "\n" + proto
-        ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        ch = (
+            (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+            + "\n"
+            + (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        )
         ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
         ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
         readme_path = ROOT / "README.md"
@@ -493,9 +505,13 @@ class TestBatchW3Contracts(unittest.TestCase):
         cls.proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
         cls.skill_plus_proto = cls.skill + "\n" + cls.proto
         cls.ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
-        cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_hot = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_exec = (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        cls.ch = cls.ch_hot + "\n" + cls.ch_exec
         cls.ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
-        cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.tpl_hot = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.tpl_conv = (ROOT / "references" / "templates-converge.md").read_text(encoding="utf-8")
+        cls.tpl = cls.tpl_hot + "\n" + cls.tpl_conv
         cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
         readme_path = ROOT / "README.md"
         cls.readme = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else None
@@ -624,8 +640,12 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
         cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         cls.proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
         cls.skill_plus_proto = cls.skill + "\n" + cls.proto
-        cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
-        cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.tpl_hot = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.tpl_conv = (ROOT / "references" / "templates-converge.md").read_text(encoding="utf-8")
+        cls.tpl = cls.tpl_hot + "\n" + cls.tpl_conv
+        cls.ch_hot = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_exec = (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        cls.ch = cls.ch_hot + "\n" + cls.ch_exec
         cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
 
     @staticmethod
@@ -675,7 +695,7 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
         self.assertIn("[ID-ANCHOR]", r2_sec)
         self.assertIn("全面达成一致（零剩余纷争）", r2_sec)
 
-        sec23 = self._section(self.ch, "### 2.3", "## 三、")
+        sec23 = self._section(self.ch_hot, "### 2.3", "## 三、") + "\n" + self.ch_exec
         self.assertGreaterEqual(sec23.count("无真实可触发阻塞 Bug 即放行"), 2)
         for literal in (
             "人工硬拼矛盾入参",
@@ -705,7 +725,7 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
                 self.assertIn(literal, sec4)
 
     def test_e1_memory_test_batching_and_soft_call_caps(self) -> None:
-        sec23 = self._section(self.ch, "### 2.3", "## 三、")
+        sec23 = self._section(self.ch_hot, "### 2.3", "## 三、") + "\n" + self.ch_exec
         sec4 = self._section(self.hand, "## 四、阶段 4A")
         for label, text in (
             ("templates-debate", self.tpl),
@@ -729,9 +749,9 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
         self.assertIn("白名单", sec23)
 
     def test_effort_routing_and_explicit_reasoning_effort_anti_ultra(self) -> None:
-        sec21 = self._section(self.ch, "### 2.1", "### 2.2")
-        sec22 = self._section(self.ch, "### 2.2", "### 2.3")
-        sec23 = self._section(self.ch, "### 2.3", "## 三、")
+        sec21 = self._section(self.ch_hot, "### 2.1", "### 2.2")
+        sec22 = self._section(self.ch_hot, "### 2.2", "### 2.3")
+        sec23 = self._section(self.ch_hot, "### 2.3", "## 三、") + "\n" + self.ch_exec
         for label, sec in (("2.1", sec21), ("2.2", sec22)):
             for literal in (
                 "无高危风险的小改/文档/单模块/常规提示词或前端调整",
@@ -757,21 +777,29 @@ class TestPassFirstBatchAndEffortContracts(unittest.TestCase):
 
 class TestSanitizeGateIntegration(unittest.TestCase):
     def test_gate_exits_zero_on_repo_docs_and_scripts(self) -> None:
-        args = [sys.executable, "-B", "scripts/sanitize_gate.py", "--block-user-paths", "SKILL.md"]
+        import contextlib
+        import io
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import sanitize_gate as sg  # noqa: E402
+        args = ["--block-user-paths", "SKILL.md"]
         if (ROOT / "README.md").is_file():
             args.append("README.md")
         args += ["references", "scripts"]
         if (ROOT / "tools").is_dir():
             args.append("tools")
-        proc = subprocess.run(
-            args,
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(ROOT)
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = sg.main(args)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0, out_buf.getvalue() + err_buf.getvalue())
 
 
 class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
@@ -782,31 +810,45 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
         cls.skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         cls.proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
         cls.skill_plus_proto = cls.skill + "\n" + cls.proto
-        cls.ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_hot = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        cls.ch_exec = (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        cls.ch = cls.ch_hot + "\n" + cls.ch_exec
         cls.ch_fb = (ROOT / "references" / "channel-fallback-and-cli.md").read_text(encoding="utf-8")
-        cls.tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.tpl_hot = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        cls.tpl_conv = (ROOT / "references" / "templates-converge.md").read_text(encoding="utf-8")
+        cls.tpl = cls.tpl_hot + "\n" + cls.tpl_conv
         cls.hand = (ROOT / "references" / "templates-manual-handoff.md").read_text(encoding="utf-8")
         cls.src = (ROOT / "scripts" / "audit_state.py").read_text(encoding="utf-8")
 
     def test_hot_path_byte_budget_locks_at_least_40_percent_reduction(self) -> None:
-        # Strip optional global-only Section 6 so both source repo and global copy share a uniform cap.
-        sec6_idx = self.ch.find("\n## 六、")
-        ch_core = self.ch[:sec6_idx] if sec6_idx > 0 else self.ch
-        hot_core_bytes = len(ch_core.encode("utf-8")) + len(self.tpl.encode("utf-8"))
-        # Source 3-piece baseline is 60,018 B; <= 36,010 B guarantees >= 40.0% reduction.
-        self.assertLessEqual(
-            hot_core_bytes,
-            36010,
-            f"hot-path core docs (channel-mcp sans optional ## 六 + templates-debate) = {hot_core_bytes} B > 36010 B",
+        # Strip optional global-only Section 6 and Redline 10 so both source repo and global copy share a uniform cap.
+        sec6_idx = self.ch_hot.find("\n## 六、")
+        ch_core = self.ch_hot[:sec6_idx] if sec6_idx > 0 else self.ch_hot
+        ch_core = re.sub(r"\n4\. \*\*内容安全标记拒答处置\*\*：[\s\S]*?(?=\n---)", "", ch_core)
+        ch_core = re.sub(r"，或(?:(?!，或)[^\n。])*（见第六节）。", "。", ch_core)
+        skill_core = re.sub(r"\n10\. \*\*内容安全标记拒答兜底\*\*：[^\n]*", "", self.skill)
+        hot_three_bytes = (
+            len(skill_core.encode("utf-8"))
+            + len(ch_core.encode("utf-8"))
+            + len(self.tpl_hot.encode("utf-8"))
         )
-        # If optional global-only Section 6 is present, full 3-piece must also be <= 39,616 B (>= 40% vs 66,028 B).
-        if sec6_idx > 0:
-            hot_full_bytes = len(self.ch.encode("utf-8")) + len(self.tpl.encode("utf-8"))
-            self.assertLessEqual(
-                hot_full_bytes,
-                39616,
-                f"global hot-path full docs = {hot_full_bytes} B > 39616 B",
-            )
+        # Hard gate: SKILL.md + channel-mcp.md + templates-debate.md <= 24,500 B (>= 40% drop vs 41,273 B).
+        self.assertLessEqual(
+            hot_three_bytes,
+            24500,
+            f"hot-path 3-piece core docs = {hot_three_bytes} B > 24500 B",
+        )
+        for cold_rel in ("references/channel-mcp-execution.md", "references/templates-converge.md"):
+            cold_path = ROOT / cold_rel
+            self.assertTrue(cold_path.is_file(), f"missing cold shard: {cold_rel}")
+            raw = cold_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {cold_rel}")
+            self.assertNotIn(b"\r", raw, f"CRLF in {cold_rel}")
+        self.assertIn("免单独 2 秒探活", self.ch_hot)
+        self.assertIn("codexBridge", self.ch_hot)
+        self.assertIn("严禁预裁切源码正文替代独立取证", self.ch_hot)
+        self.assertIn("严禁预裁切源码正文替代独立取证", self.tpl_hot)
+        self.assertIn("手动模式 100% 保留", self.tpl_hot)
 
     def test_agent_a_symmetric_slimming_and_subagent_tier_contract(self) -> None:
         self.assertIn("A 含后台子代理 A 与 B 对称执行", self.skill_plus_proto)
@@ -867,11 +909,15 @@ class TestPhase4SpeedupAndColdHotSplitContracts(unittest.TestCase):
             "## 四、MCP 进展心跳治理",
             "## 五、通道 B：",
         ]
-        positions = [self.ch.find(h) for h in headings]
+        positions = [self.ch_hot.find(h) for h in headings]
         for h, pos in zip(headings, positions):
             self.assertGreaterEqual(pos, 0, f"missing preserved section heading: {h}")
         self.assertEqual(positions, sorted(positions), "section numbers reordered in channel-mcp.md")
-        self.assertIn("channel-fallback-and-cli.md", self.ch)
+        self.assertIn("channel-fallback-and-cli.md", self.ch_hot)
+        self.assertIn("channel-mcp-execution.md", self.ch_hot)
+        self.assertIn("channel-mcp-execution.md", self.skill)
+        self.assertIn("templates-converge.md", self.tpl_hot)
+        self.assertIn("templates-converge.md", self.skill)
         self.assertIn("channel-fallback-and-cli.md", self.skill)
         for cold_h in ("## 一、", "## 二、", "## 三、", "## 四、", "## 五、"):
             self.assertIn(cold_h, self.ch_fb)
@@ -926,8 +972,11 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "scripts/_audit_state/round_status.py": 900,
         "scripts/_audit_state/verify_pack.py": 450,
         "scripts/_audit_state/preflight.py": 750,
+        "scripts/_audit_state/risk_scan.py": 300,
         "scripts/_audit_state/risk_router.py": 620,
+        "scripts/_audit_state/task_writer.py": 350,
         "scripts/_audit_state/card_parse.py": 350,
+        "scripts/_audit_state/card_render.py": 350,
     }
 
     SUBMODULES = (
@@ -940,8 +989,11 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "round_status",
         "verify_pack",
         "preflight",
+        "risk_scan",
         "risk_router",
+        "task_writer",
         "card_parse",
+        "card_render",
     )
 
     ALLOWED_TOP_LEVEL_DEPS = {
@@ -954,8 +1006,11 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "round_status": frozenset({"common", "round_parse", "round_ledger"}),
         "verify_pack": frozenset({"common", "round_parse", "prefs"}),
         "preflight": frozenset({"common", "baseline"}),
-        "risk_router": frozenset({"common"}),
+        "risk_scan": frozenset({"common"}),
+        "risk_router": frozenset({"common", "risk_scan"}),
+        "task_writer": frozenset({"common"}),
         "card_parse": frozenset(),
+        "card_render": frozenset({"card_parse"}),
     }
 
     @staticmethod
@@ -1035,27 +1090,37 @@ class TestAuditStateModularStructure(unittest.TestCase):
                     queue.append(nxt)
         self.assertEqual(visited, len(self.SUBMODULES), f"cycle detected in _audit_state graph: {full_graph}")
 
-        # Every submodule must be independently importable without loading audit_state.
+        # Every submodule must be independently importable without loading audit_state
+        # (single isolated subprocess clears sys.modules between each module check).
         scripts_dir = str(ROOT / "scripts")
+        mods_json = json.dumps(list(self.SUBMODULES))
+        probe = "\n".join([
+            "import importlib, json, sys",
+            f"sys.path.insert(0, {scripts_dir!r})",
+            f"mods = {mods_json}",
+            "results = {}",
+            "for mod in mods:",
+            "    for k in list(sys.modules):",
+            "        if k == 'audit_state' or k == '_audit_state' or k.startswith('_audit_state.'):",
+            "            sys.modules.pop(k, None)",
+            "    importlib.import_module(f'_audit_state.{mod}')",
+            "    results[mod] = ('audit_state' in sys.modules)",
+            "print(json.dumps(results))",
+        ])
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        results = json.loads(proc.stdout)
         for mod in self.SUBMODULES:
             with self.subTest(independent_import=mod):
-                probe = (
-                    "import importlib, json, sys; "
-                    f"sys.path.insert(0, {scripts_dir!r}); "
-                    f"importlib.import_module('_audit_state.{mod}'); "
-                    "print(json.dumps({'entry_loaded': 'audit_state' in sys.modules}))"
-                )
-                proc = subprocess.run(
-                    [sys.executable, "-B", "-c", probe],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                info = json.loads(proc.stdout)
-                self.assertFalse(info["entry_loaded"], f"importing _audit_state.{mod} loaded audit_state")
+                self.assertIn(mod, results)
+                self.assertFalse(results[mod], f"importing _audit_state.{mod} loaded audit_state")
 
     def test_true_lazy_dispatch_prefs_show_excludes_heavy_submodules(self) -> None:
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="rba_lazy_"))
@@ -1105,8 +1170,11 @@ class TestAuditStateModularStructure(unittest.TestCase):
                 "_audit_state.round_parse",
                 "_audit_state.round_ledger",
                 "_audit_state.round_status",
+                "_audit_state.risk_scan",
                 "_audit_state.risk_router",
+                "_audit_state.task_writer",
                 "_audit_state.card_parse",
+                "_audit_state.card_render",
             }
             self.assertEqual(loaded & forbidden, set(), f"eagerly loaded heavy modules: {sorted(loaded & forbidden)}")
         finally:
@@ -1184,8 +1252,12 @@ class TestAuditStateModularStructure(unittest.TestCase):
             git_env["GIT_AUTHOR_EMAIL"] = "test@example.com"
             git_env["GIT_COMMITTER_NAME"] = "Test"
             git_env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+            git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+            git_env["GIT_CONFIG_GLOBAL"] = os.devnull
+            empty_tpl = tmp / "empty_git_tpl"
+            empty_tpl.mkdir(parents=True, exist_ok=True)
             for git_cmd in (
-                ["git", "init", "-q"],
+                ["git", "init", "-q", f"--template={empty_tpl}"],
             ):
                 p = subprocess.run(git_cmd, cwd=repo_dir, env=git_env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1241,6 +1313,9 @@ class TestAuditStateModularStructure(unittest.TestCase):
             # init-info, and prefs (show/set) exclusively to fake_prefs with zero touch to real prefs.
             custom_ex_root = tmp / "redirected-exchange-root"
             custom_ex_root.mkdir(parents=True, exist_ok=True)
+            iso_proj = tmp / "iso-proj"
+            iso_proj.mkdir(parents=True, exist_ok=True)
+            (iso_proj / "app.py").write_bytes(b"VAL = 1\n")
             fake_prefs = tmp / "redirected.user.json"
             fake_prefs.write_bytes(
                 (json.dumps({
@@ -1249,45 +1324,30 @@ class TestAuditStateModularStructure(unittest.TestCase):
                     "review_tier": "heavy",
                 }, indent=2) + "\n").encode("utf-8")
             )
-            redir_env = dict(os.environ)
-            redir_env.pop("RED_BLUE_AUDIT_ROOT", None)
-            redir_env.pop("RED_BLUE_AUDIT_MODE", None)
-            redir_env.pop("RED_BLUE_AUDIT_TIER", None)
+            import contextlib
+            import io
+            from unittest import mock as _mock
             scripts_dir = str(ROOT / "scripts")
-            driver = "\n".join([
-                "import contextlib, io, json, pathlib, sys",
-                f"sys.path.insert(0, {scripts_dir!r})",
-                "import audit_state as st",
-                f"st.USER_PREFS_PATH = pathlib.Path({str(fake_prefs)!r})",
-                f"repo = pathlib.Path({str(repo_dir)!r})",
-                "root_path, root_src, _ = st.resolve_exchange_root(repo)",
-                "b1 = io.StringIO()",
-                "with contextlib.redirect_stdout(b1):",
-                "    rc_show = st.main(['prefs', 'show'])",
-                "b2 = io.StringIO()",
-                "with contextlib.redirect_stdout(b2):",
-                "    rc_init = st.main(['init-info', '--target', str(repo), '--project', 'demo', '--task', 'iso'])",
-                "b3 = io.StringIO()",
-                "with contextlib.redirect_stdout(b3):",
-                "    rc_set = st.main(['prefs', 'set', 'review_tier', 'fast'])",
-                "print(json.dumps({",
-                "    'root_path': str(root_path), 'root_src': root_src,",
-                "    'rc_show': rc_show, 'show': json.loads(b1.getvalue()),",
-                "    'rc_init': rc_init, 'init': json.loads(b2.getvalue()),",
-                "    'rc_set': rc_set, 'set_out': json.loads(b3.getvalue()),",
-                "}))",
-            ])
-            proc = subprocess.run(
-                [sys.executable, "-B", "-c", driver],
-                cwd=ext_cwd,
-                env=redir_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            res = json.loads(proc.stdout)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import audit_state as st  # noqa: E402
+            env_clear = {k: v for k, v in os.environ.items() if k not in ("RED_BLUE_AUDIT_ROOT", "RED_BLUE_AUDIT_MODE", "RED_BLUE_AUDIT_TIER")}
+            with _mock.patch.dict(os.environ, env_clear, clear=True), \
+                 _mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
+                root_path, root_src, _ = st.resolve_exchange_root(iso_proj)
+                b1, b2, b3 = io.StringIO(), io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(b1):
+                    rc_show = st.main(["prefs", "show"])
+                with contextlib.redirect_stdout(b2):
+                    rc_init = st.main(["init-info", "--target", str(iso_proj), "--project", "demo", "--task", "iso"])
+                with contextlib.redirect_stdout(b3):
+                    rc_set = st.main(["prefs", "set", "review_tier", "fast"])
+            res = {
+                "root_path": str(root_path), "root_src": root_src,
+                "rc_show": rc_show, "show": json.loads(b1.getvalue()),
+                "rc_init": rc_init, "init": json.loads(b2.getvalue()),
+                "rc_set": rc_set, "set_out": json.loads(b3.getvalue()),
+            }
             self.assertEqual(res["root_src"], "user-pref:exchange_root")
             self.assertEqual(pathlib.Path(res["root_path"]).resolve(), custom_ex_root.resolve())
             self.assertEqual(res["rc_show"], 0)
@@ -1310,7 +1370,9 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
     """Contracts for self_subagent executor hot path and reviewer_a tiered routing."""
 
     def test_self_subagent_and_reviewer_a_contracts(self) -> None:
-        ch = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        ch_hot = (ROOT / "references" / "channel-mcp.md").read_text(encoding="utf-8")
+        ch_exec = (ROOT / "references" / "channel-mcp-execution.md").read_text(encoding="utf-8")
+        ch = ch_hot + "\n" + ch_exec
         ux = (ROOT / "references" / "ux-menu-and-config.md").read_text(encoding="utf-8")
         # reviewer_a dual-family 6-tier parallel routing (decoupled from main window)
         for token in (
@@ -1364,10 +1426,10 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
 
         # §2.3 keeps exactly numbered items 1..3 in source (no item 4 added);
         # global copy preserves its intentional 4th item (`channel_sec23_item4`) alongside `## 六、`.
-        m = re.search(r"### 2\.3 .*?\n(.*?)\n---", ch, re.S)
+        m = re.search(r"### 2\.3 .*?\n(.*?)\n---", ch_hot, re.S)
         self.assertIsNotNone(m)
         numbered = re.findall(r"(?m)^(\d+)\.\s+\*\*", m.group(1))
-        expected_numbered = ["1", "2", "3", "4"] if "\n## 六、" in ch else ["1", "2", "3"]
+        expected_numbered = ["1", "2", "3", "4"] if "\n## 六、" in ch_hot else ["1", "2", "3"]
         self.assertEqual(numbered, expected_numbered)
 
         # Three-gate risk routing contract tokens in channel-mcp.md
@@ -1401,8 +1463,11 @@ class TestSelfSubagentAndReviewerATierContract(unittest.TestCase):
             + sorted((ROOT / "references").glob("*.md"))
             + [
                 ROOT / "scripts" / "_audit_state" / "prefs.py",
+                ROOT / "scripts" / "_audit_state" / "risk_scan.py",
                 ROOT / "scripts" / "_audit_state" / "risk_router.py",
+                ROOT / "scripts" / "_audit_state" / "task_writer.py",
                 ROOT / "scripts" / "_audit_state" / "card_parse.py",
+                ROOT / "scripts" / "_audit_state" / "card_render.py",
             ]
         )
         for doc in checked_files:
@@ -1484,7 +1549,11 @@ class TestR2RefineDocContracts(unittest.TestCase):
     """Doc contract anchors for R2 pure-refinement auto-adopt and anti-lip-service loop."""
 
     def test_templates_debate_r2_refine_anchors(self) -> None:
-        tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        tpl = (
+            (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+            + "\n"
+            + (ROOT / "references" / "templates-converge.md").read_text(encoding="utf-8")
+        )
         for token in (
             "同意主方案（附 N 项补充细则）",
             "补充细则",

@@ -46,35 +46,31 @@ class TestOnboardingHook(unittest.TestCase):
     def test_subprocess_cli_and_env_override(self) -> None:
         script = SCRIPTS_DIR / "onboarding_hook.py"
         with tempfile.TemporaryDirectory() as td:
-            target = pathlib.Path(td) / "user.json"
-            env = os.environ.copy()
-            env[oh.ENV_PREFS_PATH] = str(target)
+            target_missing = pathlib.Path(td) / "user_missing.json"
+            target_present = pathlib.Path(td) / "user_present.json"
+            target_present.write_text('{"default_mode": "ask"}\n', encoding="utf-8", newline="\n")
+            env_missing = {**os.environ, oh.ENV_PREFS_PATH: str(target_missing)}
+            env_present = {**os.environ, oh.ENV_PREFS_PATH: str(target_present)}
 
-            res_missing = subprocess.run(
+            p_missing = subprocess.Popen(
                 [sys.executable, "-B", str(script)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=env,
-                check=False,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", env=env_missing,
             )
-            self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
-            self.assertEqual(len(res_missing.stdout.splitlines()), 1)
-            self.assertIn("一键直跑", res_missing.stdout)
-            self.assertIn("红蓝对抗 <你的任务>", res_missing.stdout)
-            self.assertFalse(target.exists())
-
-            target.write_text('{"default_mode": "ask"}\n', encoding="utf-8", newline="\n")
-            res_present = subprocess.run(
+            p_present = subprocess.Popen(
                 [sys.executable, "-B", str(script)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=env,
-                check=False,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", env=env_present,
             )
-            self.assertEqual(res_present.returncode, 0, res_present.stderr)
-            self.assertEqual(res_present.stdout, "")
+            out_m, err_m = p_missing.communicate(timeout=15)
+            out_p, err_p = p_present.communicate(timeout=15)
+            self.assertEqual(p_missing.returncode, 0, err_m)
+            self.assertEqual(len(out_m.splitlines()), 1)
+            self.assertIn("一键直跑", out_m)
+            self.assertIn("红蓝对抗 <你的任务>", out_m)
+            self.assertFalse(target_missing.exists())
+            self.assertEqual(p_present.returncode, 0, err_p)
+            self.assertEqual(out_p, "")
 
 
 if __name__ == "__main__":

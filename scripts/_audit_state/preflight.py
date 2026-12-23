@@ -14,32 +14,108 @@ from typing import Any, Optional
 
 from _audit_state.common import _load_sanitize_gate_module, _normalize_path_key
 from _audit_state.baseline import (
-    _parse_porcelain_display_lines, baseline_incomplete_reasons, compute_baseline,
-    compute_changed_files, diff_baselines, load_saved_baseline,
+    _parse_porcelain_display_lines, _read_local_git_head, baseline_incomplete_reasons,
+    compute_baseline, compute_changed_files, diff_baselines, load_saved_baseline,
 )
 
 
-def _count_text_lines(path: pathlib.Path) -> Optional[int]:
-    """Count lines of a readable regular text file; None when unavailable/binary."""
+_SANITIZE_GATE_CACHE: Any = None
+
+
+def _get_sanitize_gate() -> Any:
+    global _SANITIZE_GATE_CACHE
+    if _SANITIZE_GATE_CACHE is None:
+        _SANITIZE_GATE_CACHE = _load_sanitize_gate_module()
+    return _SANITIZE_GATE_CACHE
+
+
+_PYCACHE_HARD_SKIP_DIRS = frozenset({".git"})
+_PYCACHE_PRUNABLE_DIRS = frozenset({
+    "node_modules", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
+    "dist", "build", ".next", ".nuxt", "target", "out", "coverage",
+    "vendor", ".cache", ".parcel-cache", ".gradle", ".idea", ".vscode",
+})
+
+
+def _read_file_once_cached(
+    path: pathlib.Path,
+    cache: dict[tuple[str, int, int], dict[str, Any]],
+    max_bytes: int,
+) -> dict[str, Any]:
+    """Single-pass bounded read keyed by (path, mtime_ns, size) for one preflight call."""
     try:
         lst = os.lstat(path)
-    except OSError:
-        return None
+    except OSError as exc:
+        return {"status": "missing", "error": exc.__class__.__name__}
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        return None
+        return {"status": "non_regular"}
+    key = (str(path), int(lst.st_mtime_ns), int(lst.st_size))
+    if (hit := cache.get(key)) is not None:
+        return hit
     try:
-        raw = path.read_bytes()
-    except OSError:
+        with path.open("rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                rec: dict[str, Any] = {"status": "non_regular"}
+            elif fst.st_size > max_bytes:
+                rec = {"status": "oversized"}
+            else:
+                raw = fh.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    rec = {"status": "oversized"}
+                elif b"\x00" in raw:
+                    rec = {"status": "binary"}
+                else:
+                    has_bom, has_crlf = raw.startswith(b"\xef\xbb\xbf"), b"\r" in raw
+                    try:
+                        text, invalid_utf8 = raw.decode("utf-8-sig"), False
+                        line_count = len(text.splitlines()) if raw else 0
+                    except UnicodeDecodeError:
+                        text, invalid_utf8 = None, True
+                        line_count = len(raw.decode("utf-8", errors="replace").splitlines()) if raw else 0
+                    rec = {"status": "ok", "has_bom": has_bom, "has_crlf": has_crlf,
+                           "invalid_utf8": invalid_utf8, "text": text, "line_count": line_count}
+    except OSError as exc:
+        rec = {"status": "io_error", "error": exc.__class__.__name__}
+    cache[key] = rec
+    return rec
+
+
+def _count_text_lines(
+    path: pathlib.Path,
+    *,
+    file_cache: Optional[dict[tuple[str, int, int], dict[str, Any]]] = None,
+    max_bytes: int = 5 * 1024 * 1024,
+) -> Optional[int]:
+    """Count lines of a readable regular text file via the single-pass bounded reader."""
+    cache = file_cache if file_cache is not None else {}
+    rec = _read_file_once_cached(path, cache, max_bytes)
+    if rec.get("status") != "ok":
         return None
-    if b"\x00" in raw:
-        return None
-    if not raw:
-        return 0
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("utf-8", errors="replace")
-    return len(text.splitlines())
+    return int(rec["line_count"])
+
+
+def _compute_exempt_prunable_ancestors(
+    changed_files: list[dict[str, Any]],
+    base_root: pathlib.Path,
+    resolved_target: pathlib.Path,
+) -> set[str]:
+    """Collect relative ancestor directories of all changed paths so pruning never hides them."""
+    exempt: set[str] = set()
+    for entry in changed_files:
+        for field in ("path", "old_path"):
+            rp = entry.get(field)
+            if not isinstance(rp, str) or not rp.strip():
+                continue
+            rel_posix: Optional[str] = None
+            try:
+                rel_posix = (base_root / rp).relative_to(resolved_target).as_posix()
+            except ValueError:
+                rel_posix = rp.replace("\\", "/").strip("/")
+            parts = [p for p in rel_posix.split("/") if p and p not in (".", "..")]
+            for idx in range(1, len(parts) + 1):
+                exempt.add("/".join(parts[:idx]))
+    return exempt
 
 
 def _parse_numstat_z(raw: str) -> tuple[int, int, bool]:
@@ -77,31 +153,68 @@ def _parse_numstat_z(raw: str) -> tuple[int, int, bool]:
     return added, deleted, complete
 
 
-def _git_numstat_totals(
-    base_root: pathlib.Path, old_head: str, paths: list[str]
-) -> tuple[int, int, bool]:
+def _parse_merged_numstat_unified(out: str) -> tuple[int, int, bool, Optional[str]]:
+    if not out:
+        return 0, 0, True, ""
+    pos = out.find("\ndiff --git ")
+    num_block, uni_txt = (out[:pos], out[pos + 1:]) if pos >= 0 else (("", out) if out.startswith("diff --git ") else (out, ""))
+    added, deleted, ok_parse = 0, 0, bool(num_block.strip())
+    for ln in num_block.splitlines():
+        if not ln.strip():
+            continue
+        parts = ln.split("\t", 2)
+        if len(parts) < 3:
+            ok_parse = False
+            break
+        if parts[0] != "-" and parts[1] != "-":
+            try:
+                added += int(parts[0])
+                deleted += int(parts[1])
+            except ValueError:
+                ok_parse = False
+                break
+    return (added, deleted, True, uni_txt) if ok_parse else (0, 0, False, None)
+
+
+def _git_numstat_and_unified(
+    base_root: pathlib.Path, old_head: str, paths: list[str], *,
+    prefetch_unified: bool = False, prefetched_raw: Optional[str] = None,
+) -> tuple[int, int, bool, Optional[str]]:
+    """Run git diff --numstat (merged with -p --unified=3 in 1 subprocess when eligible)."""
     if not old_head:
-        return 0, 0, False
+        return 0, 0, False, None
     if not paths:
-        return 0, 0, True
+        return 0, 0, True, ""
+    no_nl = not any("\n" in p or "\r" in p for p in paths)
+    if prefetch_unified and no_nl and prefetched_raw is not None:
+        a_p, d_p, ok_p, uni_p = _parse_merged_numstat_unified(prefetched_raw)
+        if ok_p:
+            return a_p, d_p, True, uni_p
+    base_cmd = ["git", "--no-optional-locks", "-C", str(base_root), "-c", "core.quotepath=false", "diff"]
+    if prefetch_unified and no_nl:
+        try:
+            proc = subprocess.run(
+                base_cmd + ["--no-color", "--numstat", "-p", "--unified=3", old_head, "--", *paths],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+            )
+        except Exception:
+            return 0, 0, False, None
+        if proc.returncode != 0:
+            return 0, 0, False, None
+        a_m, d_m, ok_m, uni_m = _parse_merged_numstat_unified(proc.stdout or "")
+        if ok_m:
+            return a_m, d_m, True, uni_m
     try:
         proc = subprocess.run(
-            [
-                "git", "--no-optional-locks", "-C", str(base_root),
-                "-c", "core.quotepath=false",
-                "diff", "--numstat", "-z", old_head, "--", *paths,
-            ],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
+            base_cmd + ["--numstat", "-z", old_head, "--", *paths],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False,
         )
     except Exception:
-        return 0, 0, False
+        return 0, 0, False, None
     if proc.returncode != 0:
-        return 0, 0, False
-    return _parse_numstat_z(proc.stdout or "")
+        return 0, 0, False, None
+    a_n, d_n, ok_d = _parse_numstat_z(proc.stdout or "")
+    return a_n, d_n, ok_d, None
 
 
 def _collect_inline_diff_text(
@@ -110,41 +223,49 @@ def _collect_inline_diff_text(
     old_head: str,
     changed_files: list[dict[str, Any]],
     untracked_paths: set[str],
+    *,
+    file_cache: Optional[dict[tuple[str, int, int], dict[str, Any]]] = None,
+    max_bytes: int = 5 * 1024 * 1024,
+    prefetched_tracked_diff: Optional[str] = None,
 ) -> Optional[str]:
     chunks: list[str] = []
     if current_mode == "git" and old_head:
-        tracked_paths: set[str] = set()
-        for entry in changed_files:
-            p = entry.get("path")
-            if not isinstance(p, str) or not p:
-                continue
-            if p in untracked_paths:
-                continue
-            tracked_paths.add(p)
-            old_p = entry.get("old_path")
-            if isinstance(old_p, str) and old_p:
-                tracked_paths.add(old_p)
-        if tracked_paths:
-            try:
-                proc = subprocess.run(
-                    [
-                        "git", "--no-optional-locks", "-C", str(base_root),
-                        "-c", "core.quotepath=false",
-                        "diff", "--no-color", "--unified=3", old_head, "--",
-                        *sorted(tracked_paths),
-                    ],
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    check=False,
-                )
-            except Exception:
-                return None
-            if proc.returncode != 0:
-                return None
-            if proc.stdout:
-                chunks.append(proc.stdout)
+        if prefetched_tracked_diff is not None:
+            if prefetched_tracked_diff:
+                chunks.append(prefetched_tracked_diff)
+        else:
+            tracked_paths: set[str] = set()
+            for entry in changed_files:
+                p = entry.get("path")
+                if not isinstance(p, str) or not p:
+                    continue
+                if p in untracked_paths:
+                    continue
+                tracked_paths.add(p)
+                old_p = entry.get("old_path")
+                if isinstance(old_p, str) and old_p:
+                    tracked_paths.add(old_p)
+            if tracked_paths:
+                try:
+                    proc = subprocess.run(
+                        [
+                            "git", "--no-optional-locks", "-C", str(base_root),
+                            "-c", "core.quotepath=false",
+                            "diff", "--no-color", "--unified=3", old_head, "--",
+                            *sorted(tracked_paths),
+                        ],
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                        check=False,
+                    )
+                except Exception:
+                    return None
+                if proc.returncode != 0:
+                    return None
+                if proc.stdout:
+                    chunks.append(proc.stdout)
     for entry in changed_files:
         p = entry.get("path")
         if not isinstance(p, str) or not p:
@@ -154,22 +275,11 @@ def _collect_inline_diff_text(
         if not (is_untracked or is_added_non_git):
             continue
         fp = base_root / p
-        try:
-            lst = os.lstat(fp)
-        except OSError:
+        cache = file_cache if file_cache is not None else {}
+        rec = _read_file_once_cached(fp, cache, max_bytes)
+        if rec.get("status") != "ok" or rec.get("text") is None:
             continue
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-            continue
-        try:
-            raw = fp.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw:
-            continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("utf-8", errors="replace")
+        text = rec["text"]
         lines = text.splitlines()
         chunk = [f"--- /dev/null\n+++ b/{p}\n@@ -0,0 +1,{len(lines)} @@\n"]
         for ln in lines:
@@ -187,8 +297,10 @@ def _build_diff_preflight(
     diff_complete: bool,
     *,
     force_block_user_paths: bool = False,
+    preloaded_texts_out: Optional[dict[str, str]] = None,
+    prefetched_diff_raw: Optional[str] = None,
 ) -> dict[str, Any]:
-    """P3-07: read-only structured preflight for diff-baseline."""
+    """P3-07: read-only structured preflight for diff-baseline (single-pass per-file cache)."""
     current_mode = current.get("mode")
     if current_mode == "git" and isinstance(current.get("git_root"), str) and current.get("git_root"):
         try:
@@ -198,6 +310,10 @@ def _build_diff_preflight(
     else:
         base_root = resolved_target
 
+    gate = _get_sanitize_gate()
+    max_file_bytes = int(getattr(gate, "MAX_FILE_BYTES", 5 * 1024 * 1024))
+    file_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+
     baseline_status_map = _parse_porcelain_display_lines(current.get("status_porcelain") or [])
     untracked_paths = {
         p for p, (xy, _old) in baseline_status_map.items() if "?" in xy
@@ -206,6 +322,7 @@ def _build_diff_preflight(
     lines_added = 0
     lines_deleted = 0
     stats_complete = True
+    prefetched_tracked_diff: Optional[str] = None
     if current_mode == "git":
         saved_dirty = saved.get("dirty_count")
         if isinstance(saved_dirty, bool) or not isinstance(saved_dirty, int):
@@ -227,7 +344,13 @@ def _build_diff_preflight(
                 old_p = entry.get("old_path")
                 if isinstance(old_p, str) and old_p:
                     tracked_paths.add(old_p)
-            a_n, d_n, ok_diff = _git_numstat_totals(base_root, old_head, sorted(tracked_paths))
+            sorted_tracked = sorted(tracked_paths)
+            same_head = bool(old_head and old_head == (current.get("head_full") or ""))
+            a_n, d_n, ok_diff, prefetched_tracked_diff = _git_numstat_and_unified(
+                base_root, old_head, sorted_tracked,
+                prefetch_unified=bool(diff_complete and 0 < len(sorted_tracked) <= 40),
+                prefetched_raw=(prefetched_diff_raw if same_head else None),
+            )
             lines_added += a_n
             lines_deleted += d_n
             if not ok_diff:
@@ -236,7 +359,7 @@ def _build_diff_preflight(
                 p = entry.get("path")
                 if not isinstance(p, str) or not p or p not in untracked_paths:
                     continue
-                cnt = _count_text_lines(base_root / p)
+                cnt = _count_text_lines(base_root / p, file_cache=file_cache, max_bytes=max_file_bytes)
                 if cnt is None:
                     stats_complete = False
                 else:
@@ -248,7 +371,7 @@ def _build_diff_preflight(
                 continue
             status = entry.get("status")
             if status == "added":
-                cnt = _count_text_lines(base_root / p)
+                cnt = _count_text_lines(base_root / p, file_cache=file_cache, max_bytes=max_file_bytes)
                 if cnt is None:
                     stats_complete = False
                 else:
@@ -258,7 +381,6 @@ def _build_diff_preflight(
                 stats_complete = False
     changed_lines = lines_added + lines_deleted
 
-    gate = _load_sanitize_gate_module()
     encoding = {
         "ok": True,
         "utf8": True,
@@ -277,40 +399,46 @@ def _build_diff_preflight(
             continue
         seen_paths.add(rel)
         fp = base_root / rel
-        try:
-            lst = os.lstat(fp)
-        except OSError:
+        rec = _read_file_once_cached(fp, file_cache, max_file_bytes)
+        st_kind = rec.get("status")
+        if st_kind == "missing":
             continue
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        if st_kind in ("non_regular", "oversized", "binary"):
             skipped_count += 1
             continue
-        f_list, e_list = gate.scan_file(
+        if st_kind == "io_error":
+            io_errors_count += 1
+            continue
+        scanned_files += 1
+        if rec.get("has_bom") and rel not in encoding["bom_files"]:
+            encoding["bom_files"].append(rel)
+        if rec.get("has_crlf") and rel not in encoding["crlf_files"]:
+            encoding["crlf_files"].append(rel)
+        if rec.get("invalid_utf8"):
+            if rel not in encoding["invalid_utf8_files"]:
+                encoding["invalid_utf8_files"].append(rel)
+            continue
+        text = rec.get("text")
+        if text is None:
+            continue
+        if preloaded_texts_out is not None:
+            try:
+                rel_t = fp.relative_to(resolved_target).as_posix()
+            except ValueError:
+                rel_t = rel.replace("\\", "/")
+            preloaded_texts_out[rel_t] = text
+        f_list = gate._scan_text_lines(
+            text,
             fp,
             allow_private_ip=bool(args.allow_private_ip),
             block_user_paths=bool(args.block_user_paths),
         )
-        file_skips = sum(1 for e in e_list if e.startswith("[SCAN-SKIP] "))
-        file_io_errors = len(e_list) - file_skips
-        skipped_count += file_skips
-        io_errors_count += file_io_errors
-        if not e_list:
-            scanned_files += 1
         for finding in f_list:
             rule_m = re.search(r"\[([A-Za-z0-9_-]+)\]", finding)
             rule = rule_m.group(1) if rule_m else "UNKNOWN"
             line_m = re.search(r":(\d+) \[", finding)
             line_no = int(line_m.group(1)) if line_m else 1
-            if rule == "ENC-BOM":
-                if rel not in encoding["bom_files"]:
-                    encoding["bom_files"].append(rel)
-            elif rule == "ENC-CRLF":
-                if rel not in encoding["crlf_files"]:
-                    encoding["crlf_files"].append(rel)
-            elif rule == "ENC-UTF8":
-                if rel not in encoding["invalid_utf8_files"]:
-                    encoding["invalid_utf8_files"].append(rel)
-            else:
-                sanitize_findings.append({"path": rel, "rule": rule, "line": line_no})
+            sanitize_findings.append({"path": rel, "rule": rule, "line": line_no})
     encoding["utf8"] = len(encoding["invalid_utf8_files"]) == 0
     encoding["ok"] = bool(
         encoding["utf8"]
@@ -331,9 +459,7 @@ def _build_diff_preflight(
         "findings": sanitize_findings,
     }
 
-    pycache_skip_dirs = frozenset({
-        ".git", "node_modules", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
-    })
+    exempt_rel_dirs = _compute_exempt_prunable_ancestors(changed_files, base_root, resolved_target)
     pycache_dirs = 0
     pyc_files = 0
     artifacts: list[str] = []
@@ -357,13 +483,15 @@ def _build_diff_preflight(
                 sub = cur / dname
                 if sub.is_symlink():
                     continue
-                if dname in pycache_skip_dirs:
+                if dname in _PYCACHE_HARD_SKIP_DIRS:
+                    continue
+                try:
+                    rel_d = sub.relative_to(resolved_target).as_posix()
+                except ValueError:
+                    rel_d = dname
+                if dname in _PYCACHE_PRUNABLE_DIRS and rel_d not in exempt_rel_dirs:
                     continue
                 if dname == "__pycache__":
-                    try:
-                        rel_d = sub.relative_to(resolved_target).as_posix()
-                    except ValueError:
-                        rel_d = dname
                     pycache_dirs += 1
                     _add_artifact(rel_d)
                     kept.append(dname)
@@ -415,6 +543,9 @@ def _build_diff_preflight(
             old_head if current_mode == "git" else "",
             changed_files,
             untracked_paths,
+            file_cache=file_cache,
+            max_bytes=max_file_bytes,
+            prefetched_tracked_diff=prefetched_tracked_diff,
         )
         if collected is None:
             inline_omitted_reason = "inline_diff_collection_failed"
@@ -454,29 +585,16 @@ def _build_diff_preflight(
                 inline_diff = candidate
 
     complete = bool(
-        diff_complete
-        and stats_complete
-        and pycache["scan_complete"]
-        and sanitize["io_errors_count"] == 0
-        and sanitize["skipped_count"] == 0
+        diff_complete and stats_complete and pycache["scan_complete"]
+        and sanitize["io_errors_count"] == 0 and sanitize["skipped_count"] == 0
     )
     return {
-        "stats_complete": stats_complete,
-        "lines_added": lines_added,
-        "lines_deleted": lines_deleted,
-        "changed_lines": changed_lines,
-        "encoding": encoding,
-        "pycache": pycache,
-        "sanitize": sanitize,
-        "inline_diff": inline_diff,
-        "inline_diff_omitted_reason": inline_omitted_reason,
+        "stats_complete": stats_complete, "lines_added": lines_added,
+        "lines_deleted": lines_deleted, "changed_lines": changed_lines,
+        "encoding": encoding, "pycache": pycache, "sanitize": sanitize,
+        "inline_diff": inline_diff, "inline_diff_omitted_reason": inline_omitted_reason,
         "complete": complete,
-        "ok": bool(
-            complete
-            and encoding["ok"]
-            and pycache["ok"]
-            and sanitize["ok"]
-        ),
+        "ok": bool(complete and encoding["ok"] and pycache["ok"] and sanitize["ok"]),
     }
 
 
@@ -499,7 +617,42 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
     if not isinstance(saved_target, str) or _normalize_path_key(saved_target) != _normalize_path_key(str(resolved_target)):
         print("[ERROR] Baseline target mismatch: saved baseline describes a different project.", file=sys.stderr)
         return 2
-    current = compute_baseline(args.target)
+    if args.write_verify_task is not None:
+        from _audit_state.verify_pack import _prepare_verify_task_plan
+        _pre_plan, _pre_err = _prepare_verify_task_plan(args, resolved_target, saved, saved)
+        if _pre_err is not None or _pre_plan is None:
+            print(f"[ERROR] {_pre_err}", file=sys.stderr)
+            return 2
+    diff_proc: Optional[subprocess.Popen[str]] = None
+    if (args.preflight or args.write_verify_task is not None) and saved.get("mode") == "git" and not baseline_incomplete_reasons(saved):
+        s_dirty = saved.get("dirty_count")
+        s_dirty = len(saved.get("status_porcelain") or []) if (isinstance(s_dirty, bool) or not isinstance(s_dirty, int)) else s_dirty
+        old_h, lh = saved.get("head_full") or "", _read_local_git_head(resolved_target)
+        if (s_dirty == 0 and old_h and lh and lh[0] == "git" and lh[1] and lh[2] == old_h
+                and isinstance(saved.get("git_root"), str)
+                and _normalize_path_key(saved["git_root"]) == _normalize_path_key(str(lh[1]))):
+            try:
+                diff_proc = subprocess.Popen(
+                    ["git", "--no-optional-locks", "-C", str(lh[1]), "-c", "core.quotepath=false",
+                     "diff", "--no-color", "--numstat", "-p", "--unified=3", old_h],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                )
+            except OSError:
+                diff_proc = None
+    prefetched_diff_raw: Optional[str] = None
+    try:
+        current = compute_baseline(args.target)
+    finally:
+        if diff_proc is not None:
+            try:
+                d_out, _ = diff_proc.communicate(timeout=15)
+                if diff_proc.returncode == 0:
+                    prefetched_diff_raw = d_out or ""
+            except Exception:
+                try:
+                    diff_proc.kill(); diff_proc.communicate(timeout=2)
+                except Exception:
+                    pass
     if saved.get("mode") == "git":
         saved_root = saved.get("git_root")
         cur_root = current.get("git_root")
@@ -510,13 +663,8 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
     verify_plan: Optional[dict[str, Any]] = None
     _assemble_and_write_verify_task: Any = None
     if args.write_verify_task is not None:
-        from _audit_state.verify_pack import (
-            _assemble_and_write_verify_task,
-            _prepare_verify_task_plan,
-        )
-        verify_plan, v_err = _prepare_verify_task_plan(
-            args, resolved_target, saved, current
-        )
+        from _audit_state.verify_pack import _assemble_and_write_verify_task, _prepare_verify_task_plan
+        verify_plan, v_err = _prepare_verify_task_plan(args, resolved_target, saved, current)
         if v_err is not None or verify_plan is None:
             print(f"[ERROR] {v_err}", file=sys.stderr)
             return 2
@@ -527,79 +675,53 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
 
     run_preflight = bool(args.preflight or verify_plan is not None)
     if incomplete_reasons:
-        payload = {
-            "drifted": None,
-            "drifts": [],
-            "changed_files": [],
-            "diff_complete": False,
-            "incomplete": incomplete_reasons,
+        payload: dict[str, Any] = {
+            "drifted": None, "drifts": [], "changed_files": [],
+            "diff_complete": False, "incomplete": incomplete_reasons,
         }
         if run_preflight:
-            payload["preflight"] = _build_diff_preflight(
-                args, saved, current, resolved_target, [], False
-            )
+            payload["preflight"] = _build_diff_preflight(args, saved, current, resolved_target, [], False)
         if verify_plan is not None:
             req_mode = verify_plan["requested_verify_mode"]
             override_reasons: list[str] = []
             if req_mode == "single_b":
                 if verify_plan["review_tier"] == "heavy":
-                    override_reasons.append(
-                        "SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification"
-                    )
-                override_reasons.append(
-                    "SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification"
-                )
+                    override_reasons.append("SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification")
+                override_reasons.append("SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification")
             payload["verify_task"] = {
-                "written": False,
-                "path": str(verify_plan["task_file_path"]),
-                "verify_version": verify_plan["verify_version"],
-                "review_tier": verify_plan["review_tier"],
-                "requested_verify_mode": req_mode,
-                "effective_verify_mode": "dual",
-                "verify_mode_overridden": bool(override_reasons),
-                "override_reasons": override_reasons,
-                "diff_complete": False,
-                "inline_diff_included": False,
-                "inline_diff_omitted_reason": "incomplete_baseline",
-                "changed_files_count": 0,
+                "written": False, "path": str(verify_plan["task_file_path"]),
+                "verify_version": verify_plan["verify_version"], "review_tier": verify_plan["review_tier"],
+                "requested_verify_mode": req_mode, "effective_verify_mode": "dual",
+                "verify_mode_overridden": bool(override_reasons), "override_reasons": override_reasons,
+                "diff_complete": False, "inline_diff_included": False,
+                "inline_diff_omitted_reason": "incomplete_baseline", "changed_files_count": 0,
             }
         if run_preflight:
             from _audit_state.risk_router import reassess_post_diff
-            ex_root = args.saved.resolve().parent.parent
             payload["verify_routing_advice"] = reassess_post_diff(
-                resolved_target, [], payload.get("preflight"), False, ex_root
+                resolved_target, [], payload.get("preflight"), False, args.saved.resolve().parent.parent
             )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 2
     drifts = diff_baselines(saved, current)
     changed_files, diff_complete, diff_warnings = compute_changed_files(saved, current, target=resolved_target)
     payload = {
-        "drifted": bool(drifts),
-        "drifts": drifts,
-        "changed_files": changed_files,
-        "diff_complete": diff_complete,
-        "diff_warnings": diff_warnings,
+        "drifted": bool(drifts), "drifts": drifts, "changed_files": changed_files,
+        "diff_complete": diff_complete, "diff_warnings": diff_warnings,
     }
     preflight_data: Optional[dict[str, Any]] = None
+    preloaded_texts: dict[str, str] = {}
     if run_preflight:
         preflight_data = _build_diff_preflight(
-            args,
-            saved,
-            current,
-            resolved_target,
-            changed_files,
-            diff_complete,
+            args, saved, current, resolved_target, changed_files, diff_complete,
             force_block_user_paths=(verify_plan is not None),
+            preloaded_texts_out=preloaded_texts, prefetched_diff_raw=prefetched_diff_raw,
         )
         payload["preflight"] = preflight_data
     if verify_plan is not None and preflight_data is not None:
         vt_info, vt_err = _assemble_and_write_verify_task(
-            args=args,
-            plan=verify_plan,
-            drifted=bool(drifts),
-            changed_files=changed_files,
-            diff_complete=diff_complete,
-            preflight=preflight_data,
+            args=args, plan=verify_plan, drifted=bool(drifts),
+            changed_files=changed_files, diff_complete=diff_complete, preflight=preflight_data,
         )
         if vt_err is not None or vt_info is None:
             print(f"[ERROR] {vt_err}", file=sys.stderr)
@@ -608,8 +730,11 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
     if run_preflight:
         from _audit_state.risk_router import reassess_post_diff
         ex_root = args.saved.resolve().parent.parent
+        c_root = current.get("git_root")
+        cur_git_probe = ("git", pathlib.Path(c_root), None) if (current.get("mode") == "git" and isinstance(c_root, str) and c_root) else ("non-git", None, None)
         payload["verify_routing_advice"] = reassess_post_diff(
-            resolved_target, changed_files, preflight_data, diff_complete, ex_root
+            resolved_target, changed_files, preflight_data, diff_complete, ex_root,
+            preloaded_texts=preloaded_texts, _git_probe=cur_git_probe,
         )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 1 if drifts else 0

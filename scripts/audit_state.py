@@ -107,6 +107,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="P4-05: optional relative target file paths (repeatable or comma-separated) for read-only line/byte summary.",
     )
+    p_init.add_argument(
+        "--full-baseline",
+        action="store_true",
+        help="Return the full per-file baseline map in init-info stdout even when >200 files or >16KB.",
+    )
+    p_init.add_argument(
+        "--compact",
+        action="store_true",
+        help="Emit compact init-info JSON (omits verbose display menus and redundant metadata).",
+    )
+    p_init.add_argument(
+        "--write-task",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Atomically write 00-task.md alongside --write-dir (or to an explicit repo-external dir/.md path).",
+    )
+    p_init.add_argument("--goal", type=str, default="", help="Sanitized review goal for --write-task.")
+    p_init.add_argument("--constraints", action="append", default=None, help="Confirmed constraints for --write-task (repeatable).")
+    p_init.add_argument("--scope", type=str, default="", help="Review scope for --write-task.")
+    p_init.add_argument("--review-tier", choices=("fast", "standard", "heavy"), default=None, help="Review tier for --write-task.")
+    p_init.add_argument("--allow-private-ip", action="store_true", help="Allow private IPv4/ULA in --write-task sanitize preflight.")
 
     p_diff = sub.add_parser("diff-baseline", help="Check target project for drift against a saved baseline.json.")
     p_diff.add_argument("target", type=pathlib.Path, help="Target project directory.")
@@ -206,7 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_CACHED_PARSER: Optional[argparse.ArgumentParser] = None
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    global _CACHED_PARSER
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -214,7 +240,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             except Exception:
                 pass
 
-    args = build_parser().parse_args(argv)
+    if _CACHED_PARSER is None:
+        _CACHED_PARSER = build_parser()
+    args = _CACHED_PARSER.parse_args(argv)
 
     if args.cmd == "init-info":
         from _audit_state.baseline import cmd_init_info

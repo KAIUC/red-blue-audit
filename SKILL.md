@@ -17,15 +17,17 @@ description: >-
 
 ## 按需分片路由（严禁整读无关分片；全自动热路径免预读冷分片）
 
-- 菜单/设置/帮助/退出（热路径直接输出 `startup_menu`）→ [`ux-menu-and-config.md`](./references/ux-menu-and-config.md)
+- 菜单/设置/帮助/退出（热路径直出 `startup_menu`）→ [`ux-menu-and-config.md`](./references/ux-menu-and-config.md)
 - `codex账号` 及其变体 → [`codex-accounts.md`](./references/codex-accounts.md)
-- 阶段 1–3 模板/提示词/签收表/`rba-card` 卡片协议 → [`templates-debate.md`](./references/templates-debate.md)
+- 阶段 1 任务单与 R1 首轮模板（热路径）→ [`templates-debate.md`](./references/templates-debate.md)
+- 阶段 2/3 收敛模板、`final-plan.md` 与 `rba-card` 协议（冷分片）→ [`templates-converge.md`](./references/templates-converge.md)
 - MCP 全自动热路径派单协议（模式 1 铁三角）→ [`channel-mcp.md`](./references/channel-mcp.md)
-- 低频展开细则（三类降级明细、探活、变速箱、多根并发与智能复验硬锁；**全自动热路径免预读**）→ [`protocol-details.md`](./references/protocol-details.md)
-- 低频冷分片（正交视角、定时器、本机 CLI 隔离中继；全自动热路径免预读）→ [`channel-fallback-and-cli.md`](./references/channel-fallback-and-cli.md)
-- 手动/半自动/模式 4 转主窗模板（全自动热路径免预读）→ [`templates-manual-handoff.md`](./references/templates-manual-handoff.md)
+- MCP 写码派单、阶段 4 复验细则与心跳治理（冷分片）→ [`channel-mcp-execution.md`](./references/channel-mcp-execution.md)
+- 低频展开细则（降级/探活/变速箱/多根/智能复验；冷分片）→ [`protocol-details.md`](./references/protocol-details.md)
+- 正交视角/定时器/本机 CLI 中继（冷分片）→ [`channel-fallback-and-cli.md`](./references/channel-fallback-and-cli.md)
+- 手动/半自动/模式 4 转主窗模板（冷分片）→ [`templates-manual-handoff.md`](./references/templates-manual-handoff.md)
 - 可选宿主 `SessionStart` 引导钩子 → [`onboarding-hook.md`](./references/onboarding-hook.md)
-- 「红蓝跳跃性思维」双脑方案对抗（当前窗只读 A + 偏好 B，主窗与侧边窗纯内存直出，热路径免预读）→ [`ideation-debate.md`](./references/ideation-debate.md)
+- 「红蓝跳跃性思维」双脑方案对抗（冷分片）→ [`ideation-debate.md`](./references/ideation-debate.md)
 
 ---
 

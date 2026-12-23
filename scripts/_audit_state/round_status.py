@@ -98,10 +98,19 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
                 except OSError:
                     pass
         m = TASK_TARGET_RE.search(text)
-        if not m:
-            return
-        found_raw = (m.group(1) if m.group(1) is not None else (m.group(2) or ""))
-        found_raw = found_raw.strip().strip(TASK_PATH_DECOR_STRIP).strip()
+        found_raw = ""
+        if m:
+            found_raw = (m.group(1) if m.group(1) is not None else (m.group(2) or ""))
+            found_raw = found_raw.strip().strip(TASK_PATH_DECOR_STRIP).strip()
+        if not found_raw:
+            bf = candidate / "baseline.json"
+            if bf.is_file():
+                try:
+                    bdata = json.loads(bf.read_text(encoding="utf-8"))
+                    if isinstance(bdata, dict) and isinstance(bdata.get("target"), str):
+                        found_raw = bdata["target"].strip()
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    found_raw = ""
         if not found_raw:
             return
         try:
@@ -431,9 +440,21 @@ def inspect_exchange_status(
                         break
 
         if k == 1:
-            a_ids_r1 = _extract_ids_in_order(a_text, ref_only=True)
-            b_ids_r1 = _extract_ids_in_order(b_text, ref_only=True)
-            zero_findings = (not a_ids_r1) and (not b_ids_r1)
+            from _audit_state import card_render
+            a_ids_md = _extract_ids_in_order(card_render.card_parse.strip_rba_card_fences(a_text), ref_only=True)
+            b_ids_md = _extract_ids_in_order(card_render.card_parse.strip_rba_card_fences(b_text), ref_only=True)
+            va = _parse_verify_verdict(a_text) if is_verify_dir else None
+            vb = _parse_verify_verdict(b_text) if is_verify_dir else None
+            card_chk = card_render.validate_round_cards_strict(
+                k=1, is_verify_dir=is_verify_dir, a_text=a_text, b_text=b_text,
+                a_md_ids=a_ids_md, b_md_ids=b_ids_md,
+                verify_a_verdict=va["verdict"] if va else None,
+                verify_b_verdict=vb["verdict"] if vb else None,
+            )
+            anomalies.extend(card_chk["anomalies"])
+            a_ids_r1 = list(dict.fromkeys(a_ids_md + card_chk["a_card_ids"]))
+            b_ids_r1 = list(dict.fromkeys(b_ids_md + card_chk["b_card_ids"]))
+            zero_findings = (not a_ids_r1) and (not b_ids_r1) and not card_chk["anomalies"]
             b_analysis = {
                 "round": 1,
                 "has_blind_proof": _r1_b_has_blind_proof(b_text),
@@ -447,13 +468,11 @@ def inspect_exchange_status(
                     else "R1 requires bilateral cross-examination (or fast-close via Branch B2 if all high/medium items already match)."
                 ),
             }
-            if is_verify_dir:
-                va = _parse_verify_verdict(a_text)
-                vb = _parse_verify_verdict(b_text)
+            if is_verify_dir and va is not None and vb is not None:
                 b_analysis["verify_a"] = va
                 b_analysis["verify_b"] = vb
-                b_analysis["verify_a_pass"] = va["verdict"] == "PASS"
-                b_analysis["verify_b_pass"] = vb["verdict"] == "PASS"
+                b_analysis["verify_a_pass"] = va["verdict"] == "PASS" and not card_chk["verify_blocked_by_card"]
+                b_analysis["verify_b_pass"] = vb["verdict"] == "PASS" and not card_chk["verify_blocked_by_card"]
                 if fast_single_b_exempt:
                     fast_single_b_verify = True
                     b_analysis["fast_single_b_verify"] = True
@@ -469,21 +488,21 @@ def inspect_exchange_status(
                         )
                         recommendation = "R1_INCOMPLETE_REVIEW"
                         decision = "R1_INCOMPLETE_REVIEW"
+                    elif card_chk["verify_blocked_by_card"] or vb["verdict"] == "BLOCKED" or vb["p0_ids"]:
+                        recommendation = "VERIFY_BLOCKED"
+                        decision = "VERIFY_BLOCKED"
                     elif vb["verdict"] == "PASS":
                         recommendation = "VERIFY_PASS"
                         decision = "VERIFY_PASS"
-                    elif vb["verdict"] == "BLOCKED" or vb["p0_ids"]:
-                        recommendation = "VERIFY_BLOCKED"
-                        decision = "VERIFY_BLOCKED"
                     else:
                         recommendation = "VERIFY_PENDING"
                         decision = "VERIFY_PENDING"
+                elif card_chk["verify_blocked_by_card"] or va["verdict"] == "BLOCKED" or vb["verdict"] == "BLOCKED" or va["p0_ids"] or vb["p0_ids"]:
+                    recommendation = "VERIFY_BLOCKED"
+                    decision = "VERIFY_BLOCKED"
                 elif va["verdict"] == "PASS" and vb["verdict"] == "PASS":
                     recommendation = "VERIFY_PASS"
                     decision = "VERIFY_PASS"
-                elif va["verdict"] == "BLOCKED" or vb["verdict"] == "BLOCKED" or va["p0_ids"] or vb["p0_ids"]:
-                    recommendation = "VERIFY_BLOCKED"
-                    decision = "VERIFY_BLOCKED"
                 else:
                     recommendation = "VERIFY_PENDING"
                     decision = "VERIFY_PENDING"
@@ -536,6 +555,13 @@ def inspect_exchange_status(
             has_dispute_hdr = bool(DISPUTE_HEADER_RE.search(head3))
             a_has_states, a_pending_sev = a_has_states_ctx, a_pending_sev_ctx
             table = table_ctx
+            from _audit_state import card_render
+            card_r2_chk = card_render.validate_round_cards_strict(
+                k=k, is_verify_dir=is_verify_dir, a_text=a_text, b_text=b_text,
+                a_has_md_states=a_has_states, b_has_md_table=bool(table.get("has_md_table")),
+                has_consensus_hdr=has_consensus_hdr,
+            )
+            anomalies.extend(card_r2_chk["anomalies"])
             # Deterministic explicit protocol dispute markers only (zero Chinese NLP regex guessing).
             explicit_dispute_lines = [
                 idx
@@ -576,7 +602,8 @@ def inspect_exchange_status(
                         continue
                     for raw_id in ID_B_RE.findall(pool_text):
                         a_hist_b_ids.add(_normalize_b_id(raw_id))
-            b_body_b_ids = {_normalize_b_id(raw_id) for raw_id in ID_B_RE.findall(b_text)}
+            b_scan_for_ids = card_render.card_parse.strip_rba_card_fences(b_text) if not table.get("card_valid") else b_text
+            b_body_b_ids = {_normalize_b_id(raw_id) for raw_id in ID_B_RE.findall(b_scan_for_ids)}
             new_b_ids = sorted(b_body_b_ids - a_hist_b_ids)
 
             # F-02/B-02: strict 4-column structured sign-off verification
@@ -748,14 +775,20 @@ def inspect_exchange_status(
             recommendation = "R1_INCOMPLETE_REVIEW"
             decision = "R1_INCOMPLETE_REVIEW"
         elif is_verify_dir:
+            from _audit_state import card_render
             va = _parse_verify_verdict(a_text)
-            b_analysis = {"round": k, "single_agent": True, "verify_a": va, "verify_a_pass": va["verdict"] == "PASS"}
-            if va["verdict"] == "PASS":
-                recommendation = "VERIFY_PASS"
-                decision = "VERIFY_PASS"
-            elif va["verdict"] == "BLOCKED" or va["p0_ids"]:
+            c_sa = card_render.validate_round_cards_strict(
+                k=k, is_verify_dir=True, a_text=a_text, b_text="",
+                verify_a_verdict=va["verdict"],
+            )
+            anomalies.extend(c_sa["anomalies"])
+            b_analysis = {"round": k, "single_agent": True, "verify_a": va, "verify_a_pass": va["verdict"] == "PASS" and not c_sa["verify_blocked_by_card"]}
+            if c_sa["verify_blocked_by_card"] or va["verdict"] == "BLOCKED" or va["p0_ids"]:
                 recommendation = "VERIFY_BLOCKED"
                 decision = "VERIFY_BLOCKED"
+            elif va["verdict"] == "PASS":
+                recommendation = "VERIFY_PASS"
+                decision = "VERIFY_PASS"
             else:
                 recommendation = "VERIFY_PENDING"
                 decision = "VERIFY_PENDING"
@@ -852,7 +885,7 @@ def cmd_check_round(args: argparse.Namespace) -> int:
     led_info = check_ledger(target_dir, file_cache=shared_cache)
     from _audit_state.risk_router import handle_check_round_routing
     stage_routing = handle_check_round_routing(target_dir, st_info, led_info)
-    from _audit_state import card_parse
-    st_info.update(card_parse.build_check_round_card_summary(target_dir, st_info, stage_routing, file_cache=shared_cache))
+    from _audit_state import card_render
+    st_info.update(card_render.build_check_round_card_summary(target_dir, st_info, stage_routing, file_cache=shared_cache))
     print(json.dumps({"status": st_info, "ledger": led_info, "stage_routing_advice": stage_routing}, ensure_ascii=False, indent=2))
     return 1 if (st_info["anomalies"] or (not led_info["ok"] and led_info["status"] != "NOT_READY")) else 0

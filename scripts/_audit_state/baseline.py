@@ -127,27 +127,70 @@ def summarize_baseline(data: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _is_hex40(s: str) -> bool:
+    return len(s) == 40 and all(c in "0123456789abcdefABCDEF" for c in s)
+
+
+def _read_local_git_head(target: pathlib.Path) -> Optional[tuple[str, Optional[pathlib.Path], str, str]]:
+    """Fast pure-local .git/HEAD resolver returning (state, git_top, head_full, branch) or None to fallback."""
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        return None
+    cur = target
+    while True:
+        dot = cur / ".git"
+        if dot.exists():
+            if dot.is_symlink() or not dot.is_dir():
+                return None
+            head_f = dot / "HEAD"
+            if head_f.is_symlink() or not head_f.is_file():
+                return None
+            try:
+                raw = head_f.read_bytes()[:512].decode("utf-8", errors="strict").strip()
+            except (OSError, UnicodeDecodeError):
+                return None
+            if raw.startswith("ref: "):
+                ref = raw[5:].strip()
+                if not ref.startswith("refs/heads/") or ".." in ref or "\\" in ref:
+                    return None
+                ref_f = dot.joinpath(*ref.split("/"))
+                if ref_f.is_symlink() or not ref_f.is_file():
+                    return None
+                try:
+                    sha = ref_f.read_bytes()[:128].decode("utf-8", errors="strict").strip()
+                except (OSError, UnicodeDecodeError):
+                    return None
+                return ("git", cur, sha, ref[len("refs/heads/"):]) if _is_hex40(sha) else None
+            return ("git", cur, raw, "HEAD") if _is_hex40(raw) else None
+        if cur.parent == cur:
+            return ("non-git", None, "", "")
+        cur = cur.parent
+
+
+def _fast_probe_git_toplevel(target: pathlib.Path) -> tuple[str, Optional[pathlib.Path], Optional[str]]:
+    local = _read_local_git_head(target)
+    if local is not None:
+        return local[0], local[1], None
+    return _probe_git_toplevel(target)
+
+
 def compute_baseline(
     target: pathlib.Path,
     *,
     _git_probe: Optional[tuple[str, Optional[pathlib.Path], Optional[str]]] = None,
 ) -> dict[str, Any]:
     target = target.resolve()
+    local_head = _read_local_git_head(target)
     if _git_probe is not None:
         probe_state, git_top, probe_reason = _git_probe
+    elif local_head is not None:
+        probe_state, git_top, probe_reason = local_head[0], local_head[1], None
     else:
         probe_state, git_top, probe_reason = _probe_git_toplevel(target)
     if probe_state == "error":
         res: dict[str, Any] = {
-            "mode": "non-git",
-            "target": str(target),
-            "file_count": 0,
-            "truncated": False,
-            "depth_truncated": False,
-            "read_errors": [],
-            "files": {},
-            "incomplete": True,
-            "errors": [f"git probe failed: {probe_reason}"],
+            "mode": "non-git", "target": str(target), "file_count": 0,
+            "truncated": False, "depth_truncated": False, "read_errors": [],
+            "files": {}, "incomplete": True, "errors": [f"git probe failed: {probe_reason}"],
         }
         res["manifest_sha256"] = _compute_manifest_sha256(res)
         res["usable_for_diff"] = False
@@ -155,52 +198,38 @@ def compute_baseline(
 
     if git_top is not None:
         git_errors: list[str] = []
-
-        # F-04 / F-13 (Plan Y): keep porcelain v1 status parser; merge the 3 separate
-        # rev-parse calls (branch, short HEAD, full HEAD) into a single subprocess.
-        status_raw = ""
+        status_raw, branch, head_full, head_short = "", "", "", ""
         try:
-            p = subprocess.run(
+            p_st = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(target), "-c", "core.quotepath=false",
                  "status", "--porcelain", "-uall", "-z"],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                check=False,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False,
             )
-            if p.returncode == 0:
-                status_raw = p.stdout
+            if p_st.returncode == 0:
+                status_raw = p_st.stdout or ""
             else:
-                git_errors.append(f"git status --porcelain -uall -z exited {p.returncode}")
+                git_errors.append(f"git status --porcelain -uall -z exited {p_st.returncode}")
         except Exception as exc:
             git_errors.append(f"git status --porcelain -uall -z failed: {exc.__class__.__name__}")
 
-        branch = ""
-        head_full = ""
-        head_short = ""
-        try:
-            # Place full HEAD BEFORE --abbrev-ref so line 1 is 40-char SHA and line 2 is branch/HEAD.
-            p_head = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(target), "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                check=False,
-            )
-            if p_head.returncode == 0:
-                head_lines = [ln.strip() for ln in (p_head.stdout or "").splitlines() if ln.strip()]
-                if len(head_lines) >= 2:
-                    head_full = head_lines[0]
-                    branch = head_lines[1]
-                    head_short = head_full[:7]
+        if local_head is not None and local_head[0] == "git" and local_head[2]:
+            head_full, branch, head_short = local_head[2], local_head[3], local_head[2][:7]
+        else:
+            try:
+                p_hd = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(target), "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False,
+                )
+                if p_hd.returncode == 0:
+                    head_lines = [ln.strip() for ln in (p_hd.stdout or "").splitlines() if ln.strip()]
+                    if len(head_lines) >= 2:
+                        head_full, branch, head_short = head_lines[0], head_lines[1], head_lines[0][:7]
+                    else:
+                        git_errors.append("git rev-parse HEAD --abbrev-ref HEAD returned incomplete output")
                 else:
-                    git_errors.append("git rev-parse HEAD --abbrev-ref HEAD returned incomplete output")
-            else:
-                git_errors.append(f"git rev-parse HEAD --abbrev-ref HEAD exited {p_head.returncode}")
-        except Exception as exc:
-            git_errors.append(f"git rev-parse HEAD --abbrev-ref HEAD failed: {exc.__class__.__name__}")
+                    git_errors.append(f"git rev-parse HEAD --abbrev-ref HEAD exited {p_hd.returncode}")
+            except Exception as exc:
+                git_errors.append(f"git rev-parse HEAD --abbrev-ref HEAD failed: {exc.__class__.__name__}")
 
         status_lines, dirty_records = _parse_porcelain_z(status_raw)
 
@@ -575,6 +604,83 @@ def compute_changed_files(
     return changed_list, diff_complete, warnings
 
 
+def _compact_init_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strip verbose display-only fields from init-info payload while preserving routing/baseline keys."""
+    out: dict[str, Any] = {}
+    for k in (
+        "exchange_dir", "exchange_root", "source", "slugs",
+        "baseline_summary", "baseline_file", "baseline_files_omitted",
+        "task_file", "project_guardrails", "whitelist_summary",
+    ):
+        if k in payload:
+            out[k] = payload[k]
+    warns = list(payload.get("warnings") or [])
+    for gw in payload.get("project_guardrails_warnings") or []:
+        if gw not in warns:
+            warns.append(gw)
+    if warns:
+        out["warnings"] = warns
+    ra = payload.get("routing_advice")
+    if isinstance(ra, dict):
+        sigs = ra.get("signals") if isinstance(ra.get("signals"), dict) else {}
+        out["routing_advice"] = {
+            "tier": ra.get("tier"),
+            "raw_tier": ra.get("raw_tier"),
+            "tier_label": ra.get("tier_label"),
+            "recommended": ra.get("recommended"),
+            "locked_by_user": ra.get("locked_by_user"),
+            "override_source": ra.get("override_source"),
+            "quota_adjustment": ra.get("quota_adjustment"),
+            "reasons": ra.get("reasons"),
+            "summary_line": ra.get("summary_line"),
+            "signals": {
+                "scan_truncated": bool(sigs.get("scan_truncated", False)),
+                "matched_hard": list(sigs.get("matched_hard") or []),
+                "source_files_count": int(sigs.get("source_files_count") or 0),
+            },
+        }
+    return out
+
+
+def _prepare_optional_task(
+    args: argparse.Namespace,
+    *,
+    write_dir: Optional[pathlib.Path],
+    resolved: pathlib.Path,
+    git_top: Optional[pathlib.Path],
+    slugs: dict[str, str],
+    summary: dict[str, Any],
+    guardrails: list[str],
+    startup_menu_meta: dict[str, Any],
+    routing_advice: dict[str, Any],
+    wl_summary: Optional[dict[str, Any]],
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    raw_wt = getattr(args, "write_task", None)
+    if raw_wt is None:
+        return None, None
+    from _audit_state.task_writer import prepare_and_sanitize_design_task
+    eff_tier = (
+        getattr(args, "review_tier", None)
+        or startup_menu_meta.get("review_tier")
+        or (routing_advice.get("recommended") or {}).get("review_tier")
+        or "standard"
+    )
+    return prepare_and_sanitize_design_task(
+        raw_write_task=raw_wt, write_dir=write_dir, resolved_target=resolved,
+        git_top=git_top, slugs=slugs, baseline_summary=summary, guardrails=guardrails,
+        review_tier=str(eff_tier), goal=str(getattr(args, "goal", "") or ""),
+        raw_constraints=getattr(args, "constraints", None),
+        scope=str(getattr(args, "scope", "") or ""), whitelist_summary=wl_summary,
+        allow_private_ip=bool(getattr(args, "allow_private_ip", False)),
+    )
+
+
+def _dump_init_payload(payload: dict[str, Any], compact: bool) -> str:
+    if compact:
+        return json.dumps(_compact_init_payload(payload), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def cmd_init_info(args: argparse.Namespace) -> int:
     """Execute the `init-info` subcommand."""
     from _audit_state.memory import _load_project_guardrails
@@ -587,10 +693,12 @@ def cmd_init_info(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"[ERROR] Unable to resolve target ({exc.__class__.__name__})", file=sys.stderr)
         return 2
-    git_probe = _probe_git_toplevel(resolved)
+    git_probe = _fast_probe_git_toplevel(resolved)
     ps = sanitize_slug(args.project, fallback="project")
     ts = sanitize_slug(args.task, fallback="audit")
     slugs = {"project_slug": ps, "task_slug": ts, "combined": f"{ps}-{ts}"}
+    compact_mode = bool(getattr(args, "compact", False))
+    raw_write_task = getattr(args, "write_task", None)
 
     if args.write_dir is not None:
         # F-08: exclusive atomic baseline.json write into an explicit repo-external dir.
@@ -625,6 +733,31 @@ def cmd_init_info(args: argparse.Namespace) -> int:
                 f"[WARN] Baseline is NOT usable for diff-baseline: {'; '.join(summary['incomplete_reasons'])}",
                 file=sys.stderr,
             )
+        if args.memory_root is not None:
+            try:
+                mem_root = args.memory_root.resolve()
+            except OSError as exc:
+                print(f"[ERROR] Unable to resolve --memory-root ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+        else:
+            mem_root, _mem_source, _mem_root_warns = resolve_exchange_root(resolved, _git_probe=git_probe)
+        guardrails, guardrails_file, guard_warns = _load_project_guardrails(resolved, mem_root, git_probe)
+        for w in guard_warns:
+            print(f"[WARN] {w}", file=sys.stderr)
+        wl_summary = _summarize_whitelist_files(resolved, args.whitelist_files) if args.whitelist_files is not None else None
+        from _audit_state.risk_router import assess_init_risk
+        wl_items = wl_summary["items"] if isinstance(wl_summary, dict) else None
+        routing_advice = assess_init_risk(resolved, wl_items, mem_root, _git_probe=git_probe)
+        startup_menu, startup_menu_meta = _build_startup_menu()
+
+        prepared_task, task_err = _prepare_optional_task(
+            args, write_dir=wd, resolved=resolved, git_top=git_top, slugs=slugs,
+            summary=summary, guardrails=guardrails, startup_menu_meta=startup_menu_meta,
+            routing_advice=routing_advice, wl_summary=wl_summary,
+        )
+        if task_err is not None:
+            print(f"[ERROR] {task_err}", file=sys.stderr)
+            return 2
         try:
             wd.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -638,18 +771,15 @@ def cmd_init_info(args: argparse.Namespace) -> int:
         if write_status == "exists":
             print(f"[ERROR] baseline.json already exists; refusing to overwrite: {baseline_path}", file=sys.stderr)
             return 2
-        if args.memory_root is not None:
-            try:
-                mem_root = args.memory_root.resolve()
-            except OSError as exc:
-                print(f"[ERROR] Unable to resolve --memory-root ({exc.__class__.__name__})", file=sys.stderr)
+
+        task_info: Optional[dict[str, Any]] = None
+        if prepared_task is not None:
+            from _audit_state.task_writer import commit_design_task
+            task_info, c_err = commit_design_task(prepared_task)
+            if c_err is not None or task_info is None:
+                print(f"[ERROR] {c_err}", file=sys.stderr)
                 return 2
-        else:
-            mem_root, _mem_source, _mem_root_warns = resolve_exchange_root(resolved, _git_probe=git_probe)
-        guardrails, guardrails_file, guard_warns = _load_project_guardrails(resolved, mem_root, git_probe)
-        for w in guard_warns:
-            print(f"[WARN] {w}", file=sys.stderr)
-        startup_menu, startup_menu_meta = _build_startup_menu()
+
         write_payload: dict[str, Any] = {
             "exchange_dir": str(wd),
             "slugs": slugs,
@@ -660,20 +790,18 @@ def cmd_init_info(args: argparse.Namespace) -> int:
             "project_guardrails_warnings": guard_warns,
             "startup_menu": startup_menu,
             "startup_menu_meta": startup_menu_meta,
+            "routing_advice": routing_advice,
         }
-        if args.whitelist_files is not None:
-            write_payload["whitelist_summary"] = _summarize_whitelist_files(
-                resolved, args.whitelist_files
-            )
-        from _audit_state.risk_router import assess_init_risk
-        wl_items = write_payload["whitelist_summary"]["items"] if "whitelist_summary" in write_payload else None
-        write_payload["routing_advice"] = assess_init_risk(resolved, wl_items, mem_root)
-        print(json.dumps(
-            write_payload,
-            ensure_ascii=False,
-            indent=2,
-        ))
+        if wl_summary is not None:
+            write_payload["whitelist_summary"] = wl_summary
+        if task_info is not None:
+            write_payload["task_file"] = task_info
+        print(_dump_init_payload(write_payload, compact_mode))
         return 0
+
+    if raw_write_task == "__AUTO__":
+        print("[ERROR] --write-task without an explicit path requires --write-dir.", file=sys.stderr)
+        return 2
 
     root, source, warns = resolve_exchange_root(resolved, _git_probe=git_probe)
     for w in warns:
@@ -696,26 +824,67 @@ def cmd_init_info(args: argparse.Namespace) -> int:
             f"[WARN] Baseline is NOT usable for diff-baseline: {'; '.join(summary['incomplete_reasons'])}",
             file=sys.stderr,
         )
+    wl_summary = _summarize_whitelist_files(resolved, args.whitelist_files) if args.whitelist_files is not None else None
+    from _audit_state.risk_router import assess_init_risk
+    wl_items = wl_summary["items"] if isinstance(wl_summary, dict) else None
+    routing_advice = assess_init_risk(resolved, wl_items, mem_root, _git_probe=git_probe)
     startup_menu, startup_menu_meta = _build_startup_menu()
-    payload = {
+
+    task_info = None
+    prepared_task, task_err = _prepare_optional_task(
+        args, write_dir=None, resolved=resolved, git_top=git_probe[1], slugs=slugs,
+        summary=summary, guardrails=guardrails, startup_menu_meta=startup_menu_meta,
+        routing_advice=routing_advice, wl_summary=wl_summary,
+    )
+    if task_err is not None:
+        print(f"[ERROR] {task_err}", file=sys.stderr)
+        return 2
+    if prepared_task is not None:
+        from _audit_state.task_writer import commit_design_task
+        task_info, c_err = commit_design_task(prepared_task)
+        if c_err is not None or task_info is None:
+            print(f"[ERROR] {c_err}", file=sys.stderr)
+            return 2
+
+    base_out: dict[str, Any] = base
+    baseline_files_omitted = False
+    if not getattr(args, "full_baseline", False):
+        if base.get("mode") == "non-git":
+            file_count_over = len(base.get("files") or {}) > 200
+        else:
+            file_count_over = (
+                len(base.get("status_porcelain") or []) > 200
+                or len(base.get("dirty_sha256") or {}) > 200
+            )
+        bytes_over = (
+            len(json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            > 16384
+        )
+        if file_count_over or bytes_over:
+            base_out = dict(base)
+            base_out.pop("files", None)
+            base_out.pop("status_porcelain", None)
+            base_out.pop("dirty_sha256", None)
+            base_out["files_omitted"] = True
+            baseline_files_omitted = True
+    payload: dict[str, Any] = {
         "exchange_root": str(root),
         "source": source,
         "warnings": warns,
         "slugs": slugs,
         "baseline_summary": summary,
-        "baseline": base,
+        "baseline": base_out,
+        "baseline_files_omitted": baseline_files_omitted,
         "project_guardrails": guardrails,
         "project_guardrails_file": guardrails_file,
         "project_guardrails_warnings": guard_warns,
         "startup_menu": startup_menu,
         "startup_menu_meta": startup_menu_meta,
+        "routing_advice": routing_advice,
     }
-    if args.whitelist_files is not None:
-        payload["whitelist_summary"] = _summarize_whitelist_files(
-            resolved, args.whitelist_files
-        )
-    from _audit_state.risk_router import assess_init_risk
-    wl_items = payload["whitelist_summary"]["items"] if "whitelist_summary" in payload else None
-    payload["routing_advice"] = assess_init_risk(resolved, wl_items, mem_root)
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if wl_summary is not None:
+        payload["whitelist_summary"] = wl_summary
+    if task_info is not None:
+        payload["task_file"] = task_info
+    print(_dump_init_payload(payload, compact_mode))
     return 0 if source != "unwritable-fallback" else 2
