@@ -2872,5 +2872,565 @@ class TestVerifyLedgerBoundaryFixes(unittest.TestCase):
             self.assertTrue(any("SINGLE_B_VERIFY_DENIED" in a for a in data["status"]["anomalies"]))
 
 
+class TestR2RefineAutoAdoptAndLedger(unittest.TestCase):
+    """Boundary tests for R2 pure-refinement auto-adopt and final-plan ledger anti-lip-service."""
+
+    @staticmethod
+    def _build_fixture(
+        ex: pathlib.Path,
+        *,
+        stage: str = "design",
+        header: str = "同意主方案（附 2 项补充细则）",
+        a_pending_ids: tuple[str, ...] = ("A-01", "A-02", "A-03"),
+        b_rows: list[tuple[str, str, str, str]] | None = None,
+        extra_b_lines: str = "",
+        extra_r2_a_lines: str = "",
+        final_plan: str | None = None,
+    ) -> None:
+        ex.mkdir(parents=True, exist_ok=True)
+        task_stage = "verify-v2" if stage == "verify-v2" else "design"
+        _write_lf(
+            ex / "00-task.md",
+            f"protocol=v2\n审查端数：2\n阶段：{task_stage}\nreview_tier=standard\n",
+        )
+        _write_lf(ex / "r1-agent-a.md", "\n".join(f"{aid} med" for aid in a_pending_ids) + "\n")
+        _write_lf(ex / "r1-agent-b.md", "盲审自证：未读取对端目录。\nB-01 high\n")
+        digest = _anchor_digest("demo", stage, 2)
+        anchor = f"[ID-ANCHOR] task=demo | stage={stage} | round=R2 | digest={digest}"
+        a_table_rows = "\n".join(f"| {aid} | 中 | PENDING_B |" for aid in a_pending_ids)
+        _write_lf(
+            ex / "r2-agent-a.md",
+            f"{anchor}\n"
+            "| ID | 严重度 | 状态 |\n"
+            "| --- | --- | --- |\n"
+            f"{a_table_rows}\n"
+            "| B-01 | 高 | FROZEN |\n"
+            f"{extra_r2_a_lines}",
+        )
+        if b_rows is None:
+            b_rows = [
+                ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                ("A-02", "补充细则", "已核验 bar.py:34 补充超时收口", "采纳"),
+                ("A-03", "同意", "已核验 baz.py:56 主路径一致", "采纳"),
+            ]
+        b_table_rows = "\n".join(
+            f"| {rid} | {stance} | {basis} | {disp} |" for rid, stance, basis, disp in b_rows
+        )
+        _write_lf(
+            ex / "r2-agent-b.md",
+            f"{anchor}\n"
+            f"{header}\n"
+            "已对照待签切片完成逐项复核。\n"
+            f"{extra_b_lines}"
+            "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+            "| --- | --- | --- | --- |\n"
+            f"{b_table_rows}\n",
+        )
+        if final_plan is not None:
+            _write_lf(ex / "final-plan.md", final_plan)
+
+    @staticmethod
+    def _final_plan(
+        rows: list[tuple[str, str, str]],
+    ) -> str:
+        body = "\n".join(f"| {rid} | {disp} | {basis} |" for rid, disp, basis in rows)
+        return (
+            "# Final Plan\n\n"
+            "| 历史 ID | 实际处置 | 双签或用户裁决依据 |\n"
+            "| --- | --- | --- |\n"
+            f"{body}\n"
+        )
+
+    def test_01_pure_agree_plus_two_refine_items_auto_adopt_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(ex)
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        status = data["status"]
+        ba = status["b_analysis"]
+        self.assertEqual(status["decision"], "R2_REFINEMENT_READY")
+        self.assertEqual(status["recommendation"], "BRANCH_B_ADOPT_REFINE_AND_FINAL_PLAN")
+        self.assertFalse(ba["circuit_breaker_triggered"])
+        self.assertTrue(ba["refine_header_matched"])
+        self.assertTrue(ba["r2_refinement_auto_adopt"])
+        self.assertEqual(ba["refined_ids"], ["A-1", "A-2"])
+        self.assertTrue(data["ledger"]["ok"])
+
+    def test_02_mixed_compromise_row_trips_user_decide(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                b_rows=[
+                    ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                    ("A-02", "补充细则", "已核验 bar.py:34 补充超时收口", "采纳"),
+                    ("A-03", "折中", "已核验 baz.py:56 建议折中方案", "采纳"),
+                ],
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+    def test_03_refine_with_user_decide_disposition_trips_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                b_rows=[
+                    ("A-01", "补充细则", "已核验 foo.py:12 需用户拍板范围", "待拍板"),
+                    ("A-02", "补充细则", "已核验 bar.py:34 补充超时收口", "采纳"),
+                    ("A-03", "同意", "已核验 baz.py:56 主路径一致", "采纳"),
+                ],
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+    def test_04_rebut_row_or_body_dispute_trips_user_decide(self) -> None:
+        cases = (
+            (
+                "rebut_row",
+                [
+                    ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                    ("A-02", "补充细则", "已核验 bar.py:34 补充超时收口", "采纳"),
+                    ("A-03", "反驳", "已核验 baz.py:56 结论与实现相反", "驳回"),
+                ],
+                "",
+            ),
+            (
+                "body_dispute",
+                None,
+                "[DISPUTE] A-03 仍有阻塞分歧\n",
+            ),
+        )
+        for label, b_rows, extra_b in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    self._build_fixture(ex, b_rows=b_rows, extra_b_lines=extra_b)
+                    rc, data, out, err = _check_round(ex)
+                self.assertEqual(rc, 0, err + out)
+                ba = data["status"]["b_analysis"]
+                self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+                self.assertTrue(ba["circuit_breaker_triggered"])
+                self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+    def test_05_dispute_header_with_only_refine_rows_trips_user_decide(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                header="仍有 2 项实质纷争待收敛",
+                b_rows=[
+                    ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                    ("A-02", "补充细则", "已核验 bar.py:34 补充超时收口", "采纳"),
+                    ("A-03", "同意", "已核验 baz.py:56 主路径一致", "采纳"),
+                ],
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["dispute_header_matched"])
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+    def test_06_four_refine_items_exceed_cap_trips_user_decide(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                header="同意主方案（附 4 项补充细则）",
+                a_pending_ids=("A-01", "A-02", "A-03", "A-04"),
+                b_rows=[
+                    ("A-01", "补充细则", "已核验 foo.py:10 细则 1", "采纳"),
+                    ("A-02", "补充细则", "已核验 foo.py:20 细则 2", "采纳"),
+                    ("A-03", "补充细则", "已核验 foo.py:30 细则 3", "采纳"),
+                    ("A-04", "补充细则", "已核验 foo.py:40 细则 4", "采纳"),
+                ],
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertEqual(len(ba["refined_ids"]), 4)
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+    def test_07_verify_v2_dir_never_returns_r2_refinement_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "verify-v2"
+            self._build_fixture(ex, stage="verify-v2")
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        status = data["status"]
+        ba = status["b_analysis"]
+        self.assertTrue(status["is_verify_dir"])
+        self.assertNotEqual(status["decision"], "R2_REFINEMENT_READY")
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+        self.assertEqual(status["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+
+    def test_08a_ledger_ok_with_adopted_b_refine_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            fp = self._final_plan([
+                ("A-01", "采纳", "[ADOPTED-B-REFINE] 已核验 foo.py:12"),
+                ("A-02", "采纳", "[ADOPTED-B-REFINE] 已核验 bar.py:34"),
+                ("A-03", "采纳", "双签"),
+                ("B-01", "采纳", "冻结"),
+            ])
+            self._build_fixture(ex, final_plan=fp)
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ledger = data["ledger"]
+        self.assertTrue(ledger["ok"])
+        self.assertEqual(ledger["status"], "OK")
+        self.assertEqual(ledger["disposition_mismatches"], [])
+
+    def test_08b_ledger_blocks_missing_adopted_b_refine_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            fp = self._final_plan([
+                ("A-01", "采纳", "已核验 foo.py:12 漏标令牌"),
+                ("A-02", "采纳", "[ADOPTED-B-REFINE] 已核验 bar.py:34"),
+                ("A-03", "采纳", "双签"),
+                ("B-01", "采纳", "冻结"),
+            ])
+            self._build_fixture(ex, final_plan=fp)
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 1, err + out)
+        ledger = data["ledger"]
+        self.assertFalse(ledger["ok"])
+        self.assertEqual(ledger["status"], "DISPOSITION_MISMATCH")
+        mismatches = ledger["disposition_mismatches"]
+        self.assertTrue(mismatches)
+        self.assertEqual(mismatches[0]["id"], "A-1")
+        self.assertEqual(mismatches[0].get("reason"), "missing_adopted_b_refine_token")
+
+    def test_08c_ledger_blocks_tampered_disposition_even_with_refine_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            fp = self._final_plan([
+                ("A-01", "驳回", "[ADOPTED-B-REFINE] 擅自改写处置"),
+                ("A-02", "采纳", "[ADOPTED-B-REFINE] 已核验 bar.py:34"),
+                ("A-03", "采纳", "双签"),
+                ("B-01", "采纳", "冻结"),
+            ])
+            self._build_fixture(ex, final_plan=fp)
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 1, err + out)
+        ledger = data["ledger"]
+        self.assertFalse(ledger["ok"])
+        self.assertEqual(ledger["status"], "DISPOSITION_MISMATCH")
+        self.assertTrue(
+            any(
+                m["id"] == "A-1"
+                and m["signed_disposition"] == "ADOPT"
+                and m["final_plan_disposition"] == "REJECT"
+                for m in ledger["disposition_mismatches"]
+            )
+        )
+
+    def test_08d_ledger_blocks_revoked_adopted_b_refine_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            fp = self._final_plan([
+                ("A-01", "采纳", "[ADOPTED-B-REFINE] [USER-REVOKED] 用户吊销"),
+                ("A-02", "采纳", "[ADOPTED-B-REFINE] 已核验 bar.py:34"),
+                ("A-03", "采纳", "双签"),
+                ("B-01", "采纳", "冻结"),
+            ])
+            self._build_fixture(ex, final_plan=fp)
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 1, err + out)
+        ledger = data["ledger"]
+        self.assertFalse(ledger["ok"])
+        self.assertEqual(ledger["status"], "DISPOSITION_MISMATCH")
+        self.assertTrue(
+            any(
+                m["id"] == "A-1" and m.get("reason") == "missing_adopted_b_refine_token"
+                for m in ledger["disposition_mismatches"]
+            )
+        )
+
+    def test_08e_refine_missing_evidence_blocks_auto_adopt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                b_rows=[
+                    ("A-01", "补充细则", "ok", "采纳"),
+                    ("A-02", "补充细则", "已核验 bar.py:34 补充超时收口", "采纳"),
+                    ("A-03", "同意", "已核验 baz.py:56 主路径一致", "采纳"),
+                ],
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+        self.assertIn("A-1", ba["structured_signoff"]["missing_evidence_ids"])
+
+    @staticmethod
+    def _rba_card_fence(findings: list[dict], *, verdict: str = "pass") -> str:
+        payload = {
+            "schema_version": 1,
+            "round": 2,
+            "agent": "b",
+            "verdict": verdict,
+            "findings": findings,
+        }
+        return "```json:rba-card\n" + json.dumps(payload, ensure_ascii=False) + "\n```\n"
+
+    def test_09_r2_card_accept_and_partial_preserve_refine_and_ledger_guard(self) -> None:
+        for agree_with in ("accept", "partial"):
+            with self.subTest(agree_with=agree_with):
+                card_block = self._rba_card_fence([
+                    {
+                        "id": "A-01",
+                        "severity": "medium",
+                        "evidence": "E1",
+                        "file_line": "foo.py:12",
+                        "claim": "补充边界校验",
+                        "fix": "增加边界检查",
+                        "agree_with": agree_with,
+                        "disposition": "采纳",
+                    },
+                    {
+                        "id": "A-02",
+                        "severity": "medium",
+                        "evidence": "E1",
+                        "file_line": "bar.py:34",
+                        "claim": "主路径一致",
+                        "fix": "保留",
+                        "agree_with": "accept",
+                        "disposition": "采纳",
+                    },
+                ])
+                fp_ok = self._final_plan([
+                    ("A-01", "采纳", "[ADOPTED-B-REFINE] 已核验 foo.py:12"),
+                    ("A-02", "采纳", "双签"),
+                    ("B-01", "采纳", "冻结"),
+                ])
+                fp_missing_tok = self._final_plan([
+                    ("A-01", "采纳", "已核验 foo.py:12 漏标令牌"),
+                    ("A-02", "采纳", "双签"),
+                    ("B-01", "采纳", "冻结"),
+                ])
+                fp_tampered = self._final_plan([
+                    ("A-01", "驳回", "擅自篡改处置"),
+                    ("A-02", "采纳", "双签"),
+                    ("B-01", "采纳", "冻结"),
+                ])
+                base_rows = [
+                    ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                    ("A-02", "同意", "已核验 bar.py:34 主路径一致", "采纳"),
+                ]
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    self._build_fixture(
+                        ex,
+                        header="同意主方案（附 1 项补充细则）",
+                        a_pending_ids=("A-01", "A-02"),
+                        b_rows=base_rows,
+                        extra_b_lines=card_block,
+                    )
+                    rc, data, out, err = _check_round(ex)
+                    self.assertEqual(rc, 0, err + out)
+                    ba = data["status"]["b_analysis"]
+                    self.assertEqual(data["status"]["decision"], "R2_REFINEMENT_READY")
+                    self.assertEqual(data["status"]["recommendation"], "BRANCH_B_ADOPT_REFINE_AND_FINAL_PLAN")
+                    self.assertTrue(ba["r2_refinement_auto_adopt"])
+                    self.assertEqual(ba["refined_ids"], ["A-1"])
+                    self.assertTrue(data["ledger"]["ok"])
+
+                    _write_lf(ex / "final-plan.md", fp_ok)
+                    rc_ok, data_ok, out_ok, err_ok = _check_round(ex)
+                    self.assertEqual(rc_ok, 0, err_ok + out_ok)
+                    self.assertTrue(data_ok["ledger"]["ok"])
+                    self.assertEqual(data_ok["ledger"]["status"], "OK")
+
+                    _write_lf(ex / "final-plan.md", fp_missing_tok)
+                    rc_m, data_m, _out_m, _err_m = _check_round(ex)
+                    self.assertEqual(rc_m, 1)
+                    self.assertEqual(data_m["ledger"]["status"], "DISPOSITION_MISMATCH")
+                    self.assertTrue(
+                        any(
+                            m["id"] == "A-1" and m.get("reason") == "missing_adopted_b_refine_token"
+                            for m in data_m["ledger"]["disposition_mismatches"]
+                        )
+                    )
+
+                    _write_lf(ex / "final-plan.md", fp_tampered)
+                    rc_t, data_t, _out_t, _err_t = _check_round(ex)
+                    self.assertEqual(rc_t, 1)
+                    self.assertEqual(data_t["ledger"]["status"], "DISPOSITION_MISMATCH")
+                    self.assertTrue(
+                        any(
+                            m["id"] == "A-1"
+                            and m["signed_disposition"] == "ADOPT"
+                            and m["final_plan_disposition"] == "REJECT"
+                            for m in data_t["ledger"]["disposition_mismatches"]
+                        )
+                    )
+
+    def test_10_consensus_header_with_refine_row_and_accept_card_blocked(self) -> None:
+        card_block = self._rba_card_fence([
+            {
+                "id": "A-01",
+                "severity": "medium",
+                "evidence": "E1",
+                "file_line": "foo.py:12",
+                "claim": "补充边界校验",
+                "fix": "增加边界检查",
+                "agree_with": "accept",
+                "disposition": "采纳",
+            },
+            {
+                "id": "A-02",
+                "severity": "medium",
+                "evidence": "E1",
+                "file_line": "bar.py:34",
+                "claim": "主路径一致",
+                "fix": "保留",
+                "agree_with": "accept",
+                "disposition": "采纳",
+            },
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                header="全面达成一致（零剩余纷争）",
+                a_pending_ids=("A-01", "A-02"),
+                b_rows=[
+                    ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                    ("A-02", "同意", "已核验 bar.py:34 主路径一致", "采纳"),
+                ],
+                extra_b_lines=card_block,
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+        self.assertEqual(ba["refined_ids"], ["A-1"])
+
+    def test_11_card_explicit_refine_stance_normalized(self) -> None:
+        for stance_val in ("补充细则", "refine"):
+            with self.subTest(stance=stance_val):
+                card_block = self._rba_card_fence([
+                    {
+                        "id": "A-01",
+                        "severity": "medium",
+                        "evidence": "E1",
+                        "file_line": "foo.py:12",
+                        "claim": "补充边界校验",
+                        "fix": "增加边界检查",
+                        "stance": stance_val,
+                        "disposition": "采纳",
+                    },
+                ])
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    self._build_fixture(
+                        ex,
+                        header="同意主方案（附 1 项补充细则）",
+                        a_pending_ids=("A-01", "A-02"),
+                        b_rows=[
+                            ("A-02", "同意", "已核验 bar.py:34 主路径一致", "采纳"),
+                        ],
+                        extra_b_lines=card_block,
+                    )
+                    rc, data, out, err = _check_round(ex)
+                self.assertEqual(rc, 0, err + out)
+                ba = data["status"]["b_analysis"]
+                self.assertEqual(data["status"]["decision"], "R2_REFINEMENT_READY")
+                self.assertTrue(ba["r2_refinement_auto_adopt"])
+                self.assertEqual(ba["refined_ids"], ["A-1"])
+                self.assertEqual(ba["structured_signoff"]["invalid_stance_ids"], [])
+
+    def test_12_card_cannot_launder_md_refine_evidence_disp_or_downgrade_dispute(self) -> None:
+        cases = (
+            ("empty_evidence", "ok", "采纳", "accept", "missing_evidence_ids"),
+            ("user_decide_disp", "已核验 foo.py:12 需拍板", "待拍板", "accept", "invalid_disposition_ids"),
+            ("dispute_no_downgrade", "已核验 foo.py:12 补充细则", "采纳", "dispute", "disputed_ids"),
+        )
+        for label, md_ev, md_disp, card_agree, expected_bucket in cases:
+            with self.subTest(case=label):
+                card_block = self._rba_card_fence([
+                    {
+                        "id": "A-01",
+                        "severity": "medium",
+                        "evidence": "E1",
+                        "file_line": "foo.py:12",
+                        "claim": "补充边界校验",
+                        "fix": "增加边界检查",
+                        "agree_with": card_agree,
+                        "disposition": "采纳",
+                    },
+                    {
+                        "id": "A-02",
+                        "severity": "medium",
+                        "evidence": "E1",
+                        "file_line": "bar.py:34",
+                        "claim": "主路径一致",
+                        "fix": "保留",
+                        "agree_with": "accept",
+                        "disposition": "采纳",
+                    },
+                ])
+                with tempfile.TemporaryDirectory() as td:
+                    ex = pathlib.Path(td) / "ex"
+                    self._build_fixture(
+                        ex,
+                        header="同意主方案（附 1 项补充细则）",
+                        a_pending_ids=("A-01", "A-02"),
+                        b_rows=[
+                            ("A-01", "补充细则", md_ev, md_disp),
+                            ("A-02", "同意", "已核验 bar.py:34 主路径一致", "采纳"),
+                        ],
+                        extra_b_lines=card_block,
+                    )
+                    rc, data, out, err = _check_round(ex)
+                self.assertEqual(rc, 0, err + out)
+                ba = data["status"]["b_analysis"]
+                self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+                self.assertTrue(ba["circuit_breaker_triggered"])
+                self.assertFalse(ba["r2_refinement_auto_adopt"])
+                self.assertIn("A-1", ba["structured_signoff"][expected_bucket])
+
+    def test_13_dual_header_consensus_and_refine_trips_user_decide(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            self._build_fixture(
+                ex,
+                header="全面达成一致（零剩余纷争）\n同意主方案（附 1 项补充细则）",
+                a_pending_ids=("A-01", "A-02"),
+                b_rows=[
+                    ("A-01", "补充细则", "已核验 foo.py:12 补充边界校验", "采纳"),
+                    ("A-02", "同意", "已核验 bar.py:34 主路径一致", "采纳"),
+                ],
+            )
+            rc, data, out, err = _check_round(ex)
+        self.assertEqual(rc, 0, err + out)
+        ba = data["status"]["b_analysis"]
+        self.assertTrue(ba["consensus_header_matched"])
+        self.assertTrue(ba["refine_header_matched"])
+        self.assertEqual(data["status"]["decision"], "USER_DECIDE")
+        self.assertTrue(ba["circuit_breaker_triggered"])
+        self.assertFalse(ba["r2_refinement_auto_adopt"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1480,5 +1480,32 @@ class TestIdeationDebateContract(unittest.TestCase):
                 self.assertIn(token, text)
 
 
+class TestR2RefineDocContracts(unittest.TestCase):
+    """Doc contract anchors for R2 pure-refinement auto-adopt and anti-lip-service loop."""
+
+    def test_templates_debate_r2_refine_anchors(self) -> None:
+        tpl = (ROOT / "references" / "templates-debate.md").read_text(encoding="utf-8")
+        for token in (
+            "同意主方案（附 N 项补充细则）",
+            "补充细则",
+            "[ADOPTED-B-REFINE]",
+            "R2_REFINEMENT_READY",
+            "R2 补充细则必落要点",
+        ):
+            with self.subTest(doc="templates-debate.md", token=token):
+                self.assertIn(token, tpl)
+
+    def test_protocol_details_r2_refine_anchors(self) -> None:
+        proto = (ROOT / "references" / "protocol-details.md").read_text(encoding="utf-8")
+        for token in (
+            "R2_REFINEMENT_READY",
+            "[ADOPTED-B-REFINE]",
+            "补充细则",
+            "verify-v1",
+        ):
+            with self.subTest(doc="protocol-details.md", token=token):
+                self.assertIn(token, proto)
+
+
 if __name__ == "__main__":
     unittest.main()

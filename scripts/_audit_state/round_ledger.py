@@ -18,6 +18,7 @@ from _audit_state.round_parse import (
 
 USER_APPROVE_TOKENS = ("[USER-APPROVED]", "[RE-SIGNED]")
 USER_REVOKE_TOKEN = "[USER-REVOKED]"
+REFINE_ADOPT_TOKEN = "[ADOPTED-B-REFINE]"
 _USER_REVISION_HEADING_RE = re.compile(r"^##\s+用户终审修订(?:\s*[（(][^）)\r\n]*[）)])?\s*$")
 _REV_BLOCK_SPLIT_RE = re.compile(r"[，,；;。|\r\n]")
 _DIFF_COMPLETE_META_KEY_RE = re.compile(r"(?im)^[ \t]*(?:[-*•][ \t]*)?[*_`]*(?:diff_complete|变更完整|差异完整)[*_`]*[ \t]*[=：:][ \t]*[*_`]*([A-Za-z0-9]+)")
@@ -157,6 +158,7 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
     """
     id_disps: dict[str, set[str]] = {}
     id_overrides: set[str] = set()
+    id_refine_adopted: set[str] = set()
     id_revoked: set[str] = set()
     invalid_disp_ids: set[str] = set()
     has_table = False
@@ -283,11 +285,14 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
         # Explicit ASCII token contract: approve token strictly in explicitly identified basis column (no positional fallback)
         basis_text = cells[basis_col] if (basis_col is not None and basis_col < len(cells)) else ""
         row_approved = _has_approve_token(basis_text)
+        row_refine_adopted = REFINE_ADOPT_TOKEN in basis_text
 
         for nid in row_ids:
             id_disps.setdefault(nid, set()).update(found_disps)
             if row_approved:
                 id_overrides.add(nid)
+            if row_refine_adopted:
+                id_refine_adopted.add(nid)
 
     c_disps, c_invalid = card_parse.extract_card_plan_dispositions(plan_text)
     if c_disps or c_invalid:
@@ -306,6 +311,7 @@ def parse_final_plan_dispositions(plan_text: str) -> dict[str, Any]:
         "conflicting_ids": conflicting,
         "invalid_disposition_ids": sorted(invalid_disp_ids),
         "override_ids": effective_overrides,
+        "refine_adopted_ids": id_refine_adopted - id_revoked,
         "revoked_ids": id_revoked,
     }
 
@@ -517,6 +523,7 @@ def check_ledger(
             missing_disposition_table = True
         conflicting_dispositions = fp_info["conflicting_ids"]
         latest_signed_disp: dict[str, str] = {}
+        latest_refined_ids: set[str] = set()
         for n in sorted(round_files):
             if n < 2:
                 continue
@@ -528,8 +535,13 @@ def check_ledger(
                 continue
             stbl = parse_signoff_table(b_txt)
             for row in stbl["rows"]:
-                if row["stance_category"] == "agree" and row["disposition"] is not None:
-                    latest_signed_disp[row["id"]] = row["disposition"]
+                cat, disp = row["stance_category"], row["disposition"]
+                if cat == "agree" and disp is not None:
+                    latest_signed_disp[row["id"]] = disp
+                    latest_refined_ids.discard(row["id"])
+                elif cat == "refine" and disp not in (None, "USER_DECIDE"):
+                    latest_signed_disp[row["id"]] = disp
+                    latest_refined_ids.add(row["id"])
 
         if fp_info["found"] or latest_signed_disp:
             all_hist_ids = hist_a_ids | hist_b_ids
@@ -538,14 +550,13 @@ def check_ledger(
             missing_disposition_ids = sorted(missing_norm)
             for nid, signed_disp in sorted(latest_signed_disp.items()):
                 fp_disp = fp_info["dispositions"].get(nid)
-                if fp_disp is not None and fp_disp != signed_disp:
-                    # B-03: strictly per-ID override authorization (no document-wide keyword bypass)
-                    if nid not in fp_info["override_ids"]:
-                        disposition_mismatches.append({
-                            "id": nid,
-                            "signed_disposition": signed_disp,
-                            "final_plan_disposition": fp_disp,
-                        })
+                if fp_disp is None or nid in fp_info["override_ids"]:
+                    continue
+                if fp_disp != signed_disp or (nid in latest_refined_ids and nid not in fp_info["refine_adopted_ids"]):
+                    entry = {"id": nid, "signed_disposition": signed_disp, "final_plan_disposition": fp_disp}
+                    if fp_disp == signed_disp:
+                        entry["reason"] = "missing_adopted_b_refine_token"
+                    disposition_mismatches.append(entry)
 
     def _display_sorted(missing_norm: set[str], display: dict[str, str]) -> list[str]:
         def _key(norm: str) -> tuple[int, int]:

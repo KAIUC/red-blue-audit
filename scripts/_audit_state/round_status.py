@@ -17,10 +17,10 @@ from _audit_state.round_parse import (
     HEADING_LINE_RE, ID_ANCHOR_RE, ID_B_RE, ROUND_FILE_RE, _A_STATE_TOKEN_RE, _DISPOSITION_MAP,
     _extract_a_pending_manifest, _extract_ids_in_order, _extract_verify_version,
     _format_gap_ranges, _has_explicit_dispute_token, _has_review_incomplete_marker,
-    _is_new_protocol_task, _is_sign_off_line, _is_single_agent_task, _is_verify_exchange_dir,
-    _normalize_b_id, _parse_verify_verdict, _r1_b_has_blind_proof, _resolve_verify_review_tier,
-    _task_fix_used, _task_meta_area, _task_review_layout, _task_verify_mode, parse_id_anchor,
-    parse_signoff_table,
+    _is_new_protocol_task, _is_refine_sign_off_line, _is_sign_off_line, _is_single_agent_task,
+    _is_verify_exchange_dir, _normalize_b_id, _parse_verify_verdict, _r1_b_has_blind_proof,
+    _resolve_verify_review_tier, _task_fix_used, _task_meta_area, _task_review_layout,
+    _task_verify_mode, parse_id_anchor, parse_signoff_table,
 )
 from _audit_state.round_ledger import (
     _resolve_single_b_verify_policy, _resolve_verify_diff_complete, check_ledger,
@@ -532,6 +532,7 @@ def inspect_exchange_status(
                         "R1 review incomplete ([REVIEW-INCOMPLETE] or missing blind-review proof)"
                     )
             has_consensus_hdr = any(_is_sign_off_line(ln) for ln in non_empty_lines[:3])
+            has_refine_hdr = any(_is_refine_sign_off_line(ln) for ln in non_empty_lines[:3])
             has_dispute_hdr = bool(DISPUTE_HEADER_RE.search(head3))
             a_has_states, a_pending_sev = a_has_states_ctx, a_pending_sev_ctx
             table = table_ctx
@@ -554,7 +555,7 @@ def inspect_exchange_status(
                     continue
                 if HEADING_LINE_RE.match(t) or DIVIDER_LINE_RE.match(t):
                     continue
-                if _is_sign_off_line(ln) or ID_ANCHOR_RE.search(t):
+                if _is_sign_off_line(ln) or _is_refine_sign_off_line(ln) or ID_ANCHOR_RE.search(t):
                     continue
                 if _GENERIC_EMPTY_BODY_RE.fullmatch(t):
                     continue
@@ -583,6 +584,7 @@ def inspect_exchange_status(
             invalid_stance_ids: list[str] = []
             invalid_disposition_ids: list[str] = []
             disputed_table_ids: list[str] = []
+            refined_table_ids: list[str] = []
             unfreeze_ids: list[str] = []
             missing_evidence_ids: list[str] = []
             for row in table["rows"]:
@@ -599,6 +601,13 @@ def inspect_exchange_status(
                         unfreeze_ids.append(nid)
                 elif cat == "dispute":
                     if nid not in disputed_table_ids:
+                        disputed_table_ids.append(nid)
+                elif cat == "refine":
+                    if nid not in refined_table_ids:
+                        refined_table_ids.append(nid)
+                    if a_pending_sev.get(nid, "中") in ("高", "中") and not row["evidence_valid"] and nid not in missing_evidence_ids:
+                        missing_evidence_ids.append(nid)
+                    if row["disposition"] == "USER_DECIDE" and nid not in disputed_table_ids:
                         disputed_table_ids.append(nid)
                 elif cat == "agree":
                     sev = a_pending_sev.get(nid, "中")
@@ -659,38 +668,34 @@ def inspect_exchange_status(
                 "ok": structured_ok,
             }
 
-            # F-03/F-05: max_rounds caps design-phase convergence (default 2 trips
-            # the USER_DECIDE circuit breaker at R2; the legacy R3 breaker is removed).
-            circuit_breaker = False
-            if k >= max_rounds and not (
-                has_consensus_hdr
-                and not has_dispute_hdr
-                and not effective_disputes
-                and has_substantive_body
-                and not new_b_ids
-                and structured_ok
-            ):
-                circuit_breaker = True
+            # F-03/F-05: max_rounds caps design-phase convergence; pure R2 refinement
+            # (<=3 actionable refine items with 5 hard locks) passes without circuit breaker.
+            base_body_ok = not has_dispute_hdr and not effective_disputes and has_substantive_body and not new_b_ids and structured_ok
+            consensus_ok = has_consensus_hdr and not refined_table_ids and base_body_ok
+            r2_refinement_ready = bool(
+                not is_verify_dir and k >= 2
+                and not has_consensus_hdr and not anomalies
+                and 1 <= len(refined_table_ids) <= 3
+                and has_refine_hdr and base_body_ok and anchor_check["matched"]
+                and all(signed_map[rid]["disposition"] in ("ADOPT", "REJECT", "DEFER") for rid in refined_table_ids)
+            )
+            circuit_breaker = bool(k >= max_rounds and not consensus_ok and not r2_refinement_ready)
 
             b_analysis = {
                 "round": k,
                 "consensus_header_matched": has_consensus_hdr,
+                "refine_header_matched": has_refine_hdr,
                 "dispute_header_matched": has_dispute_hdr,
                 "body_dispute_signal_lines": effective_disputes,
                 "has_substantive_body": has_substantive_body,
                 "new_unfrozen_b_ids": new_b_ids,
+                "refined_ids": sorted(refined_table_ids),
+                "r2_refinement_auto_adopt": r2_refinement_ready,
                 "structured_signoff": structured_info,
                 "anchor_check": anchor_check,
                 "circuit_breaker_triggered": circuit_breaker,
             }
-            if (
-                has_consensus_hdr
-                and not has_dispute_hdr
-                and not effective_disputes
-                and has_substantive_body
-                and not new_b_ids
-                and structured_ok
-            ):
+            if consensus_ok:
                 recommendation = "BRANCH_B_READY_FOR_FINAL_PLAN"
                 if is_verify_dir:
                     # Collect latest valid dispositions across R2..Rk inside verify-v{V}.
@@ -724,6 +729,9 @@ def inspect_exchange_status(
                         b_analysis["verify_passed"] = True
                 else:
                     decision = "READY_FOR_FINAL"
+            elif r2_refinement_ready:
+                recommendation = "BRANCH_B_ADOPT_REFINE_AND_FINAL_PLAN"
+                decision = "R2_REFINEMENT_READY"
             elif circuit_breaker:
                 recommendation = "USER_DECIDE"
                 decision = "USER_DECIDE"

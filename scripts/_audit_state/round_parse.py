@@ -14,6 +14,7 @@ ROUND_FILE_RE = re.compile(r"^r([1-9]\d*)-agent-([ab])\.md$", re.IGNORECASE)
 # V1-01①: anchored whole-line sign-off match (trailing `$` + fullmatch); strips
 # Markdown decorations first (rejects 全面达成一致尚待确认-style prefix acceptances).
 SIGN_OFF_RE = re.compile(r"^全面达成一致(?:\s*[（(]\s*零剩余纷争\s*[）)])?$")
+REFINE_SIGN_OFF_RE = re.compile(r"^同意主方案\s*[（(]\s*附\s*[1-9]\d*\s*项补充细则\s*[）)]$")
 # V1-10①: pure-Python lead/trail strip character sets (no regex backtracking).
 _SIGN_OFF_LEAD_CHARS = " \t#>*+-•"
 _SIGN_OFF_TRAIL_CHARS = " \t#>*+-•。．，,、：:；;！!"
@@ -72,6 +73,7 @@ _SINGLE_AGENT_MODE_LINE_RE = re.compile(
 )
 # F-02/F-03: structured sign-off & disposition vocabularies.
 SIGN_OFF_AGREE_STANCES = frozenset({"同意", "认账", "同意/认账", "agree"})
+SIGN_OFF_REFINE_STANCES = frozenset({"补充细则", "refine"})
 SIGN_OFF_DISPUTE_STANCES = frozenset({
     "反驳", "源码反驳", "折中", "更优折中方案", "解冻",
     "待核实", "暂缓", "不同意", "refute", "compromise", "unfreeze", "disputed",
@@ -303,6 +305,11 @@ def _is_sign_off_line(line: str) -> bool:
     return bool(SIGN_OFF_RE.fullmatch(stripped))
 
 
+def _is_refine_sign_off_line(line: str) -> bool:
+    stripped = line.lstrip(_SIGN_OFF_LEAD_CHARS).rstrip(_SIGN_OFF_TRAIL_CHARS).strip()
+    return "`" not in stripped and "仍有" not in stripped and bool(REFINE_SIGN_OFF_RE.fullmatch(stripped))
+
+
 def _has_explicit_dispute_token(line: str) -> bool:
     return line.lstrip(_DISPUTE_LEAD_CHARS).startswith(EXPLICIT_DISPUTE_TOKEN)
 
@@ -377,7 +384,7 @@ def _strip_md_cell(cell: str) -> str:
 
 
 def _normalize_stance(raw: str) -> tuple[str, str]:
-    """Return (category, normalized_token) where category is 'agree'|'dispute'|'unfreeze'|'invalid'."""
+    """Return (category, normalized_token) where category is 'agree'|'refine'|'dispute'|'unfreeze'|'invalid'."""
     s = _strip_md_cell(raw)
     if s.startswith("[") and s.endswith("]"):
         s = s[1:-1].strip()
@@ -386,6 +393,8 @@ def _normalize_stance(raw: str) -> tuple[str, str]:
         return "agree", s
     if s in _UNFREEZE_STANCES or s_low in _UNFREEZE_STANCES:
         return "unfreeze", s
+    if s in SIGN_OFF_REFINE_STANCES or s_low in SIGN_OFF_REFINE_STANCES:
+        return "refine", s
     if s in SIGN_OFF_DISPUTE_STANCES or s_low in SIGN_OFF_DISPUTE_STANCES:
         return "dispute", s
     return "invalid", s
@@ -491,7 +500,8 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     card_seen: set[str] = set()
-    auth_card_ids: set[str] = set()
+    auth_card_idx: dict[str, int] = {}
+    md_seen: set[str] = set()
     fallback_card_rows: list[dict[str, Any]] = []
     duplicate_ids: list[str] = []
     for _cr in card_rows:
@@ -499,10 +509,15 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         if _cid in card_seen and _cid not in duplicate_ids:
             duplicate_ids.append(_cid)
         card_seen.add(_cid)
+        if _cr["stance_category"] == "invalid":
+            _rcat, _ = _normalize_stance(_cr["stance_raw"])
+            if _rcat != "invalid":
+                _cr = {**_cr, "stance_category": _rcat}
         if _cr["has_disp_col"] and _cr["disposition_valid"] and _cr["stance_category"] != "invalid" and _cr["evidence_valid"]:
+            if _cid not in auth_card_idx:
+                auth_card_idx[_cid] = len(rows)
             rows.append(_cr)
             seen_ids.add(_cid)
-            auth_card_ids.add(_cid)
         else:
             fallback_card_rows.append(_cr)
     table_line_nos: set[int] = set()
@@ -551,12 +566,10 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         disposition = next(iter(disp_set)) if len(disp_set) == 1 else None
         disposition_valid = has_disp_col and len(disp_set) == 1
         for nid in row_ids:
-            if nid in auth_card_ids:
-                continue
-            if nid in seen_ids and nid not in duplicate_ids:
+            if nid in md_seen and nid not in duplicate_ids:
                 duplicate_ids.append(nid)
-            seen_ids.add(nid)
-            rows.append({
+            md_seen.add(nid)
+            md_row = {
                 "line": lineno,
                 "id": nid,
                 "stance_category": stance_cat,
@@ -567,7 +580,20 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
                 "disposition": disposition,
                 "disposition_valid": disposition_valid,
                 "disposition_raw": disposition_raw,
-            })
+            }
+            if nid in auth_card_idx:
+                if stance_cat == "refine":
+                    _orig = rows[auth_card_idx[nid]]
+                    if _orig["stance_category"] in ("agree", "refine") or _orig["stance_raw"].strip().lower() == "partial":
+                        disp_ok = disposition_valid and disposition == _orig["disposition"]
+                        md_row["disposition"] = disposition if disp_ok else None
+                        md_row["disposition_valid"] = disp_ok
+                        rows[auth_card_idx[nid]] = md_row
+                continue
+            if nid in seen_ids and nid not in duplicate_ids:
+                duplicate_ids.append(nid)
+            seen_ids.add(nid)
+            rows.append(md_row)
     for _cr in fallback_card_rows:
         if _cr["id"] not in seen_ids:
             seen_ids.add(_cr["id"])
