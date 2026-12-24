@@ -1488,6 +1488,7 @@ class TestIdeationDebateContract(unittest.TestCase):
         self.assertGreater(end, 0, "SKILL.md frontmatter is not closed")
         fm = text[:end]
         self.assertIn("红蓝跳跃性思维", fm)
+        self.assertIn("红蓝跳跃", fm)
         self.assertIn("./references/ideation-debate.md", text)
 
     def test_ideation_debate_shard_contracts(self) -> None:
@@ -1499,6 +1500,7 @@ class TestIdeationDebateContract(unittest.TestCase):
         text = raw.decode("utf-8")
         for token in (
             "红蓝跳跃性思维",
+            "红蓝跳跃",
             "当前发言窗口亲自担任（严格只读）",
             'reviewer_a.tool="subagent"',
             "read_file",
