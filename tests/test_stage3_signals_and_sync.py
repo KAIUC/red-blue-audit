@@ -754,6 +754,142 @@ class TestRound2AttackPremiseRegressions(unittest.TestCase):
             ],
         )
 
+    def test_find_active_ignores_clean_verify_belonging_to_different_target_project(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "exchange"
+            target_a = pathlib.Path(td) / "proj_a"
+            target_b = pathlib.Path(td) / "proj_b"
+            target_a.mkdir()
+            target_b.mkdir()
+
+            sess = root / "2026-12-25-proj-a"
+            v1 = sess / "verify-v1"
+            v2_other = sess / "verify-v2"
+
+            _write_lf(
+                sess / "00-task.md",
+                f"protocol=v2\n审查端数：2\nstage=pending_impl\n- **目标项目绝对路径**：`{target_a}`\n",
+            )
+            _write_lf(sess / "r1-agent-a.md", "无发现\n")
+            _write_lf(sess / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+            _write_lf(sess / "final-plan.md", "# Design Final\n")
+
+            # verify-v1 belongs to target_a (inherits parent) and is still BLOCKED with fix plan
+            _write_lf(v1 / "00-task.md", "protocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\n")
+            _write_lf(v1 / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n### P0 阻断清单\n- [P0] A-01 崩溃\n")
+            _write_lf(v1 / "r1-agent-b.md", "盲审自证：独立读取。\n改后复验不通过（发现 1 项 P0 阻断）\n### P0 阻断清单\n- [P0] B-01 崩溃\n")
+            _write_lf(
+                v1 / "final-plan.md",
+                "# Fix Plan\n| 历史 ID | 实际处置 | 依据 |\n| --- | --- | --- |\n| A-01 | 采纳 | fix |\n| B-01 | 采纳 | fix |\n",
+            )
+
+            # verify-v2 is clean PASS, BUT explicitly targets target_b -> MUST NOT close target_a's sess or v1!
+            _write_lf(
+                v2_other / "00-task.md",
+                f"protocol=v2\n审查端数：2\n阶段：verify-v2\nreview_tier=standard\n- **目标项目绝对路径**：`{target_b}`\n",
+            )
+            _write_lf(v2_other / "r1-agent-a.md", "改后复验通过\n")
+            _write_lf(v2_other / "r1-agent-b.md", "盲审自证：独立读取。\n改后复验通过\n")
+            _write_lf(v2_other / "final-plan.md", "改后复验通过\n")
+
+            found_a = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target_a)}
+            self.assertIn(sess.resolve(), found_a)
+            self.assertIn(v1.resolve(), found_a)
+            self.assertNotIn(v2_other.resolve(), found_a)
+
+            # Once verify-v2 omits explicit target (inheriting parent target_a) and cleanly passes, target_a closes
+            _write_lf(
+                v2_other / "00-task.md",
+                "protocol=v2\n审查端数：2\n阶段：verify-v2\nreview_tier=standard\n",
+            )
+            found_a_after = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target_a)}
+            self.assertEqual(found_a_after, set())
+
+    def test_single_agent_design_corrupt_card_blocked_and_retained_active(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "exchange"
+            target = pathlib.Path(td) / "proj"
+            target.mkdir()
+            ex = root / "2026-12-25-single-bad-card"
+            _write_lf(
+                ex / "00-task.md",
+                f"protocol=v2\n审查端数：1\n- **目标项目绝对路径**：`{target}`\n",
+            )
+            _write_lf(
+                ex / "r1-agent-a.md",
+                "发现 1 项问题 A-01\n```json:rba-card\n"
+                '{"schema_version":1,"round":1,"agent":"a","verdict":"blocked",'
+                '"findings":[{"id":"A-01a","severity":"high","file_line":"app.py:1","claim":"bad id"}]}\n'
+                "```\n",
+            )
+
+            # Even before final-plan.md exists, single-agent design path must block corrupt json:rba-card
+            st_pre = round_status.inspect_exchange_status(ex)
+            self.assertEqual(st_pre["decision"], "RESOLVE_ANOMALIES_FIRST")
+            self.assertTrue(any("invalid_finding_id" in a for a in st_pre["anomalies"]), st_pre["anomalies"])
+
+            # Writing final-plan.md must NOT clear anomalies or exclude the session from active dirs
+            _write_lf(
+                ex / "final-plan.md",
+                "# Final\n| 历史 ID | 实际处置 | 依据 |\n| --- | --- | --- |\n| A-01 | 采纳 | ok |\n",
+            )
+            rc, out, err = _run_audit_main(["check-round", str(ex)])
+            self.assertEqual(rc, 1, err + out)
+            data = json.loads(out)
+            self.assertEqual(data["status"]["decision"], "RESOLVE_ANOMALIES_FIRST")
+            self.assertTrue(any("invalid_finding_id" in a for a in data["status"]["anomalies"]))
+            found = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target)}
+            self.assertIn(ex.resolve(), found)
+
+            # Fixing the card makes both check-round and find_active cleanly settle the single-agent session
+            _write_lf(
+                ex / "r1-agent-a.md",
+                "发现 1 项问题 A-01\n```json:rba-card\n"
+                '{"schema_version":1,"round":1,"agent":"a","verdict":"blocked",'
+                '"findings":[{"id":"A-01","severity":"high","file_line":"app.py:1","claim":"real bug"}]}\n'
+                "```\n",
+            )
+            rc_ok, out_ok, err_ok = _run_audit_main(["check-round", str(ex)])
+            self.assertEqual(rc_ok, 0, err_ok + out_ok)
+            self.assertEqual(json.loads(out_ok)["status"]["decision"], "FINAL_PLAN_EXISTS")
+            found_after = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target)}
+            self.assertNotIn(ex.resolve(), found_after)
+
+    def test_compute_changed_files_marks_diff_incomplete_when_submodule_enumeration_fails(self) -> None:
+        env = _clean_git_env()
+        td = pathlib.Path(tempfile.mkdtemp(prefix="rba_sub_ls_fail_"))
+        try:
+            super_repo = self._make_dirty_submodule_repo(td, env)
+            real_subproc_run = baseline_helpers.subprocess.run
+
+            def _fail_ls_files(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "ls-files" in cmd and "--stage" in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, "", "fatal: ls-files failed")
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(baseline_helpers.subprocess, "run", side_effect=_fail_ls_files):
+                b1 = baseline.compute_baseline(super_repo)
+                b2 = baseline.compute_baseline(super_repo)
+
+            # Submodule enumeration failed -> submodules dict is empty/absent, yet baseline is incomplete
+            self.assertFalse(b1.get("submodules"))
+            self.assertTrue(b1["incomplete"])
+            self.assertFalse(b1["usable_for_diff"])
+            self.assertTrue(any("ls-files" in e for e in b1["errors"]), b1["errors"])
+
+            changed, diff_complete, warns = baseline.compute_changed_files(b1, b2, target=super_repo)
+            self.assertFalse(diff_complete)
+            self.assertTrue(warns, "expected incomplete baseline warnings from compute_changed_files")
+
+            # Also verify non-git incomplete baseline (usable_for_diff=False) marks diff_complete=False
+            ng_a = {"mode": "non-git", "files": {"a.py": {"sha256": "1"}}, "usable_for_diff": False}
+            ng_b = {"mode": "non-git", "files": {"a.py": {"sha256": "1"}}, "usable_for_diff": True}
+            _ng_ch, ng_complete, ng_warns = baseline.compute_changed_files(ng_a, ng_b)
+            self.assertFalse(ng_complete)
+            self.assertTrue(ng_warns)
+        finally:
+            _rmtree_force(td)
+
 
 # Sync tool tests only register in the source repo (target global copy intentionally excludes tools/).
 # Using conditional class registration keeps target unittest runs at strictly 0 skipped.

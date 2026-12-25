@@ -473,6 +473,15 @@ def compute_changed_files(
     if saved.get("mode") != current.get("mode"):
         return [], False, [f"mode changed: {saved.get('mode')} -> {current.get('mode')}"]
 
+    base_incomplete = False
+    for label, bdata in (("saved", saved), ("current", current)):
+        b_reasons = baseline_incomplete_reasons(bdata, label=label)
+        if bdata.get("usable_for_diff") is False and not b_reasons:
+            b_reasons = [f"{label}: baseline marked usable_for_diff=false"]
+        if b_reasons:
+            base_incomplete = True
+            warnings.extend(b_reasons)
+
     if saved.get("mode") == "non-git":
         old_files = saved.get("files", {})
         new_files = current.get("files", {})
@@ -486,11 +495,11 @@ def compute_changed_files(
         for k in sorted(old_keys & new_keys):
             if old_files[k].get("sha256") != new_files[k].get("sha256"):
                 changed.append({"path": k, "status": "modified", "source": "non-git"})
-        return changed, True, warnings
+        return changed, not base_incomplete, warnings
 
     # Git mode
     by_path: dict[str, dict[str, Any]] = {}
-    diff_complete = True
+    diff_complete = not base_incomplete
 
     old_head = saved.get("head_full") or ""
     new_head = current.get("head_full") or ""

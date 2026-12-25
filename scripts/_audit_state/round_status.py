@@ -581,6 +581,7 @@ def inspect_exchange_status(
                 recommendation = "VERIFY_PENDING"
                 decision = "VERIFY_PENDING"
         else:
+            anomalies.extend(_validate_all_round_cards(round_texts))
             b_analysis = {"round": k, "single_agent": True, "r1_a_id_count": len(a_ids_cur), "r1_review_incomplete": False}
             recommendation = "BRANCH_B_READY_FOR_FINAL_PLAN"
             decision = "READY_FOR_FINAL"
@@ -598,6 +599,9 @@ def inspect_exchange_status(
             b_analysis=b_analysis, final_plan_text=_fp_text,
             round_texts=round_texts,
         ))
+        for card_err in _validate_all_round_cards(round_texts):
+            if card_err not in anomalies:
+                anomalies.append(card_err)
         recommendation = "STAGE_3_OR_4_FINAL_PLAN_EXISTS"
         decision = "FINAL_PLAN_EXISTS"
 
@@ -654,6 +658,25 @@ def inspect_exchange_status(
         "single_b_denied": single_b_denied,
         "single_b_block_reasons": single_b_block_reasons,
     }
+
+
+def _validate_all_round_cards(round_texts: dict[tuple[int, str], str]) -> list[str]:
+    """Strict json:rba-card health check across all loaded round files (single-agent & final-plan)."""
+    if not round_texts:
+        return []
+    from _audit_state import card_render
+    errs: list[str] = []
+    for (rnum, agent), rtxt in sorted(round_texts.items()):
+        if not rtxt.strip():
+            continue
+        parsed = card_render.card_parse.extract_rba_card(rtxt, expected_round=rnum)
+        if not parsed["present"]:
+            continue
+        if not parsed["valid"]:
+            errs.append(f"R{rnum} Agent {agent.upper()} json:rba-card invalid ({parsed.get('error') or 'invalid_card'})")
+        elif isinstance(parsed.get("card"), dict) and parsed["card"].get("agent") != agent:
+            errs.append(f"R{rnum} Agent {agent.upper()} json:rba-card agent mismatch")
+    return errs
 
 
 def _is_final_plan_clean(
@@ -749,6 +772,8 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
                     sub_txt = sub_tf.read_text(encoding="utf-8-sig", errors="replace")
                 except OSError:
                     sub_txt = ""
+            if not _matches_target(sub, sub_txt, child):
+                continue
             is_clean = (
                 not _has_pending_impl_stage(sub_txt)
                 and not _has_pending_publish(sub_txt)
