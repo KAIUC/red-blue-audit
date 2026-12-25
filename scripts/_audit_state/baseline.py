@@ -13,53 +13,23 @@ import sys
 from typing import Any, Optional
 
 from _audit_state.common import (
-    _is_within_root, _is_writable_dir, _probe_git_toplevel, _resolve_whitelist_scan_paths,
-    _summarize_whitelist_files, _write_json_exclusive_atomic, resolve_exchange_root, sanitize_slug,
+    _git_c_locale_env, _is_within_root, _is_writable_dir, _probe_git_toplevel,
+    _resolve_whitelist_scan_paths, _summarize_whitelist_files, _write_json_exclusive_atomic,
+    resolve_exchange_root, sanitize_slug,
+)
+from _audit_state.baseline_helpers import (
+    inspect_git_submodules,
+    parse_git_name_status_z as _parse_git_name_status_z,
+    parse_porcelain_display_lines as _parse_porcelain_display_lines,
+    parse_porcelain_z as _parse_porcelain_z,
+    sha256_file as _sha256_file,
+    submodule_dirty_token,
+    symlink_entry_digest,
 )
 
 PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache"})
 MAX_BASELINE_FILES = 2000
 MAX_WALK_DEPTH = 16
-
-
-def _sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _parse_porcelain_z(raw: str) -> tuple[list[str], list[tuple[str, str]]]:
-    """Parse ``git status --porcelain -uall -z`` output (F-04, porcelain v1 kept per F-13)."""
-    parts = raw.split("\0")
-    if parts and parts[-1] == "":
-        parts.pop()
-    status_lines: list[str] = []
-    dirty: list[tuple[str, str]] = []
-    i = 0
-    while i < len(parts):
-        rec = parts[i]
-        if len(rec) < 4:
-            i += 1
-            continue
-        xy = rec[:2]
-        path = rec[3:]
-        if "R" in xy or "C" in xy:
-            dest = path
-            orig = parts[i + 1] if i + 1 < len(parts) else ""
-            status_lines.append(f"{xy} {orig} -> {dest}")
-            if dest:
-                dirty.append((xy, dest))
-            i += 2
-        else:
-            status_lines.append(f"{xy} {path}")
-            dirty.append((xy, path))
-            i += 1
-    return status_lines, dirty
 
 
 def baseline_incomplete_reasons(data: dict[str, Any], label: str = "") -> list[str]:
@@ -97,6 +67,8 @@ def _compute_manifest_sha256(data: dict[str, Any]) -> str:
             "status_porcelain": data.get("status_porcelain", []),
             "dirty_sha256": data.get("dirty_sha256", {}),
         }
+        if data.get("submodules"):
+            payload["submodules"] = data["submodules"]
     else:
         payload = {
             "mode": mode,
@@ -199,11 +171,12 @@ def compute_baseline(
     if git_top is not None:
         git_errors: list[str] = []
         status_raw, branch, head_full, head_short = "", "", "", ""
+        c_env = _git_c_locale_env()
         try:
             p_st = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(target), "-c", "core.quotepath=false",
                  "status", "--porcelain", "-uall", "-z"],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False, env=c_env,
             )
             if p_st.returncode == 0:
                 status_raw = p_st.stdout or ""
@@ -218,7 +191,7 @@ def compute_baseline(
             try:
                 p_hd = subprocess.run(
                     ["git", "--no-optional-locks", "-C", str(target), "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
-                    capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False,
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=8, check=False, env=c_env,
                 )
                 if p_hd.returncode == 0:
                     head_lines = [ln.strip() for ln in (p_hd.stdout or "").splitlines() if ln.strip()]
@@ -232,6 +205,7 @@ def compute_baseline(
                 git_errors.append(f"git rev-parse HEAD --abbrev-ref HEAD failed: {exc.__class__.__name__}")
 
         status_lines, dirty_records = _parse_porcelain_z(status_raw)
+        submodules = inspect_git_submodules(git_top, dirty_records)
 
         git_top_resolved = git_top
         try:
@@ -254,6 +228,9 @@ def compute_baseline(
             except OSError:
                 dirty_hashes[rel] = "<unreadable>"
                 git_errors.append(f"dirty file lstat failed: {rel}")
+                continue
+            if stat.S_ISDIR(lst.st_mode) and rel in submodules:
+                dirty_hashes[rel] = submodule_dirty_token(submodules[rel])
                 continue
             if not stat.S_ISREG(lst.st_mode):
                 dirty_hashes[rel] = "<not-regular>"
@@ -286,6 +263,8 @@ def compute_baseline(
             "incomplete": bool(git_errors),
             "errors": git_errors,
         }
+        if submodules:
+            res_git["submodules"] = submodules
         res_git["manifest_sha256"] = _compute_manifest_sha256(res_git)
         res_git["usable_for_diff"] = not bool(baseline_incomplete_reasons(res_git))
         return res_git
@@ -324,6 +303,15 @@ def compute_baseline(
                     continue
                 sub = cur / d
                 if sub.is_symlink():
+                    if len(files_map) >= MAX_BASELINE_FILES:
+                        truncated = True
+                        break
+                    rel_sym = sub.relative_to(target).as_posix()
+                    try:
+                        files_map[rel_sym] = symlink_entry_digest(sub)
+                    except OSError as exc:
+                        files_map[rel_sym] = {"error": exc.__class__.__name__}
+                        read_errors.append(f"{rel_sym}: {exc.__class__.__name__}")
                     continue
                 try:
                     sr = sub.resolve()
@@ -341,6 +329,8 @@ def compute_baseline(
                 visited.add(sr)
                 kept.append(d)
             dirnames[:] = kept
+        if truncated:
+            break
 
         for fname in sorted(filenames):
             if len(files_map) >= MAX_BASELINE_FILES:
@@ -349,9 +339,9 @@ def compute_baseline(
             fp = cur / fname
             rel = fp.relative_to(target).as_posix()
             try:
-                # F-13: single lstat() handles symlink skipping and regular-file check.
                 lst = os.lstat(fp)
                 if stat.S_ISLNK(lst.st_mode):
+                    files_map[rel] = symlink_entry_digest(fp)
                     continue
                 if not stat.S_ISREG(lst.st_mode):
                     read_errors.append(f"{rel}: not a regular file")
@@ -427,6 +417,8 @@ def diff_baselines(saved: dict[str, Any], current: dict[str, Any]) -> list[str]:
             drifts.append("git status --porcelain changed")
         if saved.get("dirty_sha256") != current.get("dirty_sha256"):
             drifts.append("working tree dirty file hashes changed")
+        if (saved.get("submodules") or {}) != (current.get("submodules") or {}):
+            drifts.append("git submodules state changed")
         return drifts
 
     old_files = saved.get("files", {})
@@ -441,57 +433,6 @@ def diff_baselines(saved: dict[str, Any], current: dict[str, Any]) -> list[str]:
         if old_files[k].get("sha256") != new_files[k].get("sha256"):
             drifts.append(f"MODIFIED: {k}")
     return drifts
-
-
-def _parse_porcelain_display_lines(lines: list[str]) -> dict[str, tuple[str, Optional[str]]]:
-    """Parse stored human-readable porcelain lines into {path: (xy, old_path)}."""
-    out: dict[str, tuple[str, Optional[str]]] = {}
-    for ln in lines:
-        if not isinstance(ln, str) or len(ln) < 4:
-            continue
-        xy = ln[:2]
-        rest = ln[3:]
-        if ("R" in xy or "C" in xy) and " -> " in rest:
-            old_p, new_p = rest.split(" -> ", 1)
-            out[new_p] = (xy, old_p)
-        else:
-            out[rest] = (xy, None)
-    return out
-
-
-def _parse_git_name_status_z(raw: str) -> list[dict[str, str]]:
-    """Parse ``git diff --name-status -z <old> <new>`` output (F-04)."""
-    parts = raw.split("\0")
-    if parts and parts[-1] == "":
-        parts.pop()
-    entries: list[dict[str, str]] = []
-    i = 0
-    while i < len(parts):
-        status = parts[i]
-        if not status:
-            i += 1
-            continue
-        code = status[0]
-        if code in ("R", "C") and i + 2 < len(parts):
-            entries.append({
-                "status": "renamed" if code == "R" else "copied",
-                "old_path": parts[i + 1],
-                "path": parts[i + 2],
-                "source": "commit",
-            })
-            i += 3
-        elif i + 1 < len(parts):
-            st_name = {
-                "A": "added",
-                "M": "modified",
-                "D": "removed",
-                "T": "typechange",
-            }.get(code, "modified")
-            entries.append({"status": st_name, "path": parts[i + 1], "source": "commit"})
-            i += 2
-        else:
-            break
-    return entries
 
 
 def compute_changed_files(
@@ -549,6 +490,7 @@ def compute_changed_files(
                     errors="replace",
                     timeout=8,
                     check=False,
+                    env=_git_c_locale_env(),
                 )
                 if proc.returncode == 0:
                     for item in _parse_git_name_status_z(proc.stdout or ""):
@@ -599,6 +541,12 @@ def compute_changed_files(
             by_path[p] = merged
         else:
             by_path[p] = wt_entry
+
+    old_subs = saved.get("submodules") or {}
+    new_subs = current.get("submodules") or {}
+    for sm in sorted(set(old_subs) | set(new_subs)):
+        if old_subs.get(sm) != new_subs.get(sm) and sm not in by_path:
+            by_path[sm] = {"path": sm, "status": "modified", "source": "submodule"}
 
     changed_list = [by_path[k] for k in sorted(by_path)]
     return changed_list, diff_complete, warnings

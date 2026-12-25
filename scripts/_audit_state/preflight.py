@@ -12,7 +12,10 @@ import subprocess
 import sys
 from typing import Any, Optional
 
-from _audit_state.common import _is_within_root, _load_sanitize_gate_module, _normalize_path_key
+from _audit_state.common import (
+    _git_c_locale_env, _is_within_root, _load_sanitize_gate_module, _norm_rel_path_key,
+    _normalize_path_key,
+)
 from _audit_state.baseline import (
     _parse_porcelain_display_lines, _read_local_git_head, baseline_incomplete_reasons,
     compute_baseline, compute_changed_files, diff_baselines, load_saved_baseline,
@@ -56,7 +59,7 @@ def _read_file_once_cached(
         return {"status": "io_error", "error": exc.__class__.__name__}
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
         return {"status": "non_regular"}
-    key = (str(path), int(lst.st_mtime_ns), int(lst.st_size))
+    key = (_normalize_path_key(str(path)), int(lst.st_mtime_ns), int(lst.st_size))
     if (hit := cache.get(key)) is not None:
         return hit
     try:
@@ -121,7 +124,7 @@ def _compute_exempt_prunable_ancestors(
                 rel_posix = rp.replace("\\", "/").strip("/")
             parts = [p for p in rel_posix.split("/") if p and p not in (".", "..")]
             for idx in range(1, len(parts) + 1):
-                exempt.add("/".join(parts[:idx]))
+                exempt.add(_norm_rel_path_key("/".join(parts[:idx])))
     return exempt
 
 
@@ -140,11 +143,12 @@ def _git_numstat_and_unified(
         if ok_p:
             return a_p, d_p, True, uni_p
     base_cmd = ["git", "--no-optional-locks", "-C", str(base_root), "-c", "core.quotepath=false", "diff"]
+    c_env = _git_c_locale_env()
     if prefetch_unified and no_nl:
         try:
             proc = subprocess.run(
                 base_cmd + ["--no-color", "--numstat", "-p", "--unified=3", old_head, "--", *paths],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False, env=c_env,
             )
         except Exception:
             return 0, 0, False, None
@@ -156,7 +160,7 @@ def _git_numstat_and_unified(
     try:
         proc = subprocess.run(
             base_cmd + ["--numstat", "-z", old_head, "--", *paths],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False, env=c_env,
         )
     except Exception:
         return 0, 0, False, None
@@ -188,7 +192,7 @@ def _collect_inline_diff_text(
                 p = entry.get("path")
                 if not isinstance(p, str) or not p:
                     continue
-                if p in untracked_paths:
+                if _norm_rel_path_key(p) in untracked_paths:
                     continue
                 tracked_paths.add(p)
                 old_p = entry.get("old_path")
@@ -208,6 +212,7 @@ def _collect_inline_diff_text(
                         errors="replace",
                         timeout=15,
                         check=False,
+                        env=_git_c_locale_env(),
                     )
                 except Exception:
                     return None
@@ -219,7 +224,7 @@ def _collect_inline_diff_text(
         p = entry.get("path")
         if not isinstance(p, str) or not p:
             continue
-        is_untracked = p in untracked_paths
+        is_untracked = _norm_rel_path_key(p) in untracked_paths
         is_added_non_git = current_mode != "git" and entry.get("status") == "added"
         if not (is_untracked or is_added_non_git):
             continue
@@ -265,7 +270,7 @@ def _build_diff_preflight(
 
     baseline_status_map = _parse_porcelain_display_lines(current.get("status_porcelain") or [])
     untracked_paths = {
-        p for p, (xy, _old) in baseline_status_map.items() if "?" in xy
+        _norm_rel_path_key(p) for p, (xy, _old) in baseline_status_map.items() if "?" in xy
     }
 
     lines_added = 0
@@ -285,7 +290,7 @@ def _build_diff_preflight(
                 p = entry.get("path")
                 if not isinstance(p, str) or not p:
                     continue
-                if p in untracked_paths:
+                if _norm_rel_path_key(p) in untracked_paths:
                     continue
                 if entry.get("status") == "worktree_cleared":
                     continue
@@ -306,7 +311,7 @@ def _build_diff_preflight(
                 stats_complete = False
             for entry in changed_files:
                 p = entry.get("path")
-                if not isinstance(p, str) or not p or p not in untracked_paths:
+                if not isinstance(p, str) or not p or _norm_rel_path_key(p) not in untracked_paths:
                     continue
                 cnt = _count_text_lines(base_root / p, file_cache=file_cache, max_bytes=max_file_bytes)
                 if cnt is None:
@@ -344,9 +349,12 @@ def _build_diff_preflight(
     seen_paths: set[str] = set()
     for entry in changed_files:
         rel = entry.get("path")
-        if not isinstance(rel, str) or not rel or rel in seen_paths:
+        if not isinstance(rel, str) or not rel:
             continue
-        seen_paths.add(rel)
+        rel_key = _norm_rel_path_key(rel)
+        if rel_key in seen_paths:
+            continue
+        seen_paths.add(rel_key)
         fp = base_root / rel
         rec = _read_file_once_cached(fp, file_cache, max_file_bytes)
         st_kind = rec.get("status")
@@ -432,15 +440,16 @@ def _build_diff_preflight(
                 sub = cur / dname
                 if sub.is_symlink():
                     continue
-                if dname in _PYCACHE_HARD_SKIP_DIRS:
+                d_cmp = os.path.normcase(dname)
+                if d_cmp in _PYCACHE_HARD_SKIP_DIRS:
                     continue
                 try:
                     rel_d = sub.relative_to(resolved_target).as_posix()
                 except ValueError:
                     rel_d = dname
-                if dname in _PYCACHE_PRUNABLE_DIRS and rel_d not in exempt_rel_dirs:
+                if d_cmp in _PYCACHE_PRUNABLE_DIRS and _norm_rel_path_key(rel_d) not in exempt_rel_dirs:
                     continue
-                if dname == "__pycache__":
+                if d_cmp == "__pycache__":
                     pycache_dirs += 1
                     _add_artifact(rel_d)
                     kept.append(dname)
@@ -448,7 +457,7 @@ def _build_diff_preflight(
                 kept.append(dname)
             dirnames[:] = kept
             for fname in sorted(filenames):
-                if not fname.endswith(".pyc"):
+                if not os.path.normcase(fname).endswith(".pyc"):
                     continue
                 fp = cur / fname
                 try:
@@ -587,6 +596,7 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
             try:
                 diff_proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                    env=_git_c_locale_env(),
                 )
             except OSError:
                 diff_proc = None

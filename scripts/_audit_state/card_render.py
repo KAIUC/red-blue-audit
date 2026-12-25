@@ -7,6 +7,7 @@ import re
 from typing import Any, Optional
 
 from _audit_state import card_parse
+from _audit_state.dir_snapshot import DirSnapshot, build_dir_snapshot
 
 _HIGH_RISK_TASK_RE = re.compile(
     r"资金|支付|账务|结算|退款|加密|鉴权|认证|凭据|密钥|并发锁|死锁|竞态|"
@@ -203,23 +204,21 @@ def build_check_round_card_summary(
     stage_routing: Optional[dict[str, Any]] = None,
     *,
     file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
+    dir_snapshot: Optional[DirSnapshot] = None,
 ) -> dict[str, Any]:
     """Aggregate structured cards, R1 reconciliation, and report size metrics for check-round."""
     cards_meta: dict[str, Any] = {}
     r1_cards: dict[str, Optional[dict[str, Any]]] = {"a": None, "b": None}
     r1_proto_err: Optional[str] = None
-    if exchange_dir.is_dir():
-        try:
-            paths = sorted(exchange_dir.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            paths = []
-        for p in paths:
-            if not (m := card_parse._ROUND_REPORT_RE.fullmatch(p.name)) or p.is_symlink() or not p.is_file():
+    snap = dir_snapshot if dir_snapshot is not None else build_dir_snapshot(exchange_dir)
+    if snap.is_dir and snap.error is None:
+        for ent in snap.entries_by_lower_name():
+            if not (m := card_parse._ROUND_REPORT_RE.fullmatch(ent.name)) or ent.is_symlink or not ent.is_file:
                 continue
             rnd, ag = int(m.group(1)), m.group(2).lower()
-            parsed = card_parse.extract_rba_card(_read_text_for_summary(p, file_cache), expected_round=rnd)
+            parsed = card_parse.extract_rba_card(_read_text_for_summary(ent.path, file_cache), expected_round=rnd)
             card = parsed["card"]
-            cards_meta[p.name] = {
+            cards_meta[ent.name] = {
                 "present": parsed["present"],
                 "valid": parsed["valid"],
                 "fallback_used": parsed["fallback_used"],
@@ -257,7 +256,9 @@ def build_check_round_card_summary(
         or int(sig.get("source_lines") or 0) >= 2000
         or int(sig.get("top_dirs_count") or 0) >= 4
     )
-    report_bytes, size_warnings = card_parse.inspect_report_size_budget(exchange_dir, large_repo=large_repo)
+    report_bytes, size_warnings = card_parse.inspect_report_size_budget(
+        exchange_dir, large_repo=large_repo, dir_snapshot=snap
+    )
     return {
         "structured_cards": cards_meta,
         "r1_reconciliation": card_parse.reconcile_r1_cards(

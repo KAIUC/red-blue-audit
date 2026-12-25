@@ -112,7 +112,7 @@ _DISP_CELL_TAIL_STRIP = " \t#>*+-•。．，,：:；;！!？?"
 _A_STATE_TOKEN_RE = re.compile(r"\b(PENDING_B|DISPUTED|FROZEN|REJECTED|USER_DECIDE)\b")
 _SEVERITY_TOKEN_RE = re.compile(r"(?:^|[\s|（(【])([高中低])(?:危|优|优先级)?(?:$|[\s|）)】])")
 _EVIDENCE_LOC_RE = re.compile(
-    r"[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}\s*[:：]\s*\d+|"
+    r"[\w.\-/\\]+\.[A-Za-z0-9]{1,8}\s*[:：]\s*\d+|"
     r"\bL\d+(?:\s*[-–]\s*L?\d+)?\b|"
     r"第\s*\d+\s*行|"
     r"[A-Za-z_][A-Za-z0-9_]*\(\)"

@@ -22,6 +22,7 @@ from _audit_state.risk_scan import (
 )
 
 ENV_QUOTA_SNAPSHOT, ENV_REVIEW_TIER = "RED_BLUE_AUDIT_QUOTA_SNAPSHOT", "RED_BLUE_AUDIT_TIER"
+ENV_READONLY_CHECK = "RED_BLUE_AUDIT_READONLY_CHECK"
 ENV_EXTERNAL_MINEFIELDS, MAX_EXTERNAL_MINEFIELDS = "RED_BLUE_AUDIT_EXTERNAL_MINEFIELDS", 20
 _EXTERNAL_MINEFIELDS_PARTS = (".gemini", "config", "skills-custom", "swarm-delivery", "data", "minefields.json")
 _ABS_PATH_REDACT_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|root)/)[^\s,;\"'`）)]+", re.IGNORECASE)
@@ -46,8 +47,12 @@ TIER_META = {
 }
 
 _TASK_TARGET_RE = re.compile(r"目标项目绝对路径(?:（只读）|\(只读\))?[^\r\n]*?`([^`\r\n]+)`|目标项目绝对路径(?:（只读）|\(只读\))?([^\r\n]+)")
-_BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9_.\-/\\]+?\.[A-Za-z0-9]{1,8})`")
+_BACKTICK_PATH_RE = re.compile(r"`([^\s`\"'<>|*?：:]+?\.[A-Za-z0-9]{1,8})`")
 _EXCHANGE_ARTIFACTS = frozenset({"00-task.md", "baseline.json", "final-plan.md", "exec-reply.md", "r1-agent-a.md", "r1-agent-b.md", "r2-agent-a.md", "r2-agent-b.md"})
+
+
+def _is_readonly_check_enabled() -> bool:
+    return os.environ.get(ENV_READONLY_CHECK, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _fast_probe_git_toplevel(target: pathlib.Path) -> tuple[str, Optional[pathlib.Path], Optional[str]]:
@@ -113,10 +118,14 @@ def _update_hotspots_idempotent(t_res: Optional[pathlib.Path], ex_root: Optional
     state, path, _ = _read_hotspots(t_res, ex_root)
     if path is None or session_key in state["settled_sessions"]:
         return res
-    now, fmap, touched = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), state["files"], []
+    now, fmap, touched, seen_rels = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), state["files"], [], set()
     for raw in rel_files:
         if not (rel := _normalize_rel_path(raw, t_res)):
             continue
+        rel_key = os.path.normcase(rel).replace("\\", "/")
+        if rel_key in seen_rels:
+            continue
+        seen_rels.add(rel_key)
         if event in ("r2_dispute", "verify_v2_rework"):
             fmap[rel] = {"heat": int((fmap.get(rel) or {}).get("heat", 0)) + 1, "clean_streak": 0, "last_seen": now}
             touched.append(rel)
@@ -517,11 +526,18 @@ def handle_check_round_routing(exchange_dir: pathlib.Path | str, st_info: dict[s
     t_res, r_res = _resolve_target_and_root(t_res, s_dir.parent if s_dir.parent != s_dir else None)
     rs = _classify_round_signals(st_info)
     led_ok = (bool(led_info.get("ok", True)) or led_info.get("status") == "NOT_READY") if isinstance(led_info, dict) else True
+    readonly_mode = _is_readonly_check_enabled()
     hs_upd: dict[str, Any] = {"updated": False, "event": None, "settled_key": None, "files_touched": []}
+    if readonly_mode:
+        hs_upd["skipped_readonly"] = True
     if has_task and t_res is not None and r_res is not None and rel_files:
         ev = "r2_dispute" if rs["r2_hard_dispute"] else ("verify_v2_rework" if rs["verify_v2_rework"] else ("verify_v1_clean_pass" if rs["verify_v1_clean"] and led_ok else None))
         if ev is not None:
-            hs_upd = _update_hotspots_idempotent(t_res, r_res, f"{s_dir.name}:{ex_dir.name if is_v else 'design'}:{ev}", ev, rel_files)
+            s_key = f"{s_dir.name}:{ex_dir.name if is_v else 'design'}:{ev}"
+            if readonly_mode:
+                hs_upd = {"updated": False, "event": ev, "settled_key": s_key, "files_touched": [], "skipped_readonly": True}
+            else:
+                hs_upd = _update_hotspots_idempotent(t_res, r_res, s_key, ev, rel_files)
     advice = reassess_post_round(ex_dir, st_info, t_res, r_res)
     advice["hotspot_update"] = hs_upd
     return advice

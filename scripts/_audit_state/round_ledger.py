@@ -7,6 +7,7 @@ import re
 from typing import Any, Optional
 
 from _audit_state.common import MAX_VERIFY_VERSION, VERIFY_SUBDIR_RE, _read_cached
+from _audit_state.dir_snapshot import DirSnapshot, build_dir_snapshot
 from _audit_state.round_parse import (
     HEADING_LINE_RE, ID_A_RE, ID_A_REF_RE, ID_B_RE, ID_B_REF_RE, ROUND_FILE_RE,
     _extract_all_dispositions, _extract_ids_in_order, _extract_verify_version,
@@ -320,8 +321,10 @@ def check_ledger(
     exchange_dir: pathlib.Path,
     *,
     file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
+    dir_snapshot: Optional[DirSnapshot] = None,
 ) -> dict[str, Any]:
     cache = file_cache if file_cache is not None else {}
+    snap = dir_snapshot if dir_snapshot is not None else build_dir_snapshot(exchange_dir)
     read_errors: list[str] = []
 
     def _read_track(p: pathlib.Path) -> Optional[str]:
@@ -361,20 +364,22 @@ def check_ledger(
 
     max_a_round = 0
     max_b_round = 0
-    if exchange_dir.is_dir():
-        try:
-            for _p in exchange_dir.iterdir():
-                if not _p.is_file():
-                    continue
-                _m = ROUND_FILE_RE.fullmatch(_p.name)
-                if not _m:
-                    continue
-                if _m.group(2).lower() == "a":
-                    max_a_round = max(max_a_round, int(_m.group(1)))
-                else:
-                    max_b_round = max(max_b_round, int(_m.group(1)))
-        except OSError:
-            pass
+    round_files: dict[int, dict[str, pathlib.Path]] = {}
+    if snap.is_dir:
+        if snap.error is not None:
+            read_errors.append(f"iterdir: {snap.error}")
+        for ent in snap.entries:
+            if not ent.is_file:
+                continue
+            _m = ROUND_FILE_RE.fullmatch(ent.name)
+            if not _m:
+                continue
+            rnum, ag = int(_m.group(1)), _m.group(2).lower()
+            round_files.setdefault(rnum, {})[ag] = ent.path
+            if ag == "a":
+                max_a_round = max(max_a_round, rnum)
+            else:
+                max_b_round = max(max_b_round, rnum)
     verify_mode = _task_verify_mode(task_text)
     verify_diff_complete = (
         _resolve_verify_diff_complete(exchange_dir, task_text, is_verify_dir=is_verify_dir)
@@ -428,20 +433,6 @@ def check_ledger(
 
     r1_a_raw = set(ID_A_REF_RE.findall(r1_texts.get("r1-agent-a.md", "")))
     r1_b_raw = set(ID_B_REF_RE.findall(r1_texts.get("r1-agent-b.md", "")))
-
-    round_files: dict[int, dict[str, pathlib.Path]] = {}
-    if exchange_dir.is_dir():
-        try:
-            entries = sorted(exchange_dir.iterdir())
-        except OSError as exc:
-            read_errors.append(f"iterdir: {exc.__class__.__name__}")
-            entries = []
-        for p in entries:
-            if not p.is_file():
-                continue
-            m = ROUND_FILE_RE.fullmatch(p.name)
-            if m:
-                round_files.setdefault(int(m.group(1)), {})[m.group(2).lower()] = p
 
     final_plan = exchange_dir / "final-plan.md"
     has_final = final_plan.is_file()

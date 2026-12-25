@@ -188,12 +188,34 @@ def _anchor_digest(task: str, stage: str, round_num: int) -> str:
     return hashlib.sha256(raw).hexdigest()[:8]
 
 
+_MODULE_ENV_ISOLATION: mock._patch_dict | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_ENV_ISOLATION
+    clean = dict(os.environ)
+    clean.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
+    clean.pop("RED_BLUE_AUDIT_READONLY_CHECK", None)
+    _MODULE_ENV_ISOLATION = mock.patch.dict(os.environ, clean, clear=True)
+    _MODULE_ENV_ISOLATION.start()
+
+
+def tearDownModule() -> None:
+    global _MODULE_ENV_ISOLATION
+    if _MODULE_ENV_ISOLATION is not None:
+        _MODULE_ENV_ISOLATION.stop()
+        _MODULE_ENV_ISOLATION = None
+
+
 def _run_main(argv: list[str]) -> tuple[int, str, str]:
     """Run st.main(argv) capturing stdout/stderr; argparse errors surface as rc=2."""
     out, err = io.StringIO(), io.StringIO()
+    iso_env = dict(os.environ)
+    iso_env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = st.main(argv)
+        with mock.patch.dict(os.environ, iso_env, clear=True):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = st.main(argv)
     except SystemExit as exc:  # argparse invalid-choice / --help
         code = exc.code
         rc = code if isinstance(code, int) else (0 if code is None else 2)
@@ -291,7 +313,9 @@ class TestInitInfo(unittest.TestCase):
             target.mkdir()
             env_root = pathlib.Path(td) / "env-root"
             env_root.mkdir()
-            env = {**os.environ, st.ENV_EXCHANGE_ROOT: str(env_root)}
+            env = dict(os.environ)
+            env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
+            env[st.ENV_EXCHANGE_ROOT] = str(env_root)
             out_io, err_io = io.StringIO(), io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True):
                 with contextlib.redirect_stdout(out_io), contextlib.redirect_stderr(err_io):
@@ -1235,7 +1259,9 @@ class TestPrefsMemory(unittest.TestCase):
             self.assertEqual(non_data["project_guardrails_file"], mem_file)
 
             wdir = td / "wdir"
-            env = {**os.environ, st.ENV_EXCHANGE_ROOT: str(root)}
+            env = dict(os.environ)
+            env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
+            env[st.ENV_EXCHANGE_ROOT] = str(root)
             with mock.patch.dict(os.environ, env, clear=True):
                 rc_wd, out_wd, err_wd = _run_main(
                     ["init-info", "--target", str(target), "--project", "proj", "--task", "task",
@@ -3918,6 +3944,7 @@ class TestStage2TaskWriterCompactAndPreflight(unittest.TestCase):
             env["HOME"] = str(fake_home)
             env["USERPROFILE"] = str(fake_home)
             env["RED_BLUE_AUDIT_ROOT"] = str(root / "exroot")
+            env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
             env.pop("RED_BLUE_AUDIT_MODE", None)
             env.pop("RED_BLUE_AUDIT_TIER", None)
             with mock.patch.dict(os.environ, env, clear=False), \

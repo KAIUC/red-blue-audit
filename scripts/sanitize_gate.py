@@ -27,6 +27,10 @@ Never echoes matched secret literals in stdout/stderr (prints path:line [RULE] o
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import base64
 import ipaddress
@@ -34,7 +38,6 @@ import os
 import pathlib
 import re
 import stat
-import sys
 from typing import Optional
 
 MAX_FILE_BYTES = 5 * 1024 * 1024  # Skip oversized artifacts (>5 MiB)

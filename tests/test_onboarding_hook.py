@@ -18,6 +18,11 @@ if str(SCRIPTS_DIR) not in sys.path:
 import onboarding_hook as oh  # noqa: E402
 
 
+def _write_lf(path: pathlib.Path, text: str) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 class TestOnboardingHook(unittest.TestCase):
     def test_missing_prefs_prints_single_chinese_hint_readonly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -36,7 +41,7 @@ class TestOnboardingHook(unittest.TestCase):
     def test_existing_prefs_stays_silent_zero_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             present = pathlib.Path(td) / "red-blue-audit.user.json"
-            present.write_text('{"default_mode": "ask"}\n', encoding="utf-8", newline="\n")
+            _write_lf(present, '{"default_mode": "ask"}\n')
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = oh.main(["--prefs-path", str(present)])
@@ -48,9 +53,11 @@ class TestOnboardingHook(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             target_missing = pathlib.Path(td) / "user_missing.json"
             target_present = pathlib.Path(td) / "user_present.json"
-            target_present.write_text('{"default_mode": "ask"}\n', encoding="utf-8", newline="\n")
-            env_missing = {**os.environ, oh.ENV_PREFS_PATH: str(target_missing)}
-            env_present = {**os.environ, oh.ENV_PREFS_PATH: str(target_present)}
+            _write_lf(target_present, '{"default_mode": "ask"}\n')
+            base_env = dict(os.environ)
+            base_env.pop(oh.ENV_PREFS_PATH, None)
+            env_missing = {**base_env, oh.ENV_PREFS_PATH: str(target_missing)}
+            env_present = {**base_env, oh.ENV_PREFS_PATH: str(target_present)}
 
             p_missing = subprocess.Popen(
                 [sys.executable, "-B", str(script)],

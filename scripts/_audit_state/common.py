@@ -14,11 +14,15 @@ import tempfile
 from typing import Any, Optional
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent.parent
+ENV_PREFS_PATH = "RED_BLUE_AUDIT_PREFS_PATH"
 DEFAULT_USER_PREFS_PATH = pathlib.Path.home() / ".gemini" / "red-blue-audit.user.json"
 
 
 def get_user_prefs_path() -> pathlib.Path:
-    """Resolve USER_PREFS_PATH dynamically from the audit_state entry module."""
+    """Resolve user prefs path: RED_BLUE_AUDIT_PREFS_PATH > audit_state.USER_PREFS_PATH > default."""
+    env_val = os.environ.get(ENV_PREFS_PATH, "").strip()
+    if env_val:
+        return pathlib.Path(os.path.expanduser(env_val))
     for mod_name in ("audit_state", "__main__"):
         mod = sys.modules.get(mod_name)
         if mod is None:
@@ -26,11 +30,17 @@ def get_user_prefs_path() -> pathlib.Path:
         if mod_name == "__main__" and not getattr(mod, "_IS_AUDIT_STATE_ENTRY", False):
             continue
         val = getattr(mod, "USER_PREFS_PATH", None)
-        if isinstance(val, pathlib.Path):
-            return val
-        if isinstance(val, (str, os.PathLike)):
-            return pathlib.Path(val)
+        if isinstance(val, (pathlib.Path, str, os.PathLike)):
+            return pathlib.Path(os.path.expanduser(os.fspath(val)))
     return DEFAULT_USER_PREFS_PATH
+
+
+def _git_c_locale_env(base_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Return environment copy with LC_ALL=C and LANG=C for locale-independent Git output."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
 
 
 ENV_EXCHANGE_ROOT = "RED_BLUE_AUDIT_ROOT"
@@ -107,6 +117,7 @@ def _probe_git_toplevel(target: pathlib.Path) -> tuple[str, Optional[pathlib.Pat
             errors="replace",
             timeout=5,
             check=False,
+            env=_git_c_locale_env(),
         )
     except Exception as exc:
         return "error", None, exc.__class__.__name__
@@ -160,7 +171,7 @@ def resolve_exchange_root(
 
     env_val = os.environ.get(ENV_EXCHANGE_ROOT, "").strip()
     if env_val:
-        env_path = pathlib.Path(env_val)
+        env_path = pathlib.Path(os.path.expanduser(env_val))
         if _is_writable_dir(env_path) and _candidate_ok(env_path):
             return env_path, f"env:{ENV_EXCHANGE_ROOT}", warnings
         warnings.append(f"{ENV_EXCHANGE_ROOT} is not usable ({env_path}); falling back.")
@@ -170,7 +181,7 @@ def resolve_exchange_root(
         pref_data: Any = None
         try:
             pref_data = json.loads(prefs_path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             warnings.append(f"User preferences unreadable ({prefs_path}): {exc.__class__.__name__}; falling back.")
         if isinstance(pref_data, dict):
             pref_val = pref_data.get("exchange_root")
@@ -199,6 +210,10 @@ def resolve_exchange_root(
 
 def _normalize_path_key(p: str) -> str:
     return os.path.normcase(os.path.normpath(p.strip()))
+
+
+def _norm_rel_path_key(p: str) -> str:
+    return os.path.normcase(p.strip()).replace("\\", "/")
 
 
 def _read_cached(path: pathlib.Path, cache: dict[pathlib.Path, Optional[str]]) -> Optional[str]:

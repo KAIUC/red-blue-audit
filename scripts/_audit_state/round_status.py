@@ -13,6 +13,7 @@ from _audit_state.common import (
     MAX_VERIFY_VERSION, TASK_SLUG_FIELD_RE, VERIFY_SUBDIR_RE, _normalize_path_key, _read_cached,
     resolve_exchange_root,
 )
+from _audit_state.dir_snapshot import DirSnapshot, build_dir_snapshot
 from _audit_state.round_parse import (
     HEADING_LINE_RE, ID_ANCHOR_RE, ID_B_RE, ROUND_FILE_RE, _A_STATE_TOKEN_RE, _DISPOSITION_MAP,
     _extract_a_pending_manifest, _extract_ids_in_order, _extract_verify_version,
@@ -88,22 +89,21 @@ def inspect_exchange_status(
     *,
     file_cache: Optional[dict[pathlib.Path, Optional[str]]] = None,
     max_rounds: int = 2,
+    dir_snapshot: Optional[DirSnapshot] = None,
 ) -> dict[str, Any]:
     cache = file_cache if file_cache is not None else {}
+    snap = dir_snapshot if dir_snapshot is not None else build_dir_snapshot(exchange_dir)
     a_rounds: list[int] = []
     b_rounds: list[int] = []
     round_paths: dict[int, dict[str, pathlib.Path]] = {}
     anomalies: list[str] = []
-    if exchange_dir.is_dir():
-        try:
-            entries = sorted(exchange_dir.iterdir())
-        except OSError as exc:
-            anomalies.append(f"exchange_dir listing failed ({exc.__class__.__name__})")
-            entries = []
-        for p in entries:
-            if not p.is_file():
+    if snap.is_dir:
+        if snap.error is not None:
+            anomalies.append(f"exchange_dir listing failed ({snap.error})")
+        for ent in snap.entries:
+            if not ent.is_file:
                 continue
-            m = ROUND_FILE_RE.fullmatch(p.name)
+            m = ROUND_FILE_RE.fullmatch(ent.name)
             if not m:
                 continue
             rnum = int(m.group(1))
@@ -112,7 +112,7 @@ def inspect_exchange_status(
                 a_rounds.append(rnum)
             else:
                 b_rounds.append(rnum)
-            round_paths.setdefault(rnum, {})[agent] = p
+            round_paths.setdefault(rnum, {})[agent] = ent.path
 
     n_a = max(a_rounds) if a_rounds else 0
     n_b = max(b_rounds) if b_rounds else 0
@@ -782,17 +782,21 @@ def cmd_check_round(args: argparse.Namespace) -> int:
         print("[ERROR] Provide an existing exchange_dir or --find-active <target>.", file=sys.stderr)
         return 2
     shared_cache: dict[pathlib.Path, Optional[str]] = {}
+    dir_snap = build_dir_snapshot(target_dir)
     st_info = inspect_exchange_status(
         target_dir,
         expected_round=args.expected_round,
         expected_anchor=args.expected_anchor,
         file_cache=shared_cache,
         max_rounds=args.max_rounds,
+        dir_snapshot=dir_snap,
     )
-    led_info = check_ledger(target_dir, file_cache=shared_cache)
+    led_info = check_ledger(target_dir, file_cache=shared_cache, dir_snapshot=dir_snap)
     from _audit_state.risk_router import handle_check_round_routing
     stage_routing = handle_check_round_routing(target_dir, st_info, led_info)
     from _audit_state import card_render
-    st_info.update(card_render.build_check_round_card_summary(target_dir, st_info, stage_routing, file_cache=shared_cache))
+    st_info.update(card_render.build_check_round_card_summary(
+        target_dir, st_info, stage_routing, file_cache=shared_cache, dir_snapshot=dir_snap
+    ))
     print(json.dumps({"status": st_info, "ledger": led_info, "stage_routing_advice": stage_routing}, ensure_ascii=False, indent=2))
     return 1 if (st_info["anomalies"] or (not led_info["ok"] and led_info["status"] != "NOT_READY")) else 0

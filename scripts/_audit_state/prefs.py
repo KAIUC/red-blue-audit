@@ -9,11 +9,11 @@ import pathlib
 import re
 import shutil
 import sys
-import tempfile
 from typing import Any, Optional
 
 from _audit_state.common import (
-    ENV_EXCHANGE_ROOT, _PREFS_TIER_ENUM, get_user_prefs_path, resolve_exchange_root,
+    ENV_EXCHANGE_ROOT, _PREFS_TIER_ENUM, _write_json_atomic_replace,
+    get_user_prefs_path, resolve_exchange_root,
 )
 
 # F-06: external preference (prefs) deterministic subcommand helpers.
@@ -129,7 +129,7 @@ def _load_prefs_file() -> tuple[Optional[dict[str, Any]], Optional[str]]:
     try:
         raw = prefs_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"prefs file corrupt or unreadable ({prefs_path}): {exc.__class__.__name__}"
     if not isinstance(data, dict):
         return None, f"prefs file corrupt: expected a JSON object at {prefs_path}"
@@ -565,40 +565,50 @@ def _cmd_prefs_set(key: str, value: str) -> int:
     else:
         data[key] = stored_value
     prefs_path = get_user_prefs_path()
-    tmp_path: Optional[pathlib.Path] = None
     try:
-        prefs_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            # F-02: unique temp file in the same directory + os.replace for a
-            # race-safe atomic write (no fixed .tmp path that concurrent runs clash on).
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="\n",
-                dir=str(prefs_path.parent),
-                prefix=f".{prefs_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as fh:
-                tmp_path = pathlib.Path(fh.name)
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            os.replace(tmp_path, prefs_path)
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        _write_json_atomic_replace(prefs_path, data)
     except OSError as exc:
         print(f"[ERROR] Unable to write prefs file ({exc.__class__.__name__})", file=sys.stderr)
         return 2
     print(json.dumps({"set": key, "value": stored_value, "prefs_path": str(prefs_path)}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_prefs_unset(key: str, *, via_set_clear: bool = False) -> int:
+    """Explicitly clear/unset a known preference key (PowerShell 5.1 safe)."""
+    if key != "executor.fallback_order" and _prefs_set_validator(key) is None:
+        print(f"[ERROR] Unknown prefs key: {key}", file=sys.stderr)
+        return 2
+    data, err = _load_prefs_file()
+    if err is not None:
+        print(f"[ERROR] Refusing to overwrite corrupt prefs file: {err}", file=sys.stderr)
+        return 2
+    prefs_path = get_user_prefs_path()
+    changed = False
+    if isinstance(data, dict):
+        if "." in key:
+            section, sub = key.split(".", 1)
+            sec = data.get(section)
+            if isinstance(sec, dict) and sub in sec:
+                del sec[sub]
+                if not sec:
+                    del data[section]
+                changed = True
+        elif key in data:
+            del data[key]
+            changed = True
+        if changed:
+            try:
+                _write_json_atomic_replace(prefs_path, data)
+            except OSError as exc:
+                print(f"[ERROR] Unable to write prefs file ({exc.__class__.__name__})", file=sys.stderr)
+                return 2
+    if via_set_clear:
+        cleared_val: Any = [] if key == "executor.fallback_order" else ""
+        payload: dict[str, Any] = {"set": key, "value": cleared_val, "cleared": True, "prefs_path": str(prefs_path)}
+    else:
+        payload = {"unset": key, "cleared": True, "removed": changed, "prefs_path": str(prefs_path)}
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -679,7 +689,18 @@ def cmd_prefs(args: argparse.Namespace) -> int:
     if args.prefs_action == "show":
         return _cmd_prefs_show()
     if args.prefs_action == "set":
+        clear_flag = bool(getattr(args, "clear", False))
+        if clear_flag and args.value is not None:
+            print("[ERROR] Cannot specify both a value and --clear.", file=sys.stderr)
+            return 2
+        if clear_flag:
+            return _cmd_prefs_unset(args.key, via_set_clear=True)
+        if args.value is None:
+            print("[ERROR] Missing value for prefs set (pass a value or --clear).", file=sys.stderr)
+            return 2
         return _cmd_prefs_set(args.key, args.value)
+    if args.prefs_action == "unset":
+        return _cmd_prefs_unset(args.key, via_set_clear=False)
     if args.prefs_action == "reset":
         return _cmd_prefs_reset()
     if args.prefs_action == "probe":

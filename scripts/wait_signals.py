@@ -16,13 +16,16 @@ or raw signal file contents).
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import json
 import math
 import os
 import re
 import stat
-import sys
 import time
 from typing import Any, Optional
 

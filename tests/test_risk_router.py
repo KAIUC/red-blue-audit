@@ -95,6 +95,8 @@ class _IsolatedRouterTestCase(unittest.TestCase):
         self._env_patch = mock.patch.dict(os.environ, env_updates, clear=False)
         self._env_patch.start()
         os.environ.pop("RED_BLUE_AUDIT_TIER", None)
+        os.environ.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
+        os.environ.pop("RED_BLUE_AUDIT_READONLY_CHECK", None)
         self._prefs_patch = mock.patch.object(st, "USER_PREFS_PATH", self.fake_prefs)
         self._prefs_patch.start()
 

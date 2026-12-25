@@ -980,6 +980,8 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "scripts/_audit_state/diff_helpers.py": 250,
         "scripts/_audit_state/risk_helpers.py": 250,
         "scripts/_audit_state/status_helpers.py": 250,
+        "scripts/_audit_state/dir_snapshot.py": 150,
+        "scripts/_audit_state/baseline_helpers.py": 250,
     }
 
     SUBMODULES = (
@@ -987,6 +989,8 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "memory",
         "prefs",
         "baseline",
+        "baseline_helpers",
+        "dir_snapshot",
         "round_parse",
         "round_ledger",
         "round_status",
@@ -1006,17 +1010,19 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "common": frozenset(),
         "memory": frozenset({"common"}),
         "prefs": frozenset({"common"}),
-        "baseline": frozenset({"common"}),
+        "baseline": frozenset({"common", "baseline_helpers"}),
+        "baseline_helpers": frozenset({"common"}),
+        "dir_snapshot": frozenset(),
         "round_parse": frozenset({"common"}),
-        "round_ledger": frozenset({"common", "round_parse"}),
-        "round_status": frozenset({"common", "round_parse", "round_ledger", "status_helpers"}),
+        "round_ledger": frozenset({"common", "round_parse", "dir_snapshot"}),
+        "round_status": frozenset({"common", "round_parse", "round_ledger", "status_helpers", "dir_snapshot"}),
         "verify_pack": frozenset({"common", "round_parse", "prefs"}),
         "preflight": frozenset({"common", "baseline", "diff_helpers"}),
         "risk_scan": frozenset({"common", "risk_helpers"}),
         "risk_router": frozenset({"common", "risk_scan", "risk_helpers"}),
         "task_writer": frozenset({"common"}),
-        "card_parse": frozenset(),
-        "card_render": frozenset({"card_parse"}),
+        "card_parse": frozenset({"dir_snapshot"}),
+        "card_render": frozenset({"card_parse", "dir_snapshot"}),
         "diff_helpers": frozenset({"common"}),
         "risk_helpers": frozenset({"common"}),
         "status_helpers": frozenset({"common", "round_parse", "round_ledger"}),
@@ -1140,6 +1146,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
             env["HOME"] = str(fake_home)
             env["USERPROFILE"] = str(fake_home)
             env["RED_BLUE_AUDIT_ROOT"] = str(tmp / "exchange")
+            env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
             env.pop("RED_BLUE_AUDIT_MODE", None)
             env.pop("RED_BLUE_AUDIT_TIER", None)
             scripts_dir = str(ROOT / "scripts")
@@ -1187,6 +1194,8 @@ class TestAuditStateModularStructure(unittest.TestCase):
                 "_audit_state.diff_helpers",
                 "_audit_state.risk_helpers",
                 "_audit_state.status_helpers",
+                "_audit_state.dir_snapshot",
+                "_audit_state.baseline_helpers",
             }
             self.assertEqual(loaded & forbidden, set(), f"eagerly loaded heavy modules: {sorted(loaded & forbidden)}")
         finally:
@@ -1212,6 +1221,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
             env["HOME"] = str(fake_home)
             env["USERPROFILE"] = str(fake_home)
             env["RED_BLUE_AUDIT_ROOT"] = str(tmp / "exchange")
+            env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
             env.pop("PYTHONDONTWRITEBYTECODE", None)
             env.pop("RED_BLUE_AUDIT_MODE", None)
             env.pop("RED_BLUE_AUDIT_TIER", None)
@@ -1286,6 +1296,7 @@ class TestAuditStateModularStructure(unittest.TestCase):
             iso_env["HOME"] = str(fake_home)
             iso_env["USERPROFILE"] = str(fake_home)
             iso_env["RED_BLUE_AUDIT_ROOT"] = str(tmp / "exchange-root")
+            iso_env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
             iso_env.pop("RED_BLUE_AUDIT_MODE", None)
             iso_env.pop("RED_BLUE_AUDIT_TIER", None)
             iso_env.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -1343,7 +1354,10 @@ class TestAuditStateModularStructure(unittest.TestCase):
             if scripts_dir not in sys.path:
                 sys.path.insert(0, scripts_dir)
             import audit_state as st  # noqa: E402
-            env_clear = {k: v for k, v in os.environ.items() if k not in ("RED_BLUE_AUDIT_ROOT", "RED_BLUE_AUDIT_MODE", "RED_BLUE_AUDIT_TIER")}
+            env_clear = {
+                k: v for k, v in os.environ.items()
+                if k not in ("RED_BLUE_AUDIT_ROOT", "RED_BLUE_AUDIT_PREFS_PATH", "RED_BLUE_AUDIT_MODE", "RED_BLUE_AUDIT_TIER")
+            }
             with _mock.patch.dict(os.environ, env_clear, clear=True), \
                  _mock.patch.object(st, "USER_PREFS_PATH", fake_prefs):
                 root_path, root_src, _ = st.resolve_exchange_root(iso_proj)

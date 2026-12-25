@@ -61,6 +61,8 @@ def _isolated_env(home_dir: pathlib.Path, extra: dict[str, str] | None = None) -
         "HOME": str(home_dir),
         "USERPROFILE": str(home_dir),
         "RED_BLUE_AUDIT_ROOT": str(home_dir / "exchange-root"),
+        "RED_BLUE_AUDIT_PREFS_PATH": "",
+        "RED_BLUE_AUDIT_READONLY_CHECK": "",
         "RED_BLUE_AUDIT_RISK_RULES": str(home_dir / "missing-risk-rules.json"),
         "RED_BLUE_AUDIT_QUOTA_SNAPSHOT": str(home_dir / "missing-quota.json"),
         "RED_BLUE_AUDIT_EXTERNAL_MINEFIELDS": str(home_dir / "missing-minefields.json"),

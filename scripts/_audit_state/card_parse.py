@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import json, pathlib, re
+import json, os, pathlib, re
 from typing import Any, Optional
+
+from _audit_state.dir_snapshot import DirSnapshot, build_dir_snapshot
 
 CARD_SCHEMA_VERSION, DEFAULT_REPORT_BYTE_BUDGET, LARGE_REPO_REPORT_BYTE_BUDGET, R1_LINE_CLUSTER_DISTANCE = 1, 8192, 16384, 10
 
@@ -12,7 +14,7 @@ _CARD_OPEN_RE = re.compile(r"(?m)^[ \t]*```json:rba-card[ \t]*\r?(?:\n|$)")
 _ROUND_REPORT_RE = re.compile(r"^r([1-9]\d*)-agent-([ab])\.md$", re.IGNORECASE)
 _ID_RE = re.compile(r"^(?:([AB])-(00[1-9]|0[1-9]\d?|[1-9]\d{0,2})|([AB])(0[1-9]|[1-9]))$", re.IGNORECASE)
 _FILE_LINE_RE = re.compile(r"^(.*?)(?:\s*[:：]\s*[Ll]?(\d+)(?:\s*[-–~]\s*[Ll]?(\d+))?)?$")
-_EVIDENCE_LOC_RE = re.compile(r"[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}\s*[:：]\s*\d+|\bL\d+(?:\s*[-–]\s*L?\d+)?\b|第\s*\d+\s*行|[A-Za-z_][A-Za-z0-9_]*\(\)")
+_EVIDENCE_LOC_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z0-9]{1,8}\s*[:：]\s*\d+|\bL\d+(?:\s*[-–]\s*L?\d+)?\b|第\s*\d+\s*行|[A-Za-z_][A-Za-z0-9_]*\(\)")
 _E1_OBS_RE = re.compile(r"^[\*`]*\[E1-OBS\][\*`]*\s*[:：\-—｜|]?\s*(.*)$")
 _E1_SUBST_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
 _DISP_SPLIT_RE, _DISP_PAREN_RE, _DISP_TAIL_STRIP = re.compile(r"[/、／]"), re.compile(r"[（(\[【]"), " \t#>*+-•。．，,：:；;！!？?"
@@ -66,8 +68,11 @@ def _parse_file_line(raw: Any) -> tuple[str, Optional[int], Optional[int]]:
     s2 = s1 if s2 is None else s2
     return path_raw.strip("/"), *((s2, s1) if (s1 is not None and s2 is not None and s1 > s2) else (s1, s2))
 
+def _norm_path_cmp(path_str: str) -> str:
+    return os.path.normcase(path_str).replace("\\", "/")
+
 def _line_distance(a: tuple[str, Optional[int], Optional[int]], b: tuple[str, Optional[int], Optional[int]]) -> Optional[int]:
-    if not a[0] or a[0].lower() != b[0].lower():
+    if not a[0] or _norm_path_cmp(a[0]) != _norm_path_cmp(b[0]):
         return None
     if a[1] is None and b[1] is None:
         return 0
@@ -251,26 +256,25 @@ def reconcile_r1_cards(
     return base
 
 
-def inspect_report_size_budget(exchange_dir: pathlib.Path, *, large_repo: bool = False) -> tuple[dict[str, int], list[dict[str, Any]]]:
+def inspect_report_size_budget(
+    exchange_dir: pathlib.Path,
+    *,
+    large_repo: bool = False,
+    dir_snapshot: Optional[DirSnapshot] = None,
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
     """Measure exact raw byte size of round reports via stat().st_size (observation only)."""
     limit = LARGE_REPO_REPORT_BYTE_BUDGET if large_repo else DEFAULT_REPORT_BYTE_BUDGET
     report_bytes, warnings = {}, []
-    if not exchange_dir.is_dir():
+    snap = dir_snapshot if dir_snapshot is not None else build_dir_snapshot(exchange_dir)
+    if not snap.is_dir or snap.error is not None:
         return report_bytes, warnings
-    try:
-        entries = sorted(exchange_dir.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        return report_bytes, warnings
-    for p in entries:
-        if not _ROUND_REPORT_RE.fullmatch(p.name) or p.is_symlink() or not p.is_file():
+    for ent in snap.entries_by_lower_name():
+        if not _ROUND_REPORT_RE.fullmatch(ent.name) or ent.is_symlink or not ent.is_file or ent.size is None:
             continue
-        try:
-            size = int(p.stat().st_size)
-        except OSError:
-            continue
-        report_bytes[p.name] = size
+        size = int(ent.size)
+        report_bytes[ent.name] = size
         if size > limit:
-            warnings.append({"file": p.name, "bytes": size, "budget_bytes": limit, "over_bytes": size - limit, "severity": "warning", "message": f"{p.name} 体积 {size} B 超出软预算 {limit} B（仅观测，不阻断）"})
+            warnings.append({"file": ent.name, "bytes": size, "budget_bytes": limit, "over_bytes": size - limit, "severity": "warning", "message": f"{ent.name} 体积 {size} B 超出软预算 {limit} B（仅观测，不阻断）"})
     return report_bytes, warnings
 
 

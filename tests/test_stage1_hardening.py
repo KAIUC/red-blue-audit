@@ -62,9 +62,13 @@ def _rmtree_force(path: pathlib.Path) -> None:
 
 def _run_main(argv: list[str]) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
+    iso_env = dict(os.environ)
+    iso_env.pop("RED_BLUE_AUDIT_PREFS_PATH", None)
+    iso_env.pop("RED_BLUE_AUDIT_READONLY_CHECK", None)
     try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = st.main(argv)
+        with mock.patch.dict(os.environ, iso_env, clear=True):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = st.main(argv)
     except SystemExit as exc:
         code = exc.code
         rc = code if isinstance(code, int) else (0 if code is None else 2)

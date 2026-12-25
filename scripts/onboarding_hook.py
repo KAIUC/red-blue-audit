@@ -8,10 +8,13 @@ Zero external dependencies, <100ms runtime:
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import os
 import pathlib
-import sys
 from typing import Optional
 
 ENV_PREFS_PATH = "RED_BLUE_AUDIT_PREFS_PATH"
@@ -23,12 +26,16 @@ ONBOARDING_HINT = (
 def default_prefs_path() -> pathlib.Path:
     env_override = os.environ.get(ENV_PREFS_PATH, "").strip()
     if env_override:
-        return pathlib.Path(env_override)
+        return pathlib.Path(os.path.expanduser(env_override))
     return pathlib.Path.home() / ".gemini" / "red-blue-audit.user.json"
 
 
 def check_onboarding_message(prefs_path: Optional[pathlib.Path] = None) -> str:
-    target = prefs_path if prefs_path is not None else default_prefs_path()
+    target = (
+        pathlib.Path(os.path.expanduser(os.fspath(prefs_path)))
+        if prefs_path is not None
+        else default_prefs_path()
+    )
     try:
         if target.is_file():
             return ""
