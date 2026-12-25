@@ -40,7 +40,9 @@ TERMINAL_STATES = frozenset({
     "timed_out",
 })
 SUCCESS_STATES = frozenset({"complete", "completed"})
-SIGNAL_NAME_RE = re.compile(r"^(?:dsh|cdx)-([0-9a-f]+)(?:\.signal)?\.json$")
+SIGNAL_NAME_RE = re.compile(
+    r"^(?:dsh|cdx|och)-([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.signal)?\.json$"
+)
 
 
 def _expected_from_filename(name: str) -> Optional[set[str]]:
@@ -49,7 +51,7 @@ def _expected_from_filename(name: str) -> Optional[set[str]]:
         return None
     prefix = name[: m.start(1)]
     stem_id = prefix + m.group(1)
-    # Accept either the full prefixed job id (dsh-<hex>) or the bare hex token.
+    # Accept either the full prefixed job id (<bridge>-<id>) or the bare token.
     return {stem_id, m.group(1)}
 
 
@@ -70,7 +72,7 @@ def _read_signal_file(path: os.PathLike[str], job_hint: Optional[str]) -> Option
     if len(raw) > MAX_SIGNAL_BYTES:
         return None
     try:
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None
     try:

@@ -28,8 +28,17 @@
 ## 三、通道 A：半自动 MCP 审 + 主窗口改码
 
 - **选用 `codexBridge` 只读 B**：复用 `channel-mcp.md` 2.2 分层与 2.3 并行，落盘 `final-plan.md` 后转 [`templates-manual-handoff.md`](./templates-manual-handoff.md) 输出主窗口提示词（「只审不改」直接结案）。
-- **选用 OpenCode 只读 `plan` B（无头优先，`wait_seconds=0` 真并行）**：优先 `och_info(check_backend=True)`/`och_dispatch(directory, agent="plan", wait_seconds=0)` + `och_status(job_id, wait_seconds=75)`；无头不可用时降级 `oc_list_models(directory)`+`oc_list_agents()`+`oc_dispatch(directory, agent="plan", wait_seconds=0)`+`oc_status(session_id, wait_seconds=75)`，严禁退回 `build` 代理做审查。R1 与每次 `verify-v{V}` 省略 `session_id`，同阶段 R2+ 复用 `session_id`；审查期遇任何写文件或高危命令权限请求一律拒绝。
-- **选用 `dshHeadlessBridge` 只读 B（无头 DeepSeek Harness，`wait_seconds=0` 真并行）**：`dsh_info(check_backend=True)`/`dsh_dispatch(directory, permission_mode="read-only", reply_file=..., wait_seconds=0)` + `dsh_status(job_id, wait_seconds=75)`；严禁在审查期改用 `workspace-write`。R1 与每次 `verify-v{V}` 省略 `session_id`，同阶段 R2+ 复用 `session_id`。
+- **选用 OpenCode 只读 `plan` B（无头优先，`wait_seconds=0` 真并行）**：优先 `och_info(check_backend=True)`/`och_dispatch(directory, agent="plan", variant="<按 2.2 解析档，必填禁省略>", wait_seconds=0)` + `och_status(job_id, wait_seconds=75)`；无头不可用时降级 `oc_list_models(directory)`+`oc_list_agents()`+`oc_dispatch(directory, agent="plan", variant="<按 2.2 解析档，遇 max 静态折返 xhigh>", wait_seconds=0)`+`oc_status(session_id, wait_seconds=75)`，严禁退回 `build` 代理做审查。R1 与每次 `verify-v{V}` 省略 `session_id`，同阶段 R2+ 复用 `session_id`；审查期遇任何写文件或高危命令权限请求一律拒绝。
+- **选用 `dshHeadlessBridge` 只读 B（无头 DeepSeek Harness，`wait_seconds=0` 真并行）**：`dsh_info(check_backend=True)`/`dsh_dispatch(directory, permission_mode="read-only", reasoning_effort="<按 2.2 解析档，必填禁省略；传入 medium 实际映射 high>", reply_file=..., wait_seconds=0)` + `dsh_status(job_id, wait_seconds=75)`；严禁在审查期改用 `workspace-write`。R1 与每次 `verify-v{V}` 省略 `session_id`，同阶段 R2+ 复用 `session_id`。
+
+### 3.1 四桥能力对照表（推理档 / 只读沙盒 / 信号文件 / 字段能力）
+
+| 桥接通道 | 探活与派单/收卷工具 | 推理档传参与 `max` 支持 | 只读沙盒 / 写码模式 | 信号文件与 `wait_signals.py` 兼容 | 关键字段与回执能力 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`codexBridge`** | `codex_info(check_backend=True)`（首派只读 B 免单独 2 秒探活）；`codex_dispatch` / `codex_status(job_id)` | 必传 `reasoning_effort`（`low`/`medium`/`high`/`xhigh`/`max`，禁省防回退 `ultra`）；原生放行 `max` | 只读：`sandbox="read-only"`；写码：`sandbox="workspace-write"` | `cdx-<job_id>.signal.json`（支持大小写字母与连字符 `job_id` 及 UTF-8 BOM），原生支持 `wait_signals.py` 秒级唤醒 | `job_id`、`session_id`、`reply_file` 完成态原子落盘、`signal_file`、`backend_probe` |
+| **`dshHeadlessBridge`** | `dsh_info(check_backend=True)`（2 秒纯只读探活）；`dsh_dispatch` / `dsh_status(job_id)` | 必传 `reasoning_effort`（`low`/`medium`/`high`/`xhigh`/`max`，禁省防回退 `ultra`）；原生放行 `max`；外部传入 `medium` 实际映射 `high`（须明示双档） | 只读：`permission_mode="read-only"`；写码：`permission_mode="workspace-write"` | `dsh-<job_id>.signal.json`（支持大小写字母与连字符 `job_id` 及 UTF-8 BOM），原生支持 `wait_signals.py` 秒级唤醒 | `job_id`、`session_id`、`reply_file` 完成态原子落盘、`signal_file`、`backend_probe`、`event_count` / `tool_call_count` |
+| **`opencodeHeadlessBridge`** | `och_info(check_backend=True)`（2 秒纯只读探活）；`och_dispatch` / `och_status(job_id)` | 必传 `variant`（`low`/`medium`/`high`/`xhigh`/`max`，禁省防回退 `ultra`）；原生放行 `max` | 只读：`agent="plan"`（必传 `directory`）；写码：`agent="build"` | `och-<job_id>.signal.json`（支持大小写字母与连字符 `job_id` 及 UTF-8 BOM），原生支持 `wait_signals.py` 秒级唤醒 | `job_id`、`session_id`、`signal_file`、`backend_probe`、`token_usage`、`raw_tool_text_warning`（未提供 `reply_file` 时由 A 独占落盘） |
+| **`opencodeBridge`**（桌面版） | `oc_list_models(directory)` + `oc_list_agents()`；`oc_dispatch` / `oc_status(session_id)` / `oc_permissions` / `oc_approve` | `variant`（未确认支持 `max`，派单前第 1 层静态折返 `xhigh`） | 只读：`agent="plan"`（写盘/高危权限一律 `reject`）；写码：`agent="build"`（仅项目内合法编辑 `once` 放行） | 无标准信号文件，走本文件第四节低频 `wait_seconds=75` + `120–180s` 定时器穿插兜底 | 以 `session_id` 跟踪，含 `pendingPermissions` 权限审批流；不支持自动回调与直写 `reply_file` |
 
 ---
 

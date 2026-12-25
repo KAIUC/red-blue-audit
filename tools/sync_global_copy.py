@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -28,6 +29,12 @@ EXCLUDED_TOP_DIRS = frozenset({".git", "__pycache__", "tools"})
 EXCLUDED_ROOT_FILES = frozenset({".gitignore", "LICENSE", "README.md"})
 EXCLUDED_TEST_REL = "tests/test_sync_global_copy.py"
 DIFF_PROTECTED_RELS = ("SKILL.md", "references/channel-mcp.md")
+EXPECTED_DIFF_KEYS = (
+    "skill_redline_10",
+    "channel_trigger_suffix",
+    "channel_sec23_item4",
+    "channel_sec6_tail",
+)
 
 REDLINE_SECTION_RE = re.compile(r"^## 二、操作红线[^\n]*$", re.MULTILINE)
 HR_LINE_RE = re.compile(r"^---\s*$", re.MULTILINE)
@@ -53,7 +60,14 @@ SEC6_HEADING_RE = re.compile(r"^## 六、内容安全标记拒答[^\n]*$", re.MU
 ANY_H2_AFTER_RE = re.compile(r"^## ", re.MULTILINE)
 
 UNITTEST_RAN_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+")
-UNITTEST_SKIPPED_RE = re.compile(r"\bskipped=\d+\b")
+UNITTEST_SKIPPED_RE = re.compile(r"\bskipped=(\d+)\b")
+UNITTEST_VERBOSE_SKIP_RE = re.compile(
+    r"^(\S+)\s+\(([^)]+)\)(?:\n[^\n]*)?\s+\.\.\.\s+skipped\s+(?P<q>['\"])(?P<reason>.*)(?P=q)\s*$",
+    re.MULTILINE,
+)
+ALLOWED_SYMLINK_SKIP_CASE_RE = re.compile(
+    r"^(?:tests\.)?test_sanitize_gate\.TestSymlinkEscape(?:\.test_external_symlink_skipped_and_unread)?$"
+)
 SANITIZE_SUMMARY_RE = re.compile(
     r"Files=(\d+),\s*Skipped=(\d+),\s*Findings=(\d+),\s*IO-Errors=(\d+)"
 )
@@ -90,12 +104,90 @@ def _read_strict_utf8_lf(path: pathlib.Path, label: str) -> str:
         raise SyncError(f"Invalid UTF-8 in {label}: {exc}") from exc
 
 
-def _atomic_write_utf8_lf(path: pathlib.Path, content: str, label: str) -> None:
-    if "\r" in content:
-        raise SyncError(f"Refusing to write CR/CRLF into {label}")
-    data = content.encode("utf-8")
-    if data.startswith(b"\xef\xbb\xbf") or b"\r" in data:
-        raise SyncError(f"Encoding verification failed before write for {label}")
+def _is_symlink_or_reparse_point(path: pathlib.Path) -> bool:
+    """Detect POSIX symlinks and Windows symlinks / NTFS junctions (reparse points)."""
+    try:
+        if os.path.islink(str(path)):
+            return True
+    except OSError:
+        pass
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SyncError(f"Failed to lstat target path {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if file_attrs and (file_attrs & reparse_flag):
+        return True
+    return False
+
+
+def _ensure_safe_target_path(
+    target_root: pathlib.Path,
+    rel_posix: str,
+    *,
+    expect_dir: bool = False,
+) -> pathlib.Path:
+    """Validate every ancestor inside target_root and the leaf against symlinks, junctions, and escapes."""
+    if not rel_posix or rel_posix.startswith("/") or "\\" in rel_posix or ":" in rel_posix:
+        raise SyncError(f"Refusing sync: invalid target relative path: {rel_posix!r}")
+    parts = pathlib.PurePosixPath(rel_posix).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise SyncError(f"Refusing sync: path traversal in target relative path: {rel_posix!r}")
+
+    cur = target_root
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if _is_symlink_or_reparse_point(cur):
+            raise SyncError(
+                f"Refusing sync: symlink or reparse point detected inside target: {rel_posix}"
+            )
+        try:
+            st = os.lstat(str(cur))
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise SyncError(f"Failed to stat target path {rel_posix}: {exc}") from exc
+
+        if st is not None:
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if idx < last_idx:
+                if not is_dir:
+                    raise SyncError(f"Refusing sync: non-directory ancestor in target: {rel_posix}")
+            else:
+                if expect_dir and not is_dir:
+                    raise SyncError(
+                        f"Refusing sync: expected directory but found non-directory in target: {rel_posix}"
+                    )
+                if not expect_dir and is_dir:
+                    raise SyncError(
+                        f"Refusing sync: expected file but found directory in target: {rel_posix}"
+                    )
+
+    try:
+        resolved = cur.resolve(strict=False)
+    except OSError as exc:
+        raise SyncError(f"Failed to resolve target path {rel_posix}: {exc}") from exc
+    if resolved == target_root or not resolved.is_relative_to(target_root):
+        raise SyncError(f"Refusing sync: resolved path escapes target root: {rel_posix}")
+    return cur
+
+
+def _atomic_write_bytes(
+    path: pathlib.Path,
+    data: bytes,
+    label: str,
+    *,
+    target_root: Optional[pathlib.Path] = None,
+    rel_posix: Optional[str] = None,
+) -> None:
+    if target_root is not None and rel_posix is not None:
+        _ensure_safe_target_path(target_root, rel_posix, expect_dir=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Optional[str] = None
     try:
@@ -119,6 +211,147 @@ def _atomic_write_utf8_lf(path: pathlib.Path, content: str, label: str) -> None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _atomic_write_utf8_lf(
+    path: pathlib.Path,
+    content: str,
+    label: str,
+    *,
+    target_root: Optional[pathlib.Path] = None,
+    rel_posix: Optional[str] = None,
+) -> None:
+    if "\r" in content:
+        raise SyncError(f"Refusing to write CR/CRLF into {label}")
+    data = content.encode("utf-8")
+    if data.startswith(b"\xef\xbb\xbf") or b"\r" in data:
+        raise SyncError(f"Encoding verification failed before write for {label}")
+    _atomic_write_bytes(
+        path,
+        data,
+        label,
+        target_root=target_root,
+        rel_posix=rel_posix,
+    )
+
+
+class _SyncTransaction:
+    """All-or-nothing batch transaction over target writes, orphan deletes, and --verify."""
+
+    def __init__(self, target_root: pathlib.Path) -> None:
+        self.target_root = target_root
+        self._created_dirs: list[pathlib.Path] = []
+        self._write_backups: dict[str, tuple[pathlib.Path, Optional[bytes]]] = {}
+        self._deleted_orphans: list[tuple[pathlib.Path, str, bytes]] = []
+        self.rolled_back = False
+        self.rollback_errors: list[str] = []
+
+    def _ensure_parent_dirs(self, dst_path: pathlib.Path) -> None:
+        rel_parent = dst_path.parent.relative_to(self.target_root)
+        cur = self.target_root
+        for part in rel_parent.parts:
+            cur = cur / part
+            if _is_symlink_or_reparse_point(cur):
+                rel_dir = cur.relative_to(self.target_root).as_posix()
+                raise SyncError(
+                    f"Refusing sync: symlink or reparse point detected inside target: {rel_dir}"
+                )
+            if not cur.exists():
+                cur.mkdir()
+                self._created_dirs.append(cur)
+            elif not cur.is_dir():
+                rel_dir = cur.relative_to(self.target_root).as_posix()
+                raise SyncError(f"Refusing sync: non-directory ancestor in target: {rel_dir}")
+
+    def write_utf8_lf(self, rel_posix: str, content: str) -> None:
+        dst_path = _ensure_safe_target_path(self.target_root, rel_posix, expect_dir=False)
+        if rel_posix not in self._write_backups:
+            orig: Optional[bytes] = None
+            if dst_path.exists():
+                if not dst_path.is_file():
+                    raise SyncError(f"Refusing sync: non-file target: {rel_posix}")
+                try:
+                    orig = dst_path.read_bytes()
+                except OSError as exc:
+                    raise SyncError(f"Failed to backup target file {rel_posix}: {exc}") from exc
+            self._write_backups[rel_posix] = (dst_path, orig)
+        self._ensure_parent_dirs(dst_path)
+        _atomic_write_utf8_lf(
+            dst_path,
+            content,
+            f"target {rel_posix}",
+            target_root=self.target_root,
+            rel_posix=rel_posix,
+        )
+
+    def delete_orphan(self, rel_posix: str) -> None:
+        orphan_path = _ensure_safe_target_path(self.target_root, rel_posix, expect_dir=False)
+        try:
+            orig = orphan_path.read_bytes()
+        except OSError as exc:
+            raise SyncError(f"Failed to backup orphan before delete {rel_posix}: {exc}") from exc
+        try:
+            orphan_path.unlink()
+        except OSError as exc:
+            raise SyncError(f"Failed to delete orphan {rel_posix}: {exc}") from exc
+        self._deleted_orphans.append((orphan_path, rel_posix, orig))
+
+    def rollback(self) -> list[str]:
+        if self.rolled_back:
+            return list(self.rollback_errors)
+        self.rolled_back = True
+        errors: list[str] = []
+
+        for orphan_path, rel_posix, orig_bytes in reversed(self._deleted_orphans):
+            try:
+                _ensure_safe_target_path(self.target_root, rel_posix, expect_dir=False)
+                orphan_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(orphan_path, orig_bytes, f"rollback orphan {rel_posix}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"restore orphan {rel_posix}: {exc}")
+
+        for rel_posix, (dst_path, orig_bytes) in reversed(list(self._write_backups.items())):
+            try:
+                _ensure_safe_target_path(self.target_root, rel_posix, expect_dir=False)
+                if orig_bytes is None:
+                    if dst_path.exists():
+                        dst_path.unlink()
+                else:
+                    if not dst_path.is_file() or dst_path.read_bytes() != orig_bytes:
+                        dst_path.parent.mkdir(parents=True, exist_ok=True)
+                        _atomic_write_bytes(dst_path, orig_bytes, f"rollback file {rel_posix}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"rollback write {rel_posix}: {exc}")
+
+        for d in reversed(self._created_dirs):
+            try:
+                if d.is_dir() and not _is_symlink_or_reparse_point(d):
+                    d.rmdir()
+            except OSError:
+                pass
+
+        self.rollback_errors = errors
+        return list(errors)
+
+
+def _verify_diff_fingerprints(
+    expected: dict[str, str],
+    actual: dict[str, str],
+    stage: str,
+) -> list[str]:
+    errors: list[str] = []
+    for key in EXPECTED_DIFF_KEYS:
+        exp = expected.get(key)
+        act = actual.get(key)
+        if exp is None:
+            errors.append(f"[{stage}] Missing pre-write SHA-256 fingerprint for diff '{key}'")
+        elif act is None:
+            errors.append(f"[{stage}] Missing post-write SHA-256 fingerprint for diff '{key}'")
+        elif act != exp:
+            errors.append(
+                f"[{stage}] Local diff '{key}' SHA-256 changed: expected {exp[:12]}, got {act[:12]}"
+            )
+    return errors
 
 
 def _find_unique(pattern: re.Pattern[str], text: str, desc: str) -> re.Match[str]:
@@ -360,7 +593,8 @@ def _validate_roots(source: pathlib.Path, target: pathlib.Path) -> tuple[pathlib
         )
 
     for req_file in DIFF_PROTECTED_RELS:
-        if not (dst_res / req_file).is_file():
+        safe_path = _ensure_safe_target_path(dst_res, req_file, expect_dir=False)
+        if not safe_path.is_file():
             raise SyncError(
                 f"Target missing protected baseline file required for diff preservation: {req_file}"
             )
@@ -417,32 +651,81 @@ def _collect_shared_files(source: pathlib.Path) -> list[pathlib.Path]:
 
 
 def _collect_restricted_orphans(source: pathlib.Path, target: pathlib.Path) -> list[pathlib.Path]:
-    target_sub = target / "scripts" / "_audit_state"
-    if not target_sub.is_dir():
+    scripts_dir = target / "scripts"
+    try:
+        os.lstat(str(scripts_dir))
+    except FileNotFoundError:
         return []
+    _ensure_safe_target_path(target, "scripts", expect_dir=True)
+
+    target_sub = target / "scripts" / "_audit_state"
+    try:
+        os.lstat(str(target_sub))
+    except FileNotFoundError:
+        return []
+    _ensure_safe_target_path(target, "scripts/_audit_state", expect_dir=True)
+
     orphans: list[pathlib.Path] = []
-    for p in sorted(target_sub.rglob("*.py")):
-        if p.is_symlink() or not p.is_file():
-            continue
-        rel = p.relative_to(target).as_posix()
-        if _is_excluded_rel(rel):
-            continue
-        if not (source / rel).is_file():
-            orphans.append(p)
-    return orphans
+    for dirpath, dirnames, filenames in os.walk(str(target_sub), topdown=True, followlinks=False):
+        cur = pathlib.Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            child_dir = cur / dname
+            rel_dir = child_dir.relative_to(target).as_posix()
+            if _is_excluded_rel(rel_dir):
+                continue
+            _ensure_safe_target_path(target, rel_dir, expect_dir=True)
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            fpath = cur / fname
+            rel_file = fpath.relative_to(target).as_posix()
+            if _is_excluded_rel(rel_file):
+                continue
+            _ensure_safe_target_path(target, rel_file, expect_dir=False)
+            if not (source / rel_file).is_file():
+                orphans.append(fpath)
+    return sorted(orphans)
 
 
-def _run_sync(source: pathlib.Path, target: pathlib.Path, *, apply_changes: bool) -> dict[str, Any]:
+def _extract_target_diffs(target: pathlib.Path) -> tuple[str, str, list[DiffRecord]]:
+    dst_skill_path = _ensure_safe_target_path(target, "SKILL.md", expect_dir=False)
+    dst_ch_path = _ensure_safe_target_path(target, "references/channel-mcp.md", expect_dir=False)
+    dst_skill = _read_strict_utf8_lf(dst_skill_path, "target SKILL.md")
+    dst_ch = _read_strict_utf8_lf(dst_ch_path, "target references/channel-mcp.md")
+    stripped_skill, diff1 = extract_and_strip_skill_md(dst_skill, "target SKILL.md")
+    stripped_ch, ch_diffs = extract_and_strip_channel_mcp(dst_ch, "target references/channel-mcp.md")
+    return stripped_skill, stripped_ch, [diff1, *ch_diffs]
+
+
+def _run_sync(
+    source: pathlib.Path,
+    target: pathlib.Path,
+    *,
+    apply_changes: bool,
+    transaction: Optional[_SyncTransaction] = None,
+) -> dict[str, Any]:
     created: list[str] = []
     updated: list[str] = []
     skipped_unchanged: list[str] = []
     deleted_orphans: list[str] = []
     write_plan: list[tuple[pathlib.Path, str, str]] = []
 
-    # 1. Diff-protected docs (extract, compare stripped body, render only if changed)
+    # 1. Diff-protected docs (safe-path check, extract pre-write SHA-256 fingerprints, render if changed)
     src_skill = _read_strict_utf8_lf(source / "SKILL.md", "source SKILL.md")
-    dst_skill = _read_strict_utf8_lf(target / "SKILL.md", "target SKILL.md")
-    stripped_skill, diff1 = extract_and_strip_skill_md(dst_skill, "target SKILL.md")
+    src_ch = _read_strict_utf8_lf(
+        source / "references" / "channel-mcp.md", "source references/channel-mcp.md"
+    )
+    stripped_skill, stripped_ch, all_diffs = _extract_target_diffs(target)
+    diff1 = all_diffs[0]
+    ch_diffs = all_diffs[1:]
+    pre_diff_hashes = {d.key: d.sha256 for d in all_diffs}
+    if tuple(d.key for d in all_diffs) != EXPECTED_DIFF_KEYS:
+        raise SyncError(f"Unexpected local diff key set: {[d.key for d in all_diffs]}")
+
     if stripped_skill == src_skill:
         skipped_unchanged.append("SKILL.md")
     else:
@@ -450,29 +733,20 @@ def _run_sync(source: pathlib.Path, target: pathlib.Path, *, apply_changes: bool
         write_plan.append((target / "SKILL.md", rendered_skill, "SKILL.md"))
         updated.append("SKILL.md")
 
-    src_ch = _read_strict_utf8_lf(
-        source / "references" / "channel-mcp.md", "source references/channel-mcp.md"
-    )
-    dst_ch = _read_strict_utf8_lf(
-        target / "references" / "channel-mcp.md", "target references/channel-mcp.md"
-    )
-    stripped_ch, ch_diffs = extract_and_strip_channel_mcp(
-        dst_ch, "target references/channel-mcp.md"
-    )
     if stripped_ch == src_ch:
         skipped_unchanged.append("references/channel-mcp.md")
     else:
         rendered_ch = apply_channel_mcp_diffs(src_ch, ch_diffs)
-        write_plan.append((target / "references" / "channel-mcp.md", rendered_ch, "references/channel-mcp.md"))
+        write_plan.append(
+            (target / "references" / "channel-mcp.md", rendered_ch, "references/channel-mcp.md")
+        )
         updated.append("references/channel-mcp.md")
 
-    all_diffs = [diff1, *ch_diffs]
-
-    # 2. Whitelisted shared files
+    # 2. Whitelisted shared files (validate every target path & ancestor against symlinks/junctions)
     for src_path in _collect_shared_files(source):
         rel = src_path.relative_to(source).as_posix()
         src_text = _read_strict_utf8_lf(src_path, f"source {rel}")
-        dst_path = target / rel
+        dst_path = _ensure_safe_target_path(target, rel, expect_dir=False)
         if dst_path.is_file():
             dst_raw = dst_path.read_bytes()
             if dst_raw == src_text.encode("utf-8"):
@@ -484,21 +758,36 @@ def _run_sync(source: pathlib.Path, target: pathlib.Path, *, apply_changes: bool
             write_plan.append((dst_path, src_text, rel))
             created.append(rel)
 
-    # 3. Restricted orphan cleanup (only scripts/_audit_state/**/*.py)
+    # 3. Restricted orphan cleanup (only scripts/_audit_state/**/*.py, with symlink/junction rejection)
     orphan_paths = _collect_restricted_orphans(source, target)
     for op in orphan_paths:
         deleted_orphans.append(op.relative_to(target).as_posix())
 
     if apply_changes:
-        for dst_path, content, rel in write_plan:
-            _atomic_write_utf8_lf(dst_path, content, f"target {rel}")
-        for op in orphan_paths:
-            try:
-                op.unlink()
-            except OSError as exc:
-                raise SyncError(
-                    f"Failed to delete orphan {op.relative_to(target).as_posix()}: {exc}"
-                ) from exc
+        owned_txn = transaction is None
+        txn = transaction if transaction is not None else _SyncTransaction(target)
+        try:
+            for _dst_path, content, rel in write_plan:
+                txn.write_utf8_lf(rel, content)
+            for rel_orphan in deleted_orphans:
+                txn.delete_orphan(rel_orphan)
+
+            # Post-write hard verification of the 4 local-only diff SHA-256 fingerprints
+            post_skill_stripped, post_ch_stripped, post_diffs = _extract_target_diffs(target)
+            post_diff_hashes = {d.key: d.sha256 for d in post_diffs}
+            fp_errors = _verify_diff_fingerprints(pre_diff_hashes, post_diff_hashes, "post-apply")
+            if post_skill_stripped != src_skill:
+                fp_errors.append("[post-apply] SKILL.md stripped body drifted from source")
+            if post_ch_stripped != src_ch:
+                fp_errors.append(
+                    "[post-apply] references/channel-mcp.md stripped body drifted from source"
+                )
+            if fp_errors:
+                raise SyncError("; ".join(fp_errors))
+        except Exception:
+            if owned_txn:
+                txn.rollback()
+            raise
 
     return {
         "mode": "apply" if apply_changes else "dry-run",
@@ -513,11 +802,35 @@ def _run_sync(source: pathlib.Path, target: pathlib.Path, *, apply_changes: bool
     }
 
 
-def _run_unittest(repo: pathlib.Path, *, require_zero_skipped: bool) -> dict[str, Any]:
+def _is_allowed_symlink_permission_skip(method_name: str, qualname: str, reason: str) -> bool:
+    return (
+        method_name == "test_external_symlink_skipped_and_unread"
+        and bool(ALLOWED_SYMLINK_SKIP_CASE_RE.match(qualname.strip()))
+        and "symlink not permitted on this platform" in reason.lower()
+    )
+
+
+def _run_unittest(
+    repo: pathlib.Path,
+    *,
+    require_zero_skipped: bool,
+    allow_symlink_permission_skip: bool = False,
+) -> dict[str, Any]:
     tests_dir = repo / "tests"
     if not tests_dir.is_dir():
         return {"ok": False, "error": "missing tests/ directory"}
-    cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+    cmd = [
+        sys.executable,
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-v",
+        "-s",
+        "tests",
+        "-p",
+        "test_*.py",
+    ]
     try:
         proc = subprocess.run(
             cmd,
@@ -534,18 +847,44 @@ def _run_unittest(repo: pathlib.Path, *, require_zero_skipped: bool) -> dict[str
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     ran_m = UNITTEST_RAN_RE.search(combined)
     ran_count = int(ran_m.group(1)) if ran_m else 0
-    has_skipped = bool(UNITTEST_SKIPPED_RE.search(combined))
+    skip_m = UNITTEST_SKIPPED_RE.search(combined)
+    skipped_count = int(skip_m.group(1)) if skip_m else 0
+    has_skipped = skipped_count > 0
+
+    allowed_symlink_skips = 0
+    disallowed_skips: list[str] = []
+    for m in UNITTEST_VERBOSE_SKIP_RE.finditer(combined):
+        method_name, qualname, reason = m.group(1), m.group(2), m.group("reason")
+        if _is_allowed_symlink_permission_skip(method_name, qualname, reason):
+            allowed_symlink_skips += 1
+        else:
+            disallowed_skips.append(f"{qualname}: {reason}")
+    unaccounted_skips = max(0, skipped_count - (allowed_symlink_skips + len(disallowed_skips)))
+    disallowed_skip_count = len(disallowed_skips) + unaccounted_skips
+
+    if not require_zero_skipped:
+        skip_ok = True
+    elif allow_symlink_permission_skip:
+        skip_ok = (disallowed_skip_count == 0) and (
+            (not has_skipped) or (allowed_symlink_skips == skipped_count)
+        )
+    else:
+        skip_ok = not has_skipped
+
     ok = (
         proc.returncode == 0
         and ran_count > 0
         and "FAILED" not in combined
-        and (not require_zero_skipped or not has_skipped)
+        and skip_ok
     )
     res: dict[str, Any] = {
         "ok": ok,
         "returncode": proc.returncode,
         "ran": ran_count,
         "has_skipped": has_skipped,
+        "skipped_count": skipped_count,
+        "allowed_symlink_skips": allowed_symlink_skips,
+        "disallowed_skip_count": disallowed_skip_count,
     }
     if not ok:
         tail = "\n".join(combined.strip().splitlines()[-12:])
@@ -636,15 +975,23 @@ def _check_encoding_and_zero_cache(repo: pathlib.Path, label: str) -> dict[str, 
     }
 
 
-def _check_parity_and_diffs(source: pathlib.Path, target: pathlib.Path) -> dict[str, Any]:
+def _check_parity_and_diffs(
+    source: pathlib.Path,
+    target: pathlib.Path,
+    *,
+    expected_diff_hashes: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
     errors: list[str] = []
     diff_records: list[dict[str, str]] = []
+    actual_diff_hashes: dict[str, str] = {}
 
     try:
         src_skill = _read_strict_utf8_lf(source / "SKILL.md", "source SKILL.md")
-        dst_skill = _read_strict_utf8_lf(target / "SKILL.md", "target SKILL.md")
+        dst_skill_path = _ensure_safe_target_path(target, "SKILL.md", expect_dir=False)
+        dst_skill = _read_strict_utf8_lf(dst_skill_path, "target SKILL.md")
         stripped_skill, diff1 = extract_and_strip_skill_md(dst_skill, "target SKILL.md")
         diff_records.append({"key": diff1.key, "file": diff1.file, "sha256": diff1.sha256})
+        actual_diff_hashes[diff1.key] = diff1.sha256
         if stripped_skill != src_skill:
             errors.append("SKILL.md stripped body does not match source")
     except SyncError as exc:
@@ -654,23 +1001,32 @@ def _check_parity_and_diffs(source: pathlib.Path, target: pathlib.Path) -> dict[
         src_ch = _read_strict_utf8_lf(
             source / "references" / "channel-mcp.md", "source references/channel-mcp.md"
         )
-        dst_ch = _read_strict_utf8_lf(
-            target / "references" / "channel-mcp.md", "target references/channel-mcp.md"
-        )
+        dst_ch_path = _ensure_safe_target_path(target, "references/channel-mcp.md", expect_dir=False)
+        dst_ch = _read_strict_utf8_lf(dst_ch_path, "target references/channel-mcp.md")
         stripped_ch, ch_diffs = extract_and_strip_channel_mcp(
             dst_ch, "target references/channel-mcp.md"
         )
         for d in ch_diffs:
             diff_records.append({"key": d.key, "file": d.file, "sha256": d.sha256})
+            actual_diff_hashes[d.key] = d.sha256
         if stripped_ch != src_ch:
             errors.append("references/channel-mcp.md stripped body does not match source")
     except SyncError as exc:
         errors.append(str(exc))
 
+    if expected_diff_hashes is not None:
+        errors.extend(
+            _verify_diff_fingerprints(expected_diff_hashes, actual_diff_hashes, "verify")
+        )
+
     checked_shared = 0
     for src_path in _collect_shared_files(source):
         rel = src_path.relative_to(source).as_posix()
-        dst_path = target / rel
+        try:
+            dst_path = _ensure_safe_target_path(target, rel, expect_dir=False)
+        except SyncError as exc:
+            errors.append(str(exc))
+            continue
         if not dst_path.is_file():
             errors.append(f"Target missing shared file: {rel}")
             continue
@@ -679,9 +1035,15 @@ def _check_parity_and_diffs(source: pathlib.Path, target: pathlib.Path) -> dict[
             continue
         checked_shared += 1
 
-    orphans = [op.relative_to(target).as_posix() for op in _collect_restricted_orphans(source, target)]
-    if orphans:
-        errors.append(f"Target has leftover scripts/_audit_state orphans: {orphans}")
+    try:
+        orphans = [
+            op.relative_to(target).as_posix()
+            for op in _collect_restricted_orphans(source, target)
+        ]
+        if orphans:
+            errors.append(f"Target has leftover scripts/_audit_state orphans: {orphans}")
+    except SyncError as exc:
+        errors.append(str(exc))
 
     if (target / "tools").exists():
         errors.append("Target must not contain tools/")
@@ -696,21 +1058,41 @@ def _check_parity_and_diffs(source: pathlib.Path, target: pathlib.Path) -> dict[
     }
 
 
-def _run_verify(source: pathlib.Path, target: pathlib.Path) -> dict[str, Any]:
-    src_ut = _run_unittest(source, require_zero_skipped=False)
-    dst_ut = _run_unittest(target, require_zero_skipped=True)
+def _run_verify(
+    source: pathlib.Path,
+    target: pathlib.Path,
+    *,
+    expected_diff_hashes: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
+    src_ut = _run_unittest(
+        source, require_zero_skipped=True, allow_symlink_permission_skip=True
+    )
+    dst_ut = _run_unittest(
+        target, require_zero_skipped=True, allow_symlink_permission_skip=True
+    )
+    both_have_sg_test = (
+        (source / "tests" / "test_sanitize_gate.py").is_file()
+        and (target / "tests" / "test_sanitize_gate.py").is_file()
+    )
+    skip_policy_consistent = (
+        (not both_have_sg_test)
+        or (src_ut.get("allowed_symlink_skips", 0) == dst_ut.get("allowed_symlink_skips", 0))
+    )
     src_sg = _run_sanitize_gate(source, is_source=True)
     dst_sg = _run_sanitize_gate(target, is_source=False)
     src_enc = _check_encoding_and_zero_cache(source, "source")
     dst_enc = _check_encoding_and_zero_cache(target, "target")
-    parity = _check_parity_and_diffs(source, target)
+    parity = _check_parity_and_diffs(
+        source, target, expected_diff_hashes=expected_diff_hashes
+    )
 
-    all_ok = all(
+    all_ok = skip_policy_consistent and all(
         item["ok"]
         for item in (src_ut, dst_ut, src_sg, dst_sg, src_enc, dst_enc, parity)
     )
     return {
         "ok": all_ok,
+        "skip_policy_consistent": skip_policy_consistent,
         "source_unittest": src_ut,
         "target_unittest": dst_ut,
         "source_sanitize": src_sg,
@@ -780,21 +1162,43 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     verify_only = args.verify and not args.apply and not args.dry_run
     result: dict[str, Any] = {"status": "ok"}
+    txn: Optional[_SyncTransaction] = _SyncTransaction(dst_res) if args.apply else None
+    pre_diff_hashes: Optional[dict[str, str]] = None
 
     try:
         if not verify_only:
-            sync_report = _run_sync(src_res, dst_res, apply_changes=bool(args.apply))
+            sync_report = _run_sync(
+                src_res,
+                dst_res,
+                apply_changes=bool(args.apply),
+                transaction=txn,
+            )
             result["sync"] = sync_report
+            pre_diff_hashes = {d["key"]: d["sha256"] for d in sync_report["diffs"]}
         if args.verify:
-            verify_report = _run_verify(src_res, dst_res)
+            verify_report = _run_verify(
+                src_res,
+                dst_res,
+                expected_diff_hashes=pre_diff_hashes,
+            )
             result["verify"] = verify_report
             if not verify_report["ok"]:
                 result["status"] = "fail"
+                if txn is not None:
+                    rb_errors = txn.rollback()
+                    result["rolled_back"] = True
+                    if rb_errors:
+                        result["rollback_errors"] = rb_errors
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 1
-    except SyncError as exc:
+    except Exception as exc:  # noqa: BLE001
         result["status"] = "error"
         result["error"] = str(exc)
+        if txn is not None:
+            rb_errors = txn.rollback()
+            result["rolled_back"] = True
+            if rb_errors:
+                result["rollback_errors"] = rb_errors
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1
 
