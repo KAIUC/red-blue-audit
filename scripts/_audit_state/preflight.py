@@ -12,10 +12,15 @@ import subprocess
 import sys
 from typing import Any, Optional
 
-from _audit_state.common import _load_sanitize_gate_module, _normalize_path_key
+from _audit_state.common import _is_within_root, _load_sanitize_gate_module, _normalize_path_key
 from _audit_state.baseline import (
     _parse_porcelain_display_lines, _read_local_git_head, baseline_incomplete_reasons,
     compute_baseline, compute_changed_files, diff_baselines, load_saved_baseline,
+)
+from _audit_state.diff_helpers import (
+    parse_merged_numstat_unified as _parse_merged_numstat_unified,
+    parse_numstat_z as _parse_numstat_z,
+    partition_subdir_changed_files, resolve_verify_plan_review_tier, truncate_diff_by_hunk,
 )
 
 
@@ -45,8 +50,10 @@ def _read_file_once_cached(
     """Single-pass bounded read keyed by (path, mtime_ns, size) for one preflight call."""
     try:
         lst = os.lstat(path)
-    except OSError as exc:
+    except FileNotFoundError as exc:
         return {"status": "missing", "error": exc.__class__.__name__}
+    except OSError as exc:
+        return {"status": "io_error", "error": exc.__class__.__name__}
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
         return {"status": "non_regular"}
     key = (str(path), int(lst.st_mtime_ns), int(lst.st_size))
@@ -116,64 +123,6 @@ def _compute_exempt_prunable_ancestors(
             for idx in range(1, len(parts) + 1):
                 exempt.add("/".join(parts[:idx]))
     return exempt
-
-
-def _parse_numstat_z(raw: str) -> tuple[int, int, bool]:
-    """Parse ``git diff --numstat -z`` output (renames/deletes/binary compatible)."""
-    added = 0
-    deleted = 0
-    complete = True
-    parts = raw.split("\0")
-    if parts and parts[-1] == "":
-        parts.pop()
-    i = 0
-    while i < len(parts):
-        rec = parts[i]
-        fields = rec.split("\t")
-        if len(fields) < 2:
-            complete = False
-            i += 1
-            continue
-        a_s, d_s = fields[0], fields[1]
-        if a_s == "-" or d_s == "-":
-            a_val, d_val = 0, 0
-        else:
-            try:
-                a_val = int(a_s)
-                d_val = int(d_s)
-            except ValueError:
-                a_val, d_val = 0, 0
-                complete = False
-        added += a_val
-        deleted += d_val
-        if len(fields) >= 3 and fields[2] != "":
-            i += 1
-        else:
-            i += 3
-    return added, deleted, complete
-
-
-def _parse_merged_numstat_unified(out: str) -> tuple[int, int, bool, Optional[str]]:
-    if not out:
-        return 0, 0, True, ""
-    pos = out.find("\ndiff --git ")
-    num_block, uni_txt = (out[:pos], out[pos + 1:]) if pos >= 0 else (("", out) if out.startswith("diff --git ") else (out, ""))
-    added, deleted, ok_parse = 0, 0, bool(num_block.strip())
-    for ln in num_block.splitlines():
-        if not ln.strip():
-            continue
-        parts = ln.split("\t", 2)
-        if len(parts) < 3:
-            ok_parse = False
-            break
-        if parts[0] != "-" and parts[1] != "-":
-            try:
-                added += int(parts[0])
-                deleted += int(parts[1])
-            except ValueError:
-                ok_parse = False
-                break
-    return (added, deleted, True, uni_txt) if ok_parse else (0, 0, False, None)
 
 
 def _git_numstat_and_unified(
@@ -527,6 +476,7 @@ def _build_diff_preflight(
 
     inline_diff: Optional[str] = None
     inline_omitted_reason: Optional[str] = None
+    inline_diff_truncated = False
     if not diff_complete:
         inline_omitted_reason = "diff_incomplete"
     elif not stats_complete:
@@ -552,18 +502,20 @@ def _build_diff_preflight(
         elif collected == "":
             inline_omitted_reason = "empty_diff"
         else:
-            candidate = collected[:16000]
-            inline_block_user_paths = bool(args.block_user_paths or force_block_user_paths)
-            mem_findings = gate._scan_text_lines(
-                candidate, "inline_diff", allow_private_ip=bool(args.allow_private_ip), block_user_paths=inline_block_user_paths,
-            )
-            if not mem_findings:
-                # Strip +/- unified diff markers so deleted/added secrets are caught too.
-                unprefixed = [ln if ln.startswith(("+++", "---")) else (ln[1:] if ln.startswith(("+", "-")) else ln) for ln in candidate.split("\n")]
+            candidate, inline_diff_truncated = truncate_diff_by_hunk(collected, limit=16000)
+            if not candidate:
+                inline_omitted_reason = "inline_diff_hunk_exceeds_limit"
+            else:
+                inline_block_user_paths = bool(args.block_user_paths or force_block_user_paths)
                 mem_findings = gate._scan_text_lines(
-                    "\n".join(unprefixed), "inline_diff", allow_private_ip=bool(args.allow_private_ip), block_user_paths=inline_block_user_paths,
+                    candidate, "inline_diff", allow_private_ip=bool(args.allow_private_ip), block_user_paths=inline_block_user_paths,
                 )
-            inline_diff, inline_omitted_reason = (None, "suppressed_due_to_sanitize_findings") if mem_findings else (candidate, None)
+                if not mem_findings:
+                    unprefixed = [ln if ln.startswith(("+++", "---")) else (ln[1:] if ln.startswith(("+", "-")) else ln) for ln in candidate.split("\n")]
+                    mem_findings = gate._scan_text_lines(
+                        "\n".join(unprefixed), "inline_diff", allow_private_ip=bool(args.allow_private_ip), block_user_paths=inline_block_user_paths,
+                    )
+                inline_diff, inline_omitted_reason = (None, "suppressed_due_to_sanitize_findings") if mem_findings else (candidate, None)
 
     complete = bool(
         diff_complete and stats_complete and pycache["scan_complete"]
@@ -574,6 +526,7 @@ def _build_diff_preflight(
         "lines_deleted": lines_deleted, "changed_lines": changed_lines,
         "encoding": encoding, "pycache": pycache, "sanitize": sanitize,
         "inline_diff": inline_diff, "inline_diff_omitted_reason": inline_omitted_reason,
+        "inline_diff_truncated": inline_diff_truncated,
         "complete": complete,
         "ok": bool(complete and encoding["ok"] and pycache["ok"] and sanitize["ok"]),
     }
@@ -623,11 +576,17 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
         if (s_dirty == 0 and old_h and lh and lh[0] == "git" and lh[1] and lh[2] == old_h
                 and isinstance(saved.get("git_root"), str)
                 and _normalize_path_key(saved["git_root"]) == _normalize_path_key(str(lh[1]))):
+            cmd = ["git", "--no-optional-locks", "-C", str(lh[1]), "-c", "core.quotepath=false",
+                   "diff", "--no-color", "--numstat", "-p", "--unified=3", old_h]
+            try:
+                sub_rel = resolved_target.relative_to(lh[1].resolve()).as_posix()
+                if sub_rel and sub_rel != ".":
+                    cmd.extend(["--", sub_rel])
+            except (OSError, ValueError):
+                pass
             try:
                 diff_proc = subprocess.Popen(
-                    ["git", "--no-optional-locks", "-C", str(lh[1]), "-c", "core.quotepath=false",
-                     "diff", "--no-color", "--numstat", "-p", "--unified=3", old_h],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                 )
             except OSError:
                 diff_proc = None
@@ -683,7 +642,7 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
             payload["verify_routing_advice"] = advice_inc
         if verify_plan is not None:
             rec_inc = (advice_inc or {}).get("recommended") if isinstance(advice_inc, dict) else {}
-            eff_tier_inc = "heavy" if (isinstance(rec_inc, dict) and (rec_inc.get("review_tier") == "heavy" or rec_inc.get("verify_mode") == "dual")) else verify_plan["review_tier"]
+            eff_tier_inc = resolve_verify_plan_review_tier(verify_plan["review_tier"], advice_inc, False)
             req_mode = verify_plan["requested_verify_mode"]
             override_reasons = (
                 (["SINGLE_B_BLOCKED_HEAVY_TIER: review_tier=heavy requires dual-agent verification"] if eff_tier_inc == "heavy" else [])
@@ -702,23 +661,29 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 2
     drifts = diff_baselines(saved, current)
-    changed_files, diff_complete, diff_warnings = compute_changed_files(saved, current, target=resolved_target)
+    raw_changed, diff_complete, diff_warnings = compute_changed_files(saved, current, target=resolved_target)
+    c_root = current.get("git_root")
+    base_root = pathlib.Path(c_root).resolve() if (current.get("mode") == "git" and isinstance(c_root, str) and c_root) else resolved_target
+    in_target_repo, changed_files, out_of_target_files = partition_subdir_changed_files(raw_changed, base_root, resolved_target)
+    if out_of_target_files:
+        diff_warnings = list(diff_warnings) + [f"Detected {len(out_of_target_files)} repo change(s) outside --target subdirectory."]
     payload = {
         "drifted": bool(drifts), "drifts": drifts, "changed_files": changed_files,
         "diff_complete": diff_complete, "diff_warnings": diff_warnings,
     }
+    if out_of_target_files:
+        payload["out_of_target_changed_files"] = out_of_target_files
     preflight_data: Optional[dict[str, Any]] = None
     preloaded_texts: dict[str, str] = {}
     advice: Optional[dict[str, Any]] = None
     if run_preflight:
         preflight_data = _build_diff_preflight(
-            args, saved, current, resolved_target, changed_files, diff_complete,
+            args, saved, current, resolved_target, in_target_repo, diff_complete,
             force_block_user_paths=(verify_plan is not None),
             preloaded_texts_out=preloaded_texts, prefetched_diff_raw=prefetched_diff_raw,
         )
         payload["preflight"] = preflight_data
         from _audit_state.risk_router import reassess_post_diff
-        c_root = current.get("git_root")
         cur_git_probe = ("git", pathlib.Path(c_root), None) if (current.get("mode") == "git" and isinstance(c_root, str) and c_root) else ("non-git", None, None)
         advice = reassess_post_diff(
             resolved_target, changed_files, preflight_data, diff_complete, saved_session_dir.parent,
@@ -727,8 +692,7 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
         payload["verify_routing_advice"] = advice
     if verify_plan is not None and preflight_data is not None:
         rec = (advice or {}).get("recommended") if isinstance(advice, dict) else None
-        if isinstance(rec, dict) and (rec.get("review_tier") == "heavy" or rec.get("verify_mode") == "dual"):
-            verify_plan["review_tier"] = "heavy"
+        verify_plan["review_tier"] = resolve_verify_plan_review_tier(verify_plan["review_tier"], advice, diff_complete)
         vt_info, vt_err = _assemble_and_write_verify_task(
             args=args, plan=verify_plan, drifted=bool(drifts),
             changed_files=changed_files, diff_complete=diff_complete, preflight=preflight_data,

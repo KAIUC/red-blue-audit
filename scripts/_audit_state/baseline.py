@@ -13,8 +13,8 @@ import sys
 from typing import Any, Optional
 
 from _audit_state.common import (
-    _is_within_root, _is_writable_dir, _probe_git_toplevel, _summarize_whitelist_files,
-    _write_json_exclusive_atomic, resolve_exchange_root, sanitize_slug,
+    _is_within_root, _is_writable_dir, _probe_git_toplevel, _resolve_whitelist_scan_paths,
+    _summarize_whitelist_files, _write_json_exclusive_atomic, resolve_exchange_root, sanitize_slug,
 )
 
 PRUNE_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache"})
@@ -642,6 +642,19 @@ def _compact_init_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _resolve_init_runtime_tier(args: argparse.Namespace, routing_advice: dict[str, Any]) -> str:
+    """Resolve effective runtime tier: CLI --review-tier > explicit user lock > risk routing > standard."""
+    cli_tier = getattr(args, "review_tier", None)
+    if isinstance(cli_tier, str) and cli_tier in ("fast", "standard", "heavy"):
+        return cli_tier
+    from _audit_state.prefs import _resolve_effective_prefs_snapshot
+    snap = _resolve_effective_prefs_snapshot()
+    if snap.get("review_tier_source") != "default":
+        return str(snap.get("review_tier") or "standard")
+    rec_tier = (routing_advice.get("recommended") or {}).get("review_tier")
+    return rec_tier if (isinstance(rec_tier, str) and rec_tier in ("fast", "standard", "heavy")) else "standard"
+
+
 def _prepare_optional_task(
     args: argparse.Namespace,
     *,
@@ -651,24 +664,17 @@ def _prepare_optional_task(
     slugs: dict[str, str],
     summary: dict[str, Any],
     guardrails: list[str],
-    startup_menu_meta: dict[str, Any],
-    routing_advice: dict[str, Any],
+    runtime_tier: str,
     wl_summary: Optional[dict[str, Any]],
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     raw_wt = getattr(args, "write_task", None)
     if raw_wt is None:
         return None, None
     from _audit_state.task_writer import prepare_and_sanitize_design_task
-    eff_tier = (
-        getattr(args, "review_tier", None)
-        or startup_menu_meta.get("review_tier")
-        or (routing_advice.get("recommended") or {}).get("review_tier")
-        or "standard"
-    )
     return prepare_and_sanitize_design_task(
         raw_write_task=raw_wt, write_dir=write_dir, resolved_target=resolved,
         git_top=git_top, slugs=slugs, baseline_summary=summary, guardrails=guardrails,
-        review_tier=str(eff_tier), goal=str(getattr(args, "goal", "") or ""),
+        review_tier=str(runtime_tier), goal=str(getattr(args, "goal", "") or ""),
         raw_constraints=getattr(args, "constraints", None),
         scope=str(getattr(args, "scope", "") or ""), whitelist_summary=wl_summary,
         allow_private_ip=bool(getattr(args, "allow_private_ip", False)),
@@ -745,15 +751,14 @@ def cmd_init_info(args: argparse.Namespace) -> int:
         for w in guard_warns:
             print(f"[WARN] {w}", file=sys.stderr)
         wl_summary = _summarize_whitelist_files(resolved, args.whitelist_files) if args.whitelist_files is not None else None
+        wl_scan = _resolve_whitelist_scan_paths(resolved, args.whitelist_files) if args.whitelist_files is not None else None
         from _audit_state.risk_router import assess_init_risk
-        wl_items = wl_summary["items"] if isinstance(wl_summary, dict) else None
-        routing_advice = assess_init_risk(resolved, wl_items, mem_root, _git_probe=git_probe)
-        startup_menu, startup_menu_meta = _build_startup_menu()
-
+        routing_advice = assess_init_risk(resolved, wl_scan, mem_root, _git_probe=git_probe)
+        runtime_tier = _resolve_init_runtime_tier(args, routing_advice)
+        startup_menu, startup_menu_meta = _build_startup_menu(runtime_tier=runtime_tier)
         prepared_task, task_err = _prepare_optional_task(
             args, write_dir=wd, resolved=resolved, git_top=git_top, slugs=slugs,
-            summary=summary, guardrails=guardrails, startup_menu_meta=startup_menu_meta,
-            routing_advice=routing_advice, wl_summary=wl_summary,
+            summary=summary, guardrails=guardrails, runtime_tier=runtime_tier, wl_summary=wl_summary,
         )
         if task_err is not None:
             print(f"[ERROR] {task_err}", file=sys.stderr)
@@ -825,16 +830,15 @@ def cmd_init_info(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     wl_summary = _summarize_whitelist_files(resolved, args.whitelist_files) if args.whitelist_files is not None else None
+    wl_scan = _resolve_whitelist_scan_paths(resolved, args.whitelist_files) if args.whitelist_files is not None else None
     from _audit_state.risk_router import assess_init_risk
-    wl_items = wl_summary["items"] if isinstance(wl_summary, dict) else None
-    routing_advice = assess_init_risk(resolved, wl_items, mem_root, _git_probe=git_probe)
-    startup_menu, startup_menu_meta = _build_startup_menu()
-
+    routing_advice = assess_init_risk(resolved, wl_scan, mem_root, _git_probe=git_probe)
+    runtime_tier = _resolve_init_runtime_tier(args, routing_advice)
+    startup_menu, startup_menu_meta = _build_startup_menu(runtime_tier=runtime_tier)
     task_info = None
     prepared_task, task_err = _prepare_optional_task(
         args, write_dir=None, resolved=resolved, git_top=git_probe[1], slugs=slugs,
-        summary=summary, guardrails=guardrails, startup_menu_meta=startup_menu_meta,
-        routing_advice=routing_advice, wl_summary=wl_summary,
+        summary=summary, guardrails=guardrails, runtime_tier=runtime_tier, wl_summary=wl_summary,
     )
     if task_err is not None:
         print(f"[ERROR] {task_err}", file=sys.stderr)

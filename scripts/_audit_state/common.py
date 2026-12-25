@@ -387,10 +387,7 @@ def _load_sanitize_gate_module() -> Any:
         sys.dont_write_bytecode = old_flag
 
 
-def _summarize_whitelist_files(
-    resolved_target: pathlib.Path, raw_args: list[str]
-) -> dict[str, Any]:
-    """P4-05: pure-local read-only line/byte summary for whitelisted relative target files."""
+def _parse_whitelist_raw_entries(raw_args: list[str]) -> list[str]:
     entries: list[str] = []
     seen_raw: set[str] = set()
     for arg in raw_args:
@@ -399,6 +396,35 @@ def _summarize_whitelist_files(
             if s and s not in seen_raw:
                 seen_raw.add(s)
                 entries.append(s)
+    return entries
+
+
+def _resolve_whitelist_scan_paths(resolved_target: pathlib.Path, raw_args: list[str]) -> list[str]:
+    """Resolve full untruncated in-target relative paths for risk scanning."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in _parse_whitelist_raw_entries(raw_args):
+        if ("\x00" in entry or entry.startswith(("/", "\\"))
+                or bool(re.match(r"^[A-Za-z]:", entry)) or pathlib.Path(entry).is_absolute()):
+            continue
+        try:
+            cand_resolved = (resolved_target / entry).resolve(strict=False)
+        except OSError:
+            continue
+        if not _is_within_root(cand_resolved, resolved_target):
+            continue
+        rel_posix = cand_resolved.relative_to(resolved_target).as_posix()
+        if rel_posix not in seen:
+            seen.add(rel_posix)
+            out.append(rel_posix)
+    return out
+
+
+def _summarize_whitelist_files(
+    resolved_target: pathlib.Path, raw_args: list[str]
+) -> dict[str, Any]:
+    """P4-05: pure-local read-only line/byte summary for whitelisted relative target files."""
+    entries = _parse_whitelist_raw_entries(raw_args)
 
     truncated = False
     if len(entries) > MAX_WHITELIST_ITEMS:

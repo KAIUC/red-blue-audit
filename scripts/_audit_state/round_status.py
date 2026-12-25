@@ -25,6 +25,10 @@ from _audit_state.round_parse import (
 from _audit_state.round_ledger import (
     _resolve_single_b_verify_policy, _resolve_verify_diff_complete, check_ledger,
 )
+from _audit_state.status_helpers import (
+    TASK_PATH_DECOR_STRIP, TASK_TARGET_RE, _has_pending_impl_stage, _has_pending_publish,
+    find_active_exchange_dirs, validate_final_plan_anomalies,
+)
 
 DISPUTE_HEADER_RE = re.compile(r"仍有\s*\d+\s*项")
 DIVIDER_LINE_RE = re.compile(r"^[-=*_~]{3,}\s*$")
@@ -32,117 +36,9 @@ _GENERIC_EMPTY_BODY_RE = re.compile(
     r"^(?:见以上汇总|见上|同上|如上|略|无|ok|done|已阅|同意|全部同意|无异议)[。！!.\s]*$",
     re.IGNORECASE,
 )
-# F-11: explicit pending-implementation stage marker (top metadata area only).
-_STAGE_PENDING_IMPL_RE = re.compile(r"stage[*_`\s]*[=：:][\s*_`]*pending_impl(?![A-Za-z0-9_])", re.IGNORECASE)
-# F-04/B-09: explicit pending-publish marker in 00-task.md top metadata. While set,
-# find_active_exchange_dirs() keeps the task recoverable even after verify-v*/final-plan.md exists.
-_PENDING_PUBLISH_RE = re.compile(
-    r"pending_publish[*_`\s]*[=：:][\s*_`]*(?:true|yes|1)(?![A-Za-z0-9_])"
-    r"|待发布[*_`\s]*[：:][\s*_`]*(?:是|true|yes)(?![A-Za-z0-9_])",
-    re.IGNORECASE,
-)
 # F-02: line-scan token boundary for A-state lines ('A-01 高 FROZEN 驳回') --
 # token-split then exact map hits only (never substring-matches unknown words).
 _DISP_LINE_TOKEN_RE = re.compile(r"[^0-9A-Za-z_\u4e00-\u9fff]+")
-# F-14: tolerate task files written with or without backticks around the target path.
-TASK_TARGET_RE = re.compile(
-    r"目标项目绝对路径(?:（只读）|\(只读\))?[^\r\n]*?`([^`\r\n]+)`"
-    r"|目标项目绝对路径(?:（只读）|\(只读\))?([^\r\n]+)"
-)
-TASK_PATH_DECOR_STRIP = "*：: \t`"
-
-
-def _has_pending_impl_stage(task_text: str) -> bool:
-    """F-11: True when the top metadata area explicitly declares stage: pending_impl."""
-    return bool(_STAGE_PENDING_IMPL_RE.search(_task_meta_area(task_text)))
-
-
-def _has_pending_publish(task_text: str) -> bool:
-    """F-04/B-09: True when top metadata carries pending_publish=true or 待发布：是."""
-    return bool(_PENDING_PUBLISH_RE.search(_task_meta_area(task_text)))
-
-
-def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) -> list[pathlib.Path]:
-    if not root.is_dir():
-        return []
-    want = _normalize_path_key(str(target_project.resolve()))
-    matches: list[tuple[float, pathlib.Path]] = []
-
-    def _check_dir(candidate: pathlib.Path) -> None:
-        task_file = candidate / "00-task.md"
-        if not task_file.is_file():
-            return
-        try:
-            text = task_file.read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            return
-        # F-11: explicit stage: pending_impl in top metadata keeps a dir recoverable
-        # even after the design-phase final-plan.md exists, unless a verify round
-        # already closed it (verify-v*/final-plan.md present).
-        # F-04/B-09: explicit pending_publish marker keeps the task recoverable until
-        # the marker is cleared (publish done or user waiver), even if verify-v*/final-plan.md exists.
-        pending_impl = _has_pending_impl_stage(text)
-        pending_publish = _has_pending_publish(text)
-        if (candidate / "final-plan.md").exists():
-            if not (pending_impl or pending_publish):
-                return
-            if not pending_publish:
-                try:
-                    for sub in candidate.iterdir():
-                        if (
-                            sub.is_dir()
-                            and VERIFY_SUBDIR_RE.match(sub.name)
-                            and (sub / "final-plan.md").is_file()
-                        ):
-                            return
-                except OSError:
-                    pass
-        m = TASK_TARGET_RE.search(text)
-        found_raw = ""
-        if m:
-            found_raw = (m.group(1) if m.group(1) is not None else (m.group(2) or ""))
-            found_raw = found_raw.strip().strip(TASK_PATH_DECOR_STRIP).strip()
-        if not found_raw:
-            bf = candidate / "baseline.json"
-            if bf.is_file():
-                try:
-                    bdata = json.loads(bf.read_text(encoding="utf-8"))
-                    if isinstance(bdata, dict) and isinstance(bdata.get("target"), str):
-                        found_raw = bdata["target"].strip()
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    found_raw = ""
-        if not found_raw:
-            return
-        try:
-            found_resolved = str(pathlib.Path(found_raw).resolve())
-        except OSError:
-            found_resolved = found_raw
-        if _normalize_path_key(found_resolved) == want:
-            try:
-                mt = candidate.stat().st_mtime
-            except OSError:
-                mt = 0.0
-            matches.append((mt, candidate))
-
-    for child in root.iterdir():
-        if not child.is_dir():
-            continue
-        # F-07: reserved '_'-prefixed directories (e.g. _project-memory) are never tasks.
-        if child.name.startswith("_"):
-            continue
-        _check_dir(child)
-        try:
-            sub_children = sorted(child.iterdir())
-        except OSError:
-            continue
-        for sub in sub_children:
-            if sub.name.startswith("_"):
-                continue
-            if sub.is_dir() and VERIFY_SUBDIR_RE.match(sub.name):
-                _check_dir(sub)
-
-    matches.sort(key=lambda x: x[0], reverse=True)
-    return [item[1] for item in matches]
 
 
 def _frozen_ids_actionable_in_a(a_text: str, frozen_ids: set[str]) -> list[str]:
@@ -267,6 +163,7 @@ def inspect_exchange_status(
     single_b_block_reasons = sb_policy["single_b_block_reasons"]
     fast_single_b_verify = False
 
+    _fp_text: Optional[str] = None
     if has_final:
         _fp_text = _read_cached(exchange_dir / "final-plan.md", cache)
         if _fp_text is None:
@@ -345,10 +242,7 @@ def inspect_exchange_status(
     decision = "WAIT_B"
     cur_b_file = exchange_dir / f"r{k}-agent-b.md" if k > 0 else None
 
-    if has_final:
-        recommendation = "STAGE_3_OR_4_FINAL_PLAN_EXISTS"
-        decision = "FINAL_PLAN_EXISTS"
-    elif k > 0 and cur_b_file is not None and cur_b_file.is_file():
+    if k > 0 and cur_b_file is not None and cur_b_file.is_file():
         a_text = round_texts.get((k, "a"), "")
         b_text = round_texts.get((k, "b"), "")
         b_lines = b_text.split("\n")
@@ -372,7 +266,7 @@ def inspect_exchange_status(
 
         a_has_states_ctx, a_pending_sev_ctx, a_frozen_ctx = _extract_a_pending_manifest(a_text)
         table_ctx = (
-            parse_signoff_table(b_text)
+            parse_signoff_table(b_text, expected_round=k)
             if k >= 2
             else {
                 "found": False,
@@ -730,7 +624,7 @@ def inspect_exchange_status(
                     for r_idx in range(2, k):
                         prev_b = round_texts.get((r_idx, "b"))
                         if prev_b:
-                            prev_tbl = parse_signoff_table(prev_b)
+                            prev_tbl = parse_signoff_table(prev_b, expected_round=r_idx)
                             for prow in prev_tbl["rows"]:
                                 if prow["disposition_valid"] and prow["disposition"]:
                                     verify_disps[prow["id"]] = prow["disposition"]
@@ -799,6 +693,19 @@ def inspect_exchange_status(
     elif k > 0 and n_a > n_b:
         recommendation = f"WAITING_FOR_AGENT_B_R{n_a}"
         decision = "VERIFY_PENDING" if is_verify_dir else "WAIT_B"
+
+    if has_final:
+        if k > 0:
+            b_analysis["historical_decision"] = decision
+            b_analysis["historical_recommendation"] = recommendation
+        anomalies.extend(validate_final_plan_anomalies(
+            k=k, n_a=n_a, n_b=n_b, single_agent=single_agent,
+            is_verify_dir=is_verify_dir, raw_decision=decision,
+            b_analysis=b_analysis, final_plan_text=_fp_text,
+            round_texts=round_texts,
+        ))
+        recommendation = "STAGE_3_OR_4_FINAL_PLAN_EXISTS"
+        decision = "FINAL_PLAN_EXISTS"
 
     if verify_budget_exhausted:
         anomalies.append(

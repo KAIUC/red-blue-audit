@@ -24,13 +24,15 @@ BLIND_PROOF_RE = re.compile(r"盲审自证")
 EXPLICIT_DISPUTE_TOKEN = "[DISPUTE]"
 _DISPUTE_LEAD_CHARS = " \t#>*+-•`"
 HEADING_LINE_RE = re.compile(r"^#{1,6}\s*\S")
-ID_A_RE = re.compile(r"(?<![A-Za-z0-9_-])(A-\d{1,3})(?![A-Za-z0-9_-])")
-ID_B_RE = re.compile(r"(?<![A-Za-z0-9_-])(B-?\d{1,3})(?![A-Za-z0-9_-])")
+_POS_ID_NUM = r"(?:00[1-9]|0[1-9]\d?|[1-9]\d{0,2})"
+_B_ID_CORE = r"(?:[Bb]-" + _POS_ID_NUM + r"|(?<!Branch )(?<!branch )(?<!BRANCH )(?<!分支 )(?<!分支)B(?:0[1-9]|[1-9]))"
+ID_A_RE = re.compile(r"(?<![A-Za-z0-9_-])([Aa]-" + _POS_ID_NUM + r")(?![A-Za-z0-9_-])")
+ID_B_RE = re.compile(r"(?<![A-Za-z0-9_-])(" + _B_ID_CORE + r")(?![A-Za-z0-9_-])")
 # V1-07③: history-side extraction variant -- circled/superscript suffix marks a
 # sub-item citation rather than a standalone ledger ID.
 _ID_TAIL_GUARD = r"[A-Za-z0-9_\-\u2460-\u24ff\u00b2\u00b3\u00b9\u2070-\u209c]"
-ID_A_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])(A-\d{1,3})(?!" + _ID_TAIL_GUARD + r")")
-ID_B_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])(B-?\d{1,3})(?!" + _ID_TAIL_GUARD + r")")
+ID_A_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])([Aa]-" + _POS_ID_NUM + r")(?!" + _ID_TAIL_GUARD + r")")
+ID_B_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])(" + _B_ID_CORE + r")(?!" + _ID_TAIL_GUARD + r")")
 # F-09: single-line task/stage/round/digest identity anchor binding.
 ID_ANCHOR_RE = re.compile(
     r"\[ID-ANCHOR\]\s*task=([^|\r\n]+?)\s*\|\s*stage=([^|\r\n]+?)\s*\|\s*"
@@ -48,7 +50,7 @@ _VERIFY_NON_P0_SECTION_RE = re.compile(r"^#{1,4}\s*.*(?:核销|驳回|保护点|
 _VERIFY_P0_ITEM_RE = re.compile(
     r"^(?:#{1,4}\s*|(?:[-*•]\s*|\d+[.)]\s*|\d+、\s*))"
     r"[\*`]*(?:(?:\[|【|\(|（)?\s*P0\s*(?:\]|】|\)|）)?[\*`]*\s*[:：\-—｜|]?\s*)?"
-    r"[\*`]*([AB]-\d{1,3})(?![0-9A-Za-z_])"
+    r"[\*`]*([AaBb]-(?:00[1-9]|0[1-9]\d?|[1-9]\d{0,2}))(?![0-9A-Za-z_-])"
 )
 _VERIFY_EXPLICIT_P0_TAG_RE = re.compile(r"(?:P0|阻断)")
 # F-01: explicit bracketed [P0] protocol marker -- the ONLY P0 form allowed to count
@@ -488,7 +490,7 @@ def _extract_a_pending_manifest(a_text: str) -> tuple[bool, dict[str, str], set[
     return has_states, pending, frozen
 
 
-def parse_signoff_table(b_text: str) -> dict[str, Any]:
+def parse_signoff_table(b_text: str, *, expected_round: Optional[int] = None) -> dict[str, Any]:
     """F-02/B-01/B-02: parse compact 4-column R2+ Markdown sign-off tables.
 
     Expected 4-column format:
@@ -496,8 +498,8 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
     Sole deterministic authority alongside explicit ASCII protocol markers.
     """
     from _audit_state import card_parse
-    card_meta = card_parse.extract_rba_card(b_text, expected_round=2)
-    card_rows = card_parse.extract_b_card_signoff_rows(b_text)
+    card_meta = card_parse.extract_rba_card(b_text, expected_round=expected_round)
+    card_rows = card_parse.extract_b_card_signoff_rows(b_text, expected_round=expected_round)
     rows: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     card_seen: set[str] = set()
@@ -608,7 +610,7 @@ def parse_signoff_table(b_text: str) -> dict[str, Any]:
         "has_4col_row": any(r["has_disp_col"] for r in rows),
         "has_md_table": md_4col_seen,
         "card_present": bool(card_meta["present"]),
-        "card_valid": bool(card_meta["valid"]),
+        "card_valid": bool(card_meta["valid"] and isinstance(card_meta.get("card"), dict) and card_meta["card"].get("round", 0) >= 2),
         "card_error": card_meta["error"],
         "rows": rows,
         "duplicate_ids": duplicate_ids,

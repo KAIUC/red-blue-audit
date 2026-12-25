@@ -275,10 +275,10 @@ def _resolve_effective_prefs_snapshot() -> dict[str, Any]:
     )
     rb_model, _ = _resolve_role_pref(data, "reviewer_b", "model", "")
     rb_r1, rb_r1_src = _resolve_role_pref(
-        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
+        data, "reviewer_b", "r1_effort", "", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     rb_r2, rb_r2_src = _resolve_role_pref(
-        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
+        data, "reviewer_b", "r2_effort", "", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     ex_tool, _ = _resolve_role_pref(
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
@@ -378,6 +378,8 @@ def _build_startup_menu(runtime_tier: Optional[str] = None) -> tuple[str, dict[s
             tier_lbl = "闪电（fast）"
         else:
             tier_lbl = "自动-标准（标准/高危升重装甲）"
+    elif runtime_tier and runtime_tier != tier_raw:
+        tier_lbl = tier_labels.get(runtime_tier, runtime_tier)
     else:
         tier_lbl = tier_labels.get(tier_raw, tier_raw)
 
@@ -448,10 +450,10 @@ def _cmd_prefs_show() -> int:
     )
     rb_model, rb_model_src = _resolve_role_pref(data, "reviewer_b", "model", "")
     rb_r1, rb_r1_src = _resolve_role_pref(
-        data, "reviewer_b", "r1_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
+        data, "reviewer_b", "r1_effort", "", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     rb_r2, rb_r2_src = _resolve_role_pref(
-        data, "reviewer_b", "r2_effort", "high", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
+        data, "reviewer_b", "r2_effort", "", allowed=_PREFS_REVIEWER_B_EFFORT_ENUM
     )
     ex_tool, ex_tool_src = _resolve_role_pref(
         data, "executor", "tool", "", allowed=_PREFS_EXECUTOR_TOOLS
@@ -481,6 +483,7 @@ def _cmd_prefs_show() -> int:
             "default_mode_source": mode_src,
             "review_tier": eff_tier,
             "review_tier_source": tier_src,
+            "review_tier_mode": "auto" if tier_src == "default" else "locked",
             "exchange_root": str(eff_root_path),
             "exchange_root_source": eff_root_src,
             "reviewer_a": {
@@ -492,6 +495,7 @@ def _cmd_prefs_show() -> int:
                 "heavy_model_source": ra_heavy_model_src,
                 "effort": ra_effort,
                 "effort_source": ra_effort_src,
+                "effort_mode": "auto" if ra_effort_src == "default" else "locked",
             },
             "reviewer_b": {
                 "tool": rb_tool,
@@ -500,8 +504,10 @@ def _cmd_prefs_show() -> int:
                 "model_source": rb_model_src,
                 "r1_effort": rb_r1,
                 "r1_effort_source": rb_r1_src,
+                "r1_effort_mode": "auto" if rb_r1_src == "default" else "locked",
                 "r2_effort": rb_r2,
                 "r2_effort_source": rb_r2_src,
+                "r2_effort_mode": "auto" if rb_r2_src == "default" else "locked",
             },
             "executor": {
                 "tool": ex_tool,
@@ -512,6 +518,7 @@ def _cmd_prefs_show() -> int:
                 "heavy_model_source": ex_heavy_model_src,
                 "variant": ex_variant,
                 "variant_source": ex_variant_src,
+                "variant_mode": "auto" if (ex_variant_src == "default" or ex_variant in ("", "auto")) else "locked",
                 "fallback_order": ex_fallback_order,
                 "fallback_order_source": ex_fallback_src,
             },

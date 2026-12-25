@@ -18,7 +18,7 @@ _STANCE_CN = {
     "accept": "同意", "agree": "同意", "同意": "同意", "认账": "认账",
     "partial": "折中", "compromise": "折中", "折中": "折中",
     "dispute": "反驳", "disputed": "反驳", "refute": "反驳", "反驳": "反驳",
-    "unfreeze": "解冻", "解冻": "解冻", "补充细则": "补充细则",
+    "unfreeze": "解冻", "解冻": "解冻", "refine": "补充细则", "补充细则": "补充细则",
 }
 _DISP_CN = {
     "ADOPT": "采纳", "REJECT": "驳回", "DEFER": "暂缓", "USER_DECIDE": "待拍板",
@@ -83,8 +83,9 @@ def render_r2_card_markdown(card: dict[str, Any]) -> str:
 
 
 def render_card_markdown(card: dict[str, Any]) -> str:
-    """Dispatch R1 or R2 card to its deterministic Markdown representation."""
-    return render_r2_card_markdown(card) if card.get("round") == 2 else render_r1_card_markdown(card)
+    """Dispatch R1 or R2+ card to its deterministic Markdown representation."""
+    rnd = card.get("round")
+    return render_r2_card_markdown(card) if (type(rnd) is int and rnd >= 2) else render_r1_card_markdown(card)
 
 
 def render_report_from_text(
@@ -105,6 +106,8 @@ def render_final_plan_skeleton(
     for card in cards:
         if not isinstance(card, dict):
             continue
+        c_rnd = card.get("round")
+        is_signoff_round = type(c_rnd) is int and c_rnd >= 2
         for it in card.get("findings") or []:
             if not isinstance(it, dict):
                 continue
@@ -116,6 +119,15 @@ def render_final_plan_skeleton(
                 if v not in (None, ""):
                     merged[k] = v
             merged["id"] = nid
+            if is_signoff_round:
+                st_raw = str(it.get("stance") or it.get("agree_with") or "").strip().strip("`*[] ")
+                st_low = st_raw.lower()
+                if st_raw in card_parse._AGREE_STANCES or st_low in card_parse._AGREE_STANCES:
+                    merged["_signed_off"], merged["_is_refine"] = True, False
+                elif st_raw in card_parse._REFINE_STANCES or st_low in card_parse._REFINE_STANCES:
+                    merged["_signed_off"], merged["_is_refine"] = True, True
+                elif st_raw:
+                    merged["_signed_off"], merged["_is_refine"] = False, False
             by_id[nid] = merged
 
     sorted_items = sorted(
@@ -134,11 +146,18 @@ def render_final_plan_skeleton(
     for idx, it in enumerate(sorted_items, start=1):
         fid = f"F-{idx:02d}"
         disp_set = card_parse._extract_dispositions_strict(it.get("disposition"))
-        disp_code = next(iter(disp_set)) if len(disp_set) == 1 else "ADOPT"
-        disp_cn = _DISP_CN.get(disp_code, "采纳")
-        basis = _clean_cell(it.get("file_line") or it.get("evidence"), "双签")
-        lines.append(f"| {it['id']} | {fid} | FROZEN | {disp_cn} | {basis} |")
-        if disp_code == "ADOPT":
+        is_signed_off = bool(it.get("_signed_off"))
+        is_refine = bool(it.get("_is_refine"))
+        disp_code = next(iter(disp_set)) if len(disp_set) == 1 else "USER_DECIDE"
+        if not is_signed_off and disp_code == "ADOPT":
+            disp_code = "USER_DECIDE"
+        disp_cn = _DISP_CN.get(disp_code, "待拍板")
+        state_col = "FROZEN" if (is_signed_off and disp_code != "USER_DECIDE") else "USER_DECIDE"
+        basis = _clean_cell(it.get("file_line") or it.get("evidence"), "双签" if state_col == "FROZEN" else "待拍板")
+        if is_signed_off and is_refine and "[ADOPTED-B-REFINE]" not in basis:
+            basis = f"{basis} [ADOPTED-B-REFINE]"
+        lines.append(f"| {it['id']} | {fid} | {state_col} | {disp_cn} | {basis} |")
+        if disp_code == "ADOPT" and is_signed_off:
             adopted.append((fid, it))
     if not sorted_items:
         lines.append("| （无发现项） | - | FROZEN | 采纳 | 双端零发现通过 |")

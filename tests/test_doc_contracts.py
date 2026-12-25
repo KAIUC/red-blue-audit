@@ -977,6 +977,9 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "scripts/_audit_state/task_writer.py": 350,
         "scripts/_audit_state/card_parse.py": 350,
         "scripts/_audit_state/card_render.py": 350,
+        "scripts/_audit_state/diff_helpers.py": 250,
+        "scripts/_audit_state/risk_helpers.py": 250,
+        "scripts/_audit_state/status_helpers.py": 250,
     }
 
     SUBMODULES = (
@@ -994,6 +997,9 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "task_writer",
         "card_parse",
         "card_render",
+        "diff_helpers",
+        "risk_helpers",
+        "status_helpers",
     )
 
     ALLOWED_TOP_LEVEL_DEPS = {
@@ -1003,14 +1009,17 @@ class TestAuditStateModularStructure(unittest.TestCase):
         "baseline": frozenset({"common"}),
         "round_parse": frozenset({"common"}),
         "round_ledger": frozenset({"common", "round_parse"}),
-        "round_status": frozenset({"common", "round_parse", "round_ledger"}),
+        "round_status": frozenset({"common", "round_parse", "round_ledger", "status_helpers"}),
         "verify_pack": frozenset({"common", "round_parse", "prefs"}),
-        "preflight": frozenset({"common", "baseline"}),
-        "risk_scan": frozenset({"common"}),
-        "risk_router": frozenset({"common", "risk_scan"}),
+        "preflight": frozenset({"common", "baseline", "diff_helpers"}),
+        "risk_scan": frozenset({"common", "risk_helpers"}),
+        "risk_router": frozenset({"common", "risk_scan", "risk_helpers"}),
         "task_writer": frozenset({"common"}),
         "card_parse": frozenset(),
         "card_render": frozenset({"card_parse"}),
+        "diff_helpers": frozenset({"common"}),
+        "risk_helpers": frozenset({"common"}),
+        "status_helpers": frozenset({"common", "round_parse", "round_ledger"}),
     }
 
     @staticmethod
@@ -1175,6 +1184,9 @@ class TestAuditStateModularStructure(unittest.TestCase):
                 "_audit_state.task_writer",
                 "_audit_state.card_parse",
                 "_audit_state.card_render",
+                "_audit_state.diff_helpers",
+                "_audit_state.risk_helpers",
+                "_audit_state.status_helpers",
             }
             self.assertEqual(loaded & forbidden, set(), f"eagerly loaded heavy modules: {sorted(loaded & forbidden)}")
         finally:

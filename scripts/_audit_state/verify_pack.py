@@ -202,7 +202,8 @@ def _render_verify_task_markdown(
 
     if inline_diff:
         diff_lines_cnt = len(inline_diff.splitlines())
-        lines.append(f"- `inline_diff`: `included`（{diff_lines_cnt} 行，`<200` 行净增删直嵌）")
+        trunc_note = "，已按完整 hunk 截断" if preflight.get("inline_diff_truncated") else ""
+        lines.append(f"- `inline_diff`: `included`（{diff_lines_cnt} 行，`<200` 行净增删直嵌{trunc_note}）")
         # Choose a Markdown fence longer than any consecutive backtick run in inline_diff.
         runs = re.findall(r"`+", inline_diff)
         fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
@@ -243,6 +244,10 @@ def _assemble_and_write_verify_task(
         if not diff_complete:
             override_reasons.append(
                 "SINGLE_B_BLOCKED_DIFF_INCOMPLETE: diff_complete=false requires dual-agent verification"
+            )
+        if not preflight.get("ok", True):
+            override_reasons.append(
+                "SINGLE_B_BLOCKED_PREFLIGHT_FAILED: preflight.ok=false requires dual-agent verification"
             )
         if override_reasons:
             eff_mode = "dual"

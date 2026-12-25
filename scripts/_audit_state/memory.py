@@ -12,9 +12,18 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from _audit_state.common import (
-    _is_within_root, _normalize_path_key, _probe_git_toplevel, _write_json_atomic_replace,
-    resolve_exchange_root, sanitize_slug,
+    _is_within_root, _load_sanitize_gate_module, _normalize_path_key, _probe_git_toplevel,
+    _write_json_atomic_replace, resolve_exchange_root, sanitize_slug,
 )
+
+_SANITIZE_GATE_CACHE: Any = None
+
+
+def _get_sanitize_gate() -> Any:
+    global _SANITIZE_GATE_CACHE
+    if _SANITIZE_GATE_CACHE is None:
+        _SANITIZE_GATE_CACHE = _load_sanitize_gate_module()
+    return _SANITIZE_GATE_CACHE
 
 # F-07: external per-project guardrails memory limits and deterministic validation.
 MAX_GUARDRAILS_ITEMS = 8
@@ -94,6 +103,13 @@ def _validate_guardrail_point(raw: Any, *, normalize: bool) -> tuple[bool, str, 
         return False, "", "guardrail point contains a local user path"
     if _contains_real_email(text):
         return False, "", "guardrail point contains a real email address"
+    findings = _get_sanitize_gate()._scan_text_lines(
+        text, "guardrail", allow_private_ip=False, block_user_paths=True,
+    )
+    if findings:
+        rule_m = re.search(r"\[([A-Za-z0-9_-]+)\]", findings[0])
+        rule = rule_m.group(1) if rule_m else "SANITIZE_FINDING"
+        return False, "", f"guardrail point contains sensitive material ({rule})"
     return True, text, ""
 
 

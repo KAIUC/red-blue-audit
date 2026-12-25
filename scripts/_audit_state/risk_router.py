@@ -10,6 +10,10 @@ from _audit_state.common import (
     VERIFY_SUBDIR_RE, _is_within_root, _normalize_path_key, _probe_git_toplevel,
     _write_json_atomic_replace, get_user_prefs_path, resolve_exchange_root, sanitize_slug,
 )
+from _audit_state.risk_helpers import (
+    _sanitize_mf, build_repo_identities, match_external_minefields as _match_external_minefields,
+    resolve_role_quota_pools,
+)
 from _audit_state.risk_scan import (
     BUILTIN_TAXONOMY, DEFAULT_LOW_WEIGHT_EXTS, DEFAULT_LOW_WEIGHT_SEGMENTS, DEFAULT_SOURCE_EXTS,
     ENV_RISK_RULES, MAX_SCAN_BYTES, MAX_SCAN_FILES, _LOW_WEIGHT_NAME_RE, _USER_OR_ABS_PATH_RE,
@@ -157,34 +161,6 @@ def _load_external_minefields(explicit_path: Optional[pathlib.Path | str] = None
     return entries, []
 
 
-def _sanitize_mf(raw: Any, max_len: int) -> str:
-    return _ABS_PATH_REDACT_RE.sub("<path>", re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip())[:max_len]
-
-
-def _match_external_minefields(rel_files: list[str], entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not rel_files or not entries:
-        return []
-    hits, seen = [], set()
-    for idx, ent in enumerate(entries):
-        if not isinstance(raw_pat := ent.get("pattern"), str) or not raw_pat.strip():
-            continue
-        toks = [t.strip().replace("\\", "/").lower() for t in re.split(r"[,|;，；]", raw_pat) if t.strip()]
-        matched = [
-            rel for rel in rel_files
-            if any(
-                (fnmatch.fnmatchcase(rel.lower(), tok) or fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1].lower(), tok))
-                if any(ch in tok for ch in "*?[") else (len(tok) >= 2 and tok in rel.lower())
-                for tok in toks
-            )
-        ]
-        key = _sanitize_mf(ent.get("key") or f"minefield-{idx + 1}", 64) or f"minefield-{idx + 1}"
-        if not matched or key in seen:
-            continue
-        seen.add(key)
-        hits.append({"key": key, "severity": _sanitize_mf(ent.get("severity") or "high", 16).lower() or "high", "note": _sanitize_mf(ent.get("note") or "", 120), "matched_files": matched[:5]})
-    return hits
-
-
 def _load_prefs_readonly(prefs_snapshot: Optional[dict[str, Any]]) -> dict[str, Any]:
     if isinstance(prefs_snapshot, dict):
         return prefs_snapshot
@@ -242,7 +218,10 @@ def _read_quota_snapshot_cached(path: pathlib.Path) -> Optional[dict[str, Any]]:
 def _check_quota_waterline(
     prefs: dict[str, Any], tier: str, *, scan_truncated: bool = False,
 ) -> tuple[str, Optional[str], dict[str, Any], list[str]]:
-    status: dict[str, Any] = {"checked": False, "fresh": False, "low_quota": False, "remaining_5h_pct": None, "remaining_weekly_pct": None}
+    status: dict[str, Any] = {
+        "checked": False, "fresh": False, "low_quota": False, "b_low_quota": False,
+        "remaining_5h_pct": None, "remaining_weekly_pct": None,
+    }
     data = _read_quota_snapshot_cached(_env_or_home_path(ENV_QUOTA_SNAPSHOT, (".gemini", "antigravity", "sidecar_data", "usage-monitor", "panel", "data", "cli-status-snapshot.json")))
     q = data.get("quotas") if isinstance(data, dict) else None
     meta, pools = (q.get("meta"), q.get("pools")) if isinstance(q, dict) else (None, None)
@@ -252,34 +231,19 @@ def _check_quota_waterline(
             or not (-60_000 <= int(time.time() * 1000) - int(f_ms) <= QUOTA_MAX_AGE_MS) or not isinstance(pools, list) or not pools):
         return tier, None, status, []
     status["checked"] = status["fresh"] = True
-    cands = [prefs[s][k].strip() for s in ("reviewer_a", "executor") if isinstance(prefs.get(s), dict)
-             for k in ("heavy_model", "model") if isinstance(prefs[s].get(k), str) and prefs[s][k].strip()]
-    if not cands:
-        return tier, None, status, []
-    _norm = lambda s: " ".join(s.split()).lower()
-    _base = lambda s: re.sub(r"\s*\([^)]*\)\s*$", "", _norm(s)).strip()
-    cand_full, cand_base = _norm(cands[0]), _base(cands[0])
     dict_pools = [p for p in pools if isinstance(p, dict)]
-    matched = next((p for p in dict_pools if cand_full in {_norm(m) for m in (p.get("models") or []) if isinstance(m, str) and m.strip()}), None)
-    if matched is None and cand_base:
-        matched = next((
-            p for p in dict_pools
-            if cand_base in {_base(m) for m in (p.get("models") or []) if isinstance(m, str) and m.strip()}
-            or cand_base in {_norm(p[k]) for k in ("family", "poolKey") if isinstance(p.get(k), str) and p[k].strip()}
-        ), None)
-    if matched is None:
+    resolved = resolve_role_quota_pools(prefs, dict_pools, QUOTA_LOW_THRESHOLD_PCT)
+    if resolved["a_pool"] is None and resolved["b_pool"] is None:
         return tier, None, status, []
-    def _pct(pk: str, fk: str, fl: str) -> Optional[float]:
-        v, f = (None, None) if matched.get(fl) is False else (matched.get(pk), matched.get(fk))
-        return float(v) if (not isinstance(v, bool) and isinstance(v, (int, float))) else (float(f) * 100.0 if (not isinstance(f, bool) and isinstance(f, (int, float))) else None)
-    r5, rw = _pct("remainingPct", "remainingFraction", "has5h"), _pct("weeklyRemainingPct", "weeklyRemainingFraction", "hasWeekly")
-    status["remaining_5h_pct"], status["remaining_weekly_pct"] = r5, rw
-    status["low_quota"] = bool((r5 is not None and r5 < QUOTA_LOW_THRESHOLD_PCT) or (rw is not None and rw < QUOTA_LOW_THRESHOLD_PCT))
+    status["remaining_5h_pct"] = resolved["a_r5"]
+    status["remaining_weekly_pct"] = resolved["a_rw"]
+    status["low_quota"] = bool(resolved["a_low"])
+    status["b_low_quota"] = bool(resolved["b_low"])
     if status["low_quota"] and tier == "heavy_light":
         if scan_truncated:
             return tier, "low_quota_warning_preserved_heavy", status, ["源码扫描已截断且高危池余量低于 10%，按保守底线禁止降级并死保当前高危档位。"]
         return "base_heavy", "downgraded_heavy_light_to_base_xhigh", status, []
-    if status["low_quota"] and tier in ("heavy_medium", "heavy_heavy"):
+    if (status["low_quota"] or status["b_low_quota"]) and tier in ("heavy_medium", "heavy_heavy"):
         return tier, "low_quota_warning_preserved_heavy", status, ["匹配高危池余量低于 10%，按底线死保当前高危档位不降级。"]
     return tier, None, status, []
 
@@ -347,7 +311,9 @@ def _run_scan_and_hotspots(
     hs_hits = [{"rel_path": r, "heat": int(fmap[r]["heat"]), "clean_streak": int(fmap[r].get("clean_streak", 0))}
                for r in scan["rel_files"] if isinstance(fmap.get(r), dict) and int(fmap[r].get("heat", 0)) > 0]
     ext_entries, ext_warns = _load_external_minefields(external_minefields_path)
-    ext_hits = _match_external_minefields(scan["rel_files"], ext_entries)
+    g_top = _safe_resolve(_git_probe[1]) if (_git_probe and _git_probe[0] == "git" and _git_probe[1]) else None
+    repo_ids = build_repo_identities(t_res, g_top)
+    ext_hits = _match_external_minefields(scan["rel_files"], ext_entries, repo_identities=repo_ids)
     return scan, hs_hits, ext_hits, tax, t_warns + h_warns + ext_warns
 
 
@@ -372,7 +338,7 @@ def _build_advice_payload(
         else:
             rec["b_verify_v2_effort"] = "medium" if verify_downgrade_eligible else "high"
     locked_b_max_labels, protected_b_max = _user_locked_b_max_keys(prefs)
-    if q_stat.get("low_quota") and eff_tier in ("heavy_medium", "heavy_heavy"):
+    if q_stat.get("b_low_quota") and eff_tier in ("heavy_medium", "heavy_heavy"):
         clamped_fields = [fld for fld in ("b_effort", "b_r1_effort", "b_r2_effort", "b_verify_v1_effort", "b_verify_v2_effort") if rec.get(fld) == "max" and not (locked and fld in protected_b_max)]
         for fld in clamped_fields:
             rec[fld] = "xhigh"
@@ -445,9 +411,12 @@ def _extract_exchange_context(exchange_dir: pathlib.Path) -> tuple[Optional[path
 
 
 def _classify_round_signals(rr: dict[str, Any]) -> dict[str, Any]:
-    dec, k, is_v, vv = str(rr.get("decision") or ""), int(rr.get("k") or 0), bool(rr.get("is_verify_dir", False)), int(rr.get("verify_version") or 0)
-    anoms = rr.get("anomalies") or []
     ban = rr.get("b_analysis") if isinstance(rr.get("b_analysis"), dict) else {}
+    raw_dec = str(rr.get("decision") or "")
+    hist_dec = str(ban.get("historical_decision") or "")
+    dec = hist_dec if (raw_dec == "FINAL_PLAN_EXISTS" and hist_dec) else raw_dec
+    k, is_v, vv = int(rr.get("k") or 0), bool(rr.get("is_verify_dir", False)), int(rr.get("verify_version") or 0)
+    anoms = rr.get("anomalies") or []
     st = ban.get("structured_signoff") if isinstance(ban.get("structured_signoff"), dict) else {}
     disp, unfr, body_d = st.get("disputed_ids") or [], st.get("unfreeze_ids") or [], ban.get("body_dispute_signal_lines") or []
     vdisps = ban.get("verify_dispositions") if isinstance(ban.get("verify_dispositions"), dict) else {}
@@ -501,9 +470,10 @@ def _find_prev_round_dir(
 
 def _is_round_status_blocked(st: dict[str, Any]) -> bool:
     rs = _classify_round_signals(st)
-    if rs["verify_blocked"] or rs["r2_hard_dispute"] or rs["multi_blockers"] or st.get("decision") in ("USER_DECIDE", "CONTINUE_DISPUTE"):
-        return True
     ban = st.get("b_analysis") if isinstance(st.get("b_analysis"), dict) else {}
+    eff_dec = rs["decision"]
+    if rs["verify_blocked"] or rs["r2_hard_dispute"] or rs["multi_blockers"] or eff_dec in ("USER_DECIDE", "CONTINUE_DISPUTE", "RESOLVE_ANOMALIES_FIRST"):
+        return True
     return bool(any(isinstance(x, dict) and (x.get("verdict") == "BLOCKED" or bool(x.get("p0_ids"))) for x in (ban.get("verify_a"), ban.get("verify_b")))
                 or any(v in ("ADOPT", "USER_DECIDE") for v in (ban.get("verify_dispositions") or {}).values()))
 
@@ -581,19 +551,26 @@ def reassess_post_diff(
         if cl >= 300:
             raw_tier = "heavy_heavy" if TIER_META[raw_tier]["family"] == "heavy" else _max_tier(raw_tier, "base_heavy")
         reasons.append(f"变更行数 {cl} 行(>=200不降档)")
+    inline_trunc = bool(isinstance(diff_stats, dict) and diff_stats.get("inline_diff_truncated"))
+    if inline_trunc:
+        if raw_tier == "base_light":
+            raw_tier = "base_medium"
+        reasons.append("内联 diff 已按 hunk 截断，禁按小 diff 降档")
+    content_review_tier = TIER_META[raw_tier]["review_tier"]
     if not diff_complete:
         raw_tier = TIER_ORDER[min(len(TIER_ORDER) - 1, max(TIER_RANK[raw_tier] + 1, TIER_RANK["heavy_medium"]))]
         reasons.append("diff_complete=false 强制抬升双盲")
     prev_blocked = bool(prev_round_blocked)
     if prev_blocked:
         reasons.append("上轮存在阻塞项禁降档")
-    v_down = bool(diff_complete and small_u200 and not prev_blocked and not scan.get("scan_truncated") and TIER_META[raw_tier]["family"] != "heavy")
+    v_down = bool(diff_complete and small_u200 and not inline_trunc and not prev_blocked and not scan.get("scan_truncated") and TIER_META[raw_tier]["family"] != "heavy")
     return _build_advice_payload(
         stage="post_diff", raw_tier=raw_tier, reasons=reasons, warnings=warns, scan=scan, hs_hits=hs_hits,
         ext_hits=ext_hits, prefs=_load_prefs_readonly(prefs_snapshot),
         extra_signals={
             "changed_lines": cl, "diff_complete": bool(diff_complete),
             "small_diff_under_200": small_u200, "prev_round_blocked": prev_blocked,
+            "inline_diff_truncated": inline_trunc, "content_review_tier": content_review_tier,
             "verify_downgrade_eligible": v_down,
         },
         verify_downgrade_eligible=v_down,

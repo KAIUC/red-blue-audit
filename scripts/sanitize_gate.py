@@ -263,11 +263,23 @@ PASSWORD_HASH_RE = re.compile(
     r")"
 )
 
+COOKIE_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:set-)?cookie[\"'`]*\s*[:=]\s*[\"'`]?(?P<val>[^\"'`\r\n]+)"
+)
+_COOKIE_PAIR_RE = re.compile(r"(?:^|[;\s,])([A-Za-z0-9_.-]{2,40})\s*=\s*([^\s;,\"'`<>]{8,})")
+_COOKIE_AUTH_KEY_RE = re.compile(
+    r"(?i)(?:sess(?:ion)?|sid|jsessionid|phpsessid|aspsessionid|connect\.sid|auth|token|jwt|csrf|xsrf|remember|login|access|refresh|ticket|oauth|id_token|sso)"
+)
+_COOKIE_ATTR_KEYS = frozenset({"path", "domain", "expires", "max-age", "samesite", "priority"})
+_SAFE_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_HIGH_ENTROPY_SEG_RE = re.compile(r"(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]{10,}")
+
 STRONG_PWD_KEY_PAT = (
-    r"(?:(?:[A-Za-z0-9_-]*[_-])?(?:"
+    r"(?:(?:[A-Za-z0-9_-]*[_-]|[A-Za-z][A-Za-z0-9]{0,24})?(?:"
     r"password|passwd|secret|passphrase|credential|"
-    r"api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|"
-    r"refresh[_-]?token|bearer[_-]?token|private[_-]?key|signing[_-]?key|"
+    r"api[_-]?key|api[_-]?token|auth[_-]?token|access[_-]?token|"
+    r"refresh[_-]?token|bearer[_-]?token|session[_-]?token|csrf[_-]?token|"
+    r"oauth[_-]?token|private[_-]?key|signing[_-]?key|"
     r"encryption[_-]?key|master[_-]?key|access[_-]?key(?:[_-]?id|[_-]?secret)?|"
     r"secret[_-]?access[_-]?key|db[_-]?pass|password[_-]?hash|pwd[_-]?hash"
     r")|[A-Za-z0-9_-]+[_-]pwd)"
@@ -813,10 +825,47 @@ def has_real_email(line: str) -> bool:
     return False
 
 
+def has_cookie_secret(line: str) -> bool:
+    for m in COOKIE_HEADER_RE.finditer(line):
+        val = m.group("val")
+        for pm in _COOKIE_PAIR_RE.finditer(val):
+            ckey, cval = pm.group(1), pm.group(2)
+            if ckey.lower() in _COOKIE_ATTR_KEYS:
+                continue
+            if PLACEHOLDER_VAL_RE.match(cval) or ENV_REF_RE.match(cval):
+                continue
+            if _COOKIE_AUTH_KEY_RE.search(ckey) and (
+                not PURE_IDENT_RE.match(cval) or _is_high_confidence_secret_value(cval)
+            ):
+                return True
+            if len(cval) >= 16 and _is_high_confidence_secret_value(cval):
+                return True
+    return False
+
+
+def _is_safe_path_value(val: str, *, quoted: bool) -> bool:
+    if not PATH_VAL_RE.match(val) or any(ch.isspace() for ch in val):
+        return False
+    bare_slash = val.startswith("/") and not val.startswith("//")
+    rest = re.sub(r"^(?:[A-Za-z]:[\\/]+|~/|\.\./|\./|/+)", "", val)
+    segs = [s for s in re.split(r"[\\/]+", rest) if s]
+    if not segs:
+        return not quoted
+    for seg in segs:
+        if not _SAFE_PATH_SEG_RE.fullmatch(seg):
+            return False
+        if _HIGH_ENTROPY_SEG_RE.search(seg):
+            return False
+    if quoted and bare_slash:
+        if len(segs) == 1:
+            return bool(SAFE_FILENAME_VAL_RE.match(segs[0])) and not _is_high_confidence_secret_value(segs[0])
+    return True
+
+
 def is_safe_password_value(val: str, *, quoted: bool, weak_key: bool = False) -> bool:
     if PLACEHOLDER_VAL_RE.match(val):
         return True
-    if PATH_VAL_RE.match(val):
+    if _is_safe_path_value(val, quoted=quoted):
         return True
     if ENV_REF_RE.match(val):
         return True
@@ -862,6 +911,7 @@ def _scan_text_lines(
             or ("accountkey=" in line_l and has_azure_account_key(line))
             or ("bearer" in line_l and has_bearer_token(line))
             or ("basic" in line_l and has_basic_auth_secret(line))
+            or ("cookie" in line_l and has_cookie_secret(line))
         ):
             findings.append(f"{path_label}:{lineno} [LEAK-TOKEN] API token / JWT / Bearer / Basic / Cloud secret detected")
 

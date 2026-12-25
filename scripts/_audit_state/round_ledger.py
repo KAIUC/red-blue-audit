@@ -511,43 +511,43 @@ def check_ledger(
             tracked_b_ids.add(_normalize_b_id(raw_id))
 
     # F-03/B-03: verify final-plan disposition completeness, uniqueness & bilateral consistency
-    conflicting_dispositions: list[str] = []
-    missing_disposition_ids: list[str] = []
-    disposition_mismatches: list[dict[str, str]] = []
-    missing_disposition_table = False
+    conflicting_dispositions, missing_disposition_ids, disposition_mismatches = [], [], []
+    missing_disposition_table, missing_b_rounds = False, []
     if has_final and final_plan_text and not final_plan_empty:
         fp_info = parse_final_plan_dispositions(final_plan_text)
-        # F-03: new-protocol final draft must carry a disposition table whenever
-        # historical finding IDs exist; prose-only plans are rejected outright.
         if new_protocol and (hist_a_ids or hist_b_ids) and not fp_info["found"]:
             missing_disposition_table = True
         conflicting_dispositions = fp_info["conflicting_ids"]
-        latest_signed_disp: dict[str, str] = {}
-        latest_refined_ids: set[str] = set()
+        latest_signed_disp, latest_refined_ids, latest_disputed_ids = {}, set(), set()
         for n in sorted(round_files):
             if n < 2:
                 continue
-            pb = round_files[n].get("b")
-            if pb is None:
+            if not single_agent and "a" in round_files[n] and "b" not in round_files[n]:
+                missing_b_rounds.append(f"r{n}-agent-b.md")
                 continue
-            b_txt = _read_track(pb)
+            pb = round_files[n].get("b")
+            b_txt = _read_track(pb) if pb is not None else None
             if not b_txt:
                 continue
-            stbl = parse_signoff_table(b_txt)
-            for row in stbl["rows"]:
-                cat, disp = row["stance_category"], row["disposition"]
+            for row in parse_signoff_table(b_txt, expected_round=n)["rows"]:
+                nid, cat, disp = row["id"], row["stance_category"], row["disposition"]
                 if cat == "agree" and disp is not None:
-                    latest_signed_disp[row["id"]] = disp
-                    latest_refined_ids.discard(row["id"])
+                    latest_signed_disp[nid] = disp
+                    latest_refined_ids.discard(nid)
+                    latest_disputed_ids.discard(nid)
                 elif cat == "refine" and disp not in (None, "USER_DECIDE"):
-                    latest_signed_disp[row["id"]] = disp
-                    latest_refined_ids.add(row["id"])
+                    latest_signed_disp[nid] = disp
+                    latest_refined_ids.add(nid)
+                    latest_disputed_ids.discard(nid)
+                elif cat in ("dispute", "unfreeze") or disp == "USER_DECIDE":
+                    latest_disputed_ids.add(nid)
+                    latest_signed_disp.pop(nid, None)
+                    latest_refined_ids.discard(nid)
 
-        if fp_info["found"] or latest_signed_disp:
+        if fp_info["found"] or latest_signed_disp or latest_disputed_ids:
             all_hist_ids = hist_a_ids | hist_b_ids
             covered_disp_ids = set(fp_info["all_dispositions"])
-            missing_norm = (all_hist_ids - covered_disp_ids) | set(fp_info["invalid_disposition_ids"])
-            missing_disposition_ids = sorted(missing_norm)
+            missing_disposition_ids = sorted((all_hist_ids - covered_disp_ids) | set(fp_info["invalid_disposition_ids"]))
             for nid, signed_disp in sorted(latest_signed_disp.items()):
                 fp_disp = fp_info["dispositions"].get(nid)
                 if fp_disp is None or nid in fp_info["override_ids"]:
@@ -557,6 +557,13 @@ def check_ledger(
                     if fp_disp == signed_disp:
                         entry["reason"] = "missing_adopted_b_refine_token"
                     disposition_mismatches.append(entry)
+            for nid in sorted(latest_disputed_ids):
+                if nid not in fp_info["override_ids"]:
+                    disposition_mismatches.append({
+                        "id": nid, "signed_disposition": "DISPUTED",
+                        "final_plan_disposition": fp_info["dispositions"].get(nid) or "MISSING",
+                        "reason": "unresolved_dispute_requires_user_override",
+                    })
 
     def _display_sorted(missing_norm: set[str], display: dict[str, str]) -> list[str]:
         def _key(norm: str) -> tuple[int, int]:
@@ -585,6 +592,7 @@ def check_ledger(
         missing_r1 = []
     ok = bool(
         not missing_r1
+        and not missing_b_rounds
         and not incomplete_r1
         and target_file is not None
         and not missing_disposition_table
@@ -602,6 +610,8 @@ def check_ledger(
         ledger_status = "READ_ERROR"
     elif missing_r1:
         ledger_status = "MISSING_R1"
+    elif missing_b_rounds:
+        ledger_status = "MISSING_B_REPORT"
     elif incomplete_r1:
         ledger_status = "INCOMPLETE_R1"
     elif final_plan_empty:
@@ -618,27 +628,19 @@ def check_ledger(
         ledger_status = "OK"
 
     return {
-        "exchange_dir": str(exchange_dir),
-        "status": ledger_status,
-        "single_agent": single_agent,
+        "exchange_dir": str(exchange_dir), "status": ledger_status, "single_agent": single_agent,
         "missing_disposition_table": missing_disposition_table,
-        "r1_a_ids": sorted(r1_a_raw),
-        "r1_b_ids": sorted(r1_b_raw),
-        "missing_r1": missing_r1,
-        "incomplete_r1": incomplete_r1,
+        "r1_a_ids": sorted(r1_a_raw), "r1_b_ids": sorted(r1_b_raw),
+        "missing_r1": missing_r1, "missing_b_rounds": missing_b_rounds, "incomplete_r1": incomplete_r1,
         "target_file": target_file.name if target_file else None,
         "historical_files": [p.name for p in historical_files],
         "downstream_files": [target_file.name] if target_file else [],
-        "missing_a_ids": missing_a,
-        "missing_b_ids": missing_b,
+        "missing_a_ids": missing_a, "missing_b_ids": missing_b,
         "conflicting_dispositions": conflicting_dispositions,
         "missing_disposition_ids": missing_disposition_ids,
         "disposition_mismatches": disposition_mismatches,
-        "read_errors": read_errors,
-        "empty_final_plan": final_plan_empty,
-        "verify_mode": verify_mode,
-        "verify_diff_complete": verify_diff_complete,
-        "single_b_denied": single_b_denied,
-        "single_b_block_reasons": single_b_block_reasons,
+        "read_errors": read_errors, "empty_final_plan": final_plan_empty,
+        "verify_mode": verify_mode, "verify_diff_complete": verify_diff_complete,
+        "single_b_denied": single_b_denied, "single_b_block_reasons": single_b_block_reasons,
         "ok": ok,
     }

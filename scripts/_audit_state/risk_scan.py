@@ -9,6 +9,7 @@ import re
 from typing import Any, Optional
 
 from _audit_state.common import _is_within_root
+from _audit_state.risk_helpers import strip_comment_lines as _strip_comment_lines
 
 ENV_RISK_RULES = "RED_BLUE_AUDIT_RISK_RULES"
 MAX_SCAN_FILES = 40
@@ -166,21 +167,6 @@ def _normalize_rel_path(raw: Any, target_resolved: Optional[pathlib.Path] = None
     return "/".join(parts) if parts and not any(p in ("", ".", "..") for p in parts) else None
 
 
-def _strip_comment_lines(text: str) -> str:
-    kept, in_block = [], False
-    for line in text.splitlines():
-        s = line.lstrip()
-        if not s:
-            continue
-        if in_block:
-            in_block = "*/" not in s
-        elif s.startswith("/*"):
-            in_block = "*/" not in s[2:]
-        elif not s.startswith(("#", "//", "*", "*/", "--")):
-            kept.append(line)
-    return "\n".join(kept)
-
-
 def _path_risk_priority(rel: str, taxonomy: dict[str, dict[str, Any]]) -> int:
     prio = 2
     for sp in taxonomy.values():
@@ -260,13 +246,20 @@ def _scan_files(
             if any(p.search(text) for p in sp[key]):
                 (matched_soft if sp["severity"] == "soft" else matched_hard).add(cid)
 
+    norm_preloaded: Optional[dict[str, str]] = None
+    if preloaded_texts is not None:
+        norm_preloaded = {}
+        for rk, rtxt in preloaded_texts.items():
+            if (nrel := _normalize_rel_path(rk, t_res)) is not None:
+                norm_preloaded[nrel] = rtxt
+
     for rel in scanned_sources:
         parts = rel.split("/")
         source_files.append(rel)
         top_dirs.add(parts[0] if len(parts) > 1 else ".")
         _match("path_patterns", rel)
-        if preloaded_texts is not None and rel in preloaded_texts:
-            text = preloaded_texts[rel][:MAX_SCAN_BYTES]
+        if norm_preloaded is not None and rel in norm_preloaded:
+            text = norm_preloaded[rel][:MAX_SCAN_BYTES]
             source_lines += len(text.splitlines())
             _match("content_patterns", _strip_comment_lines(text))
             continue

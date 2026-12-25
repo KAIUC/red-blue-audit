@@ -10,7 +10,7 @@ CARD_SCHEMA_VERSION, DEFAULT_REPORT_BYTE_BUDGET, LARGE_REPO_REPORT_BYTE_BUDGET, 
 _CARD_FENCE_RE = re.compile(r"(?m)^[ \t]*```json:rba-card[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$", re.DOTALL)
 _CARD_OPEN_RE = re.compile(r"(?m)^[ \t]*```json:rba-card[ \t]*\r?(?:\n|$)")
 _ROUND_REPORT_RE = re.compile(r"^r([1-9]\d*)-agent-([ab])\.md$", re.IGNORECASE)
-_ID_RE = re.compile(r"^([AB])-?(\d{1,3})$", re.IGNORECASE)
+_ID_RE = re.compile(r"^(?:([AB])-(00[1-9]|0[1-9]\d?|[1-9]\d{0,2})|([AB])(0[1-9]|[1-9]))$", re.IGNORECASE)
 _FILE_LINE_RE = re.compile(r"^(.*?)(?:\s*[:：]\s*[Ll]?(\d+)(?:\s*[-–~]\s*[Ll]?(\d+))?)?$")
 _EVIDENCE_LOC_RE = re.compile(r"[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]{1,8}\s*[:：]\s*\d+|\bL\d+(?:\s*[-–]\s*L?\d+)?\b|第\s*\d+\s*行|[A-Za-z_][A-Za-z0-9_]*\(\)")
 _E1_OBS_RE = re.compile(r"^[\*`]*\[E1-OBS\][\*`]*\s*[:：\-—｜|]?\s*(.*)$")
@@ -24,6 +24,7 @@ _HIGH_RISK_TASK_RE = re.compile(
 _CORE_HARD_CATS = frozenset({"concurrency_lock", "auth_secret", "finance_migration_fsm", "atomic_io_injection"})
 _A_STATES = frozenset({"PENDING_B", "DISPUTED", "FROZEN", "REJECTED", "USER_DECIDE"})
 _AGREE_STANCES = frozenset({"同意", "认账", "同意/认账", "agree", "accept"})
+_REFINE_STANCES = frozenset({"补充细则", "refine"})
 _UNFREEZE_STANCES = frozenset({"解冻", "unfreeze"})
 _DISPUTE_STANCES = frozenset({"反驳", "源码反驳", "折中", "更优折中方案", "解冻", "待核实", "暂缓", "不同意", "refute", "compromise", "unfreeze", "disputed", "dispute", "partial"})
 _DISMISS_TOKENS = frozenset({"reject", "refute", "dispute", "disputed", "false_positive", "no_issue", "pass", "ok", "dismiss", "驳回", "反驳", "无问题", "误报", "不同意"})
@@ -45,7 +46,10 @@ def _norm_item_id(raw: Any) -> Optional[str]:
     if not isinstance(raw, str):
         return None
     m = _ID_RE.fullmatch(raw.strip().strip("`*[]（）() "))
-    return f"{m.group(1).upper()}-{int(m.group(2))}" if m else None
+    if not m:
+        return None
+    letter = (m.group(1) or m.group(3)).upper()
+    return f"{letter}-{int(m.group(2) or m.group(4))}"
 
 
 def _norm_severity_bucket(raw: Any) -> str:
@@ -130,7 +134,7 @@ def extract_rba_card(
     sv, rnd, agent, verdict, findings = data.get("schema_version"), data.get("round"), data.get("agent"), data.get("verdict"), data.get("findings")
     for cond, err in (
         (type(sv) is not int or sv != CARD_SCHEMA_VERSION, "invalid_schema_version"),
-        (type(rnd) is not int or rnd not in (1, 2), "invalid_round"),
+        (type(rnd) is not int or rnd < 1, "invalid_round"),
         (expected_round is not None and rnd != expected_round, "round_mismatch"),
         (not isinstance(agent, str) or agent.strip().lower() not in ("a", "b"), "invalid_agent"),
         (not isinstance(verdict, str) or verdict.strip().lower() not in ("pass", "blocked"), "invalid_verdict"),
@@ -149,7 +153,8 @@ def extract_rba_card(
             return _card_fail("invalid_finding_item")
         if rnd == 1 and "agree_with" in item:
             return _card_fail("r1_agree_with_forbidden", protocol_error="r1_agree_with_forbidden")
-        if not isinstance(item.get("id"), str) or not item["id"].strip():
+        norm_id = _norm_item_id(item.get("id"))
+        if norm_id is None:
             return _card_fail("invalid_finding_id")
         norm_item = dict(item)
         for fld in _FINDING_STR_FIELDS:
@@ -157,6 +162,7 @@ def extract_rba_card(
             if val is not None and not isinstance(val, str):
                 return _card_fail(f"invalid_finding_field:{fld}")
             norm_item[fld] = "" if val is None else val.strip()
+        norm_item["id"] = norm_id
         if require_finding_details:
             sev_l = norm_item["severity"].lower()
             if not sev_l or sev_l not in _VALID_SEVERITIES:
@@ -290,10 +296,10 @@ def extract_a_card_manifest(a_text: str) -> tuple[bool, dict[str, str], set[str]
     return has_states, pending, frozen
 
 
-def extract_b_card_signoff_rows(b_text: str) -> list[dict[str, Any]]:
-    """Convert a valid R2 Agent-B card into sign-off table rows (strict stance/evidence/disp)."""
-    res = extract_rba_card(b_text, expected_round=2)
-    if not res["valid"] or res["card"]["agent"] != "b":
+def extract_b_card_signoff_rows(b_text: str, *, expected_round: Optional[int] = None) -> list[dict[str, Any]]:
+    """Convert a valid R2+ Agent-B card into sign-off table rows (strict stance/evidence/disp)."""
+    res = extract_rba_card(b_text, expected_round=expected_round)
+    if not res["valid"] or res["card"]["agent"] != "b" or res["card"]["round"] < 2:
         return []
     rows: list[dict[str, Any]] = []
     for it in res["card"]["findings"]:
@@ -301,7 +307,16 @@ def extract_b_card_signoff_rows(b_text: str) -> list[dict[str, Any]]:
             continue
         stance_raw = str(it.get("stance") or it.get("agree_with") or "").strip().strip("`*[] ")
         s_low = stance_raw.lower()
-        stance_cat = "agree" if (stance_raw in _AGREE_STANCES or s_low in _AGREE_STANCES) else ("unfreeze" if (stance_raw in _UNFREEZE_STANCES or s_low in _UNFREEZE_STANCES) else ("dispute" if (stance_raw in _DISPUTE_STANCES or s_low in _DISPUTE_STANCES) else "invalid"))
+        if stance_raw in _AGREE_STANCES or s_low in _AGREE_STANCES:
+            stance_cat = "agree"
+        elif stance_raw in _UNFREEZE_STANCES or s_low in _UNFREEZE_STANCES:
+            stance_cat = "unfreeze"
+        elif stance_raw in _REFINE_STANCES or s_low in _REFINE_STANCES:
+            stance_cat = "refine"
+        elif stance_raw in _DISPUTE_STANCES or s_low in _DISPUTE_STANCES:
+            stance_cat = "dispute"
+        else:
+            stance_cat = "invalid"
         ev_raw, fl_raw = str(it.get("evidence") or "").strip(), str(it.get("file_line") or "").strip()
         ev = ev_raw if _is_valid_evidence(ev_raw) else (fl_raw if _is_valid_evidence(fl_raw) else (ev_raw or fl_raw))
         disp_raw = str(it.get("disposition") or "").strip()
