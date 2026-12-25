@@ -290,11 +290,13 @@ class _SyncTransaction:
             orig = orphan_path.read_bytes()
         except OSError as exc:
             raise SyncError(f"Failed to backup orphan before delete {rel_posix}: {exc}") from exc
+        # WAL: register backup BEFORE unlinking so interruption (e.g. KeyboardInterrupt)
+        # during/after unlink() always triggers idempotent recovery in rollback().
+        self._deleted_orphans.append((orphan_path, rel_posix, orig))
         try:
             orphan_path.unlink()
         except OSError as exc:
             raise SyncError(f"Failed to delete orphan {rel_posix}: {exc}") from exc
-        self._deleted_orphans.append((orphan_path, rel_posix, orig))
 
     def rollback(self) -> list[str]:
         if self.rolled_back:
@@ -305,8 +307,16 @@ class _SyncTransaction:
         for orphan_path, rel_posix, orig_bytes in reversed(self._deleted_orphans):
             try:
                 _ensure_safe_target_path(self.target_root, rel_posix, expect_dir=False)
+                if orphan_path.is_file() and orphan_path.read_bytes() == orig_bytes:
+                    continue
                 orphan_path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write_bytes(orphan_path, orig_bytes, f"rollback orphan {rel_posix}")
+                _atomic_write_bytes(
+                    orphan_path,
+                    orig_bytes,
+                    f"rollback orphan {rel_posix}",
+                    target_root=self.target_root,
+                    rel_posix=rel_posix,
+                )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"restore orphan {rel_posix}: {exc}")
 

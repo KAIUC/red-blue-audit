@@ -10,25 +10,24 @@ import sys
 from typing import Any, Optional
 
 from _audit_state.common import (
-    MAX_VERIFY_VERSION, TASK_SLUG_FIELD_RE, VERIFY_SUBDIR_RE, _normalize_path_key, _read_cached,
-    resolve_exchange_root,
+    MAX_VERIFY_VERSION, VERIFY_SUBDIR_RE, _normalize_path_key, _read_cached, resolve_exchange_root,
 )
 from _audit_state.dir_snapshot import DirSnapshot, build_dir_snapshot
 from _audit_state.round_parse import (
-    HEADING_LINE_RE, ID_ANCHOR_RE, ID_B_RE, ROUND_FILE_RE, _A_STATE_TOKEN_RE, _DISPOSITION_MAP,
-    _extract_a_pending_manifest, _extract_ids_in_order, _extract_verify_version,
-    _format_gap_ranges, _has_explicit_dispute_token, _has_review_incomplete_marker,
-    _is_new_protocol_task, _is_refine_sign_off_line, _is_sign_off_line, _is_single_agent_task,
-    _is_verify_exchange_dir, _normalize_b_id, _parse_verify_verdict, _r1_b_has_blind_proof,
-    _resolve_verify_review_tier, _task_fix_used, _task_meta_area, _task_review_layout,
-    _task_verify_mode, parse_id_anchor, parse_signoff_table,
+    HEADING_LINE_RE, ID_ANCHOR_RE, ID_B_RE, ROUND_FILE_RE, _extract_a_pending_manifest,
+    _extract_ids_in_order, _extract_verify_version, _format_gap_ranges, _has_explicit_dispute_token,
+    _has_review_incomplete_marker, _is_new_protocol_task, _is_refine_sign_off_line, _is_sign_off_line,
+    _is_single_agent_task, _is_verify_exchange_dir, _normalize_b_id, _parse_verify_verdict,
+    _r1_b_has_blind_proof, _resolve_verify_review_tier, _task_fix_used, _task_review_layout,
+    _task_verify_mode, parse_signoff_table,
 )
 from _audit_state.round_ledger import (
     _resolve_single_b_verify_policy, _resolve_verify_diff_complete, check_ledger,
 )
 from _audit_state.status_helpers import (
-    TASK_PATH_DECOR_STRIP, TASK_TARGET_RE, _has_pending_impl_stage, _has_pending_publish,
-    find_active_exchange_dirs, validate_final_plan_anomalies,
+    TASK_PATH_DECOR_STRIP, TASK_TARGET_RE, _VERIFY_VER_RE, _extract_target_from_dir,
+    _frozen_ids_actionable_in_a, _has_pending_impl_stage, _has_pending_publish,
+    validate_final_plan_anomalies, validate_round_identity_anchor,
 )
 
 DISPUTE_HEADER_RE = re.compile(r"仍有\s*\d+\s*项")
@@ -37,49 +36,6 @@ _GENERIC_EMPTY_BODY_RE = re.compile(
     r"^(?:见以上汇总|见上|同上|如上|略|无|ok|done|已阅|同意|全部同意|无异议)[。！!.\s]*$",
     re.IGNORECASE,
 )
-# F-02: line-scan token boundary for A-state lines ('A-01 高 FROZEN 驳回') --
-# token-split then exact map hits only (never substring-matches unknown words).
-_DISP_LINE_TOKEN_RE = re.compile(r"[^0-9A-Za-z_\u4e00-\u9fff]+")
-
-
-def _frozen_ids_actionable_in_a(a_text: str, frozen_ids: set[str]) -> list[str]:
-    """Return FROZEN IDs in a_text whose disposition is not unambiguously REJECT/DEFER."""
-    if not frozen_ids:
-        return []
-    id_disps: dict[str, set[str]] = {nid: set() for nid in frozen_ids}
-    for ln in a_text.splitlines():
-        if not _A_STATE_TOKEN_RE.search(ln):
-            continue
-        ids = _extract_ids_in_order(ln, ref_only=True)
-        matched = [nid for nid in ids if nid in id_disps]
-        if not matched:
-            continue
-        disps = _extract_dispositions_in_line(ln)
-        for nid in matched:
-            id_disps[nid].update(disps)
-    actionable: list[str] = []
-    for nid in sorted(frozen_ids):
-        disps = id_disps[nid]
-        if not disps or any(d not in ("REJECT", "DEFER") for d in disps):
-            actionable.append(nid)
-    return actionable
-
-
-def _extract_dispositions_in_line(line: str) -> set[str]:
-    """F-02: line-scan variant for A-state lines ('A-01 高 FROZEN 驳回'): split into
-    word tokens, then exact _DISPOSITION_MAP hits only (never substring-matches
-    unknown words like '暂不实施')."""
-    found: set[str] = set()
-    for tok in _DISP_LINE_TOKEN_RE.split(line):
-        if not tok:
-            continue
-        if tok in _DISPOSITION_MAP:
-            found.add(_DISPOSITION_MAP[tok])
-            continue
-        low = tok.lower()
-        if low in _DISPOSITION_MAP:
-            found.add(_DISPOSITION_MAP[low])
-    return found
 
 
 def inspect_exchange_status(
@@ -245,21 +201,6 @@ def inspect_exchange_status(
         non_empty_lines = [ln.strip() for ln in b_lines if ln.strip()]
         head3 = "\n".join(non_empty_lines[:3])
 
-        # F-09/B-06: context-bound identity anchor validation (stage, round k, trusted task & A/B equality)
-        actual_stage = exchange_dir.name if VERIFY_SUBDIR_RE.match(exchange_dir.name) else "design"
-        trusted_task: Optional[str] = None
-        task_anchor = parse_id_anchor(task_text)
-        if task_anchor is not None:
-            trusted_task = task_anchor["task"]
-        else:
-            for tln in task_text.splitlines():
-                tm = TASK_SLUG_FIELD_RE.search(tln)
-                if tm:
-                    cand_t = tm.group(1).strip().strip("`*_ ")
-                    if cand_t and not (cand_t.startswith("<") and cand_t.endswith(">")):
-                        trusted_task = cand_t
-                        break
-
         a_has_states_ctx, a_pending_sev_ctx, a_frozen_ctx = _extract_a_pending_manifest(a_text)
         table_ctx = (
             parse_signoff_table(b_text, expected_round=k)
@@ -279,55 +220,12 @@ def inspect_exchange_status(
             or table_ctx["has_4col_row"]
             or expected_anchor is not None
         )
-
-        a_anchor = parse_id_anchor(a_text)
-        b_anchor = parse_id_anchor(b_text)
-        exp_anchor = parse_id_anchor(expected_anchor) if expected_anchor else a_anchor
-        anchor_check: dict[str, Any] = {
-            "expected_stage": actual_stage,
-            "expected_round": k,
-            "trusted_task": trusted_task,
-            "expected": exp_anchor,
-            "a_actual": a_anchor,
-            "actual": b_anchor,
-            "matched": True,
-            "mismatch_reason": None,
-        }
-
-        def _fail_anchor(reason: str) -> None:
-            if anchor_check["matched"]:
-                anchor_check["matched"] = False
-                anchor_check["mismatch_reason"] = reason
-            anomalies.append(f"Identity anchor mismatch: {reason}")
-
-        any_anchor_present = (a_anchor is not None) or (b_anchor is not None) or (expected_anchor is not None)
-        if is_new_protocol_r2 or any_anchor_present:
-            if expected_anchor is not None and exp_anchor is None:
-                _fail_anchor("provided --expected-anchor is malformed")
-            if is_new_protocol_r2 and a_anchor is None and exp_anchor is None:
-                _fail_anchor("Agent A missing required [ID-ANCHOR] header for structured R2+ round")
-            if b_anchor is None and (is_new_protocol_r2 or a_anchor is not None or exp_anchor is not None):
-                _fail_anchor("Agent B reply missing required [ID-ANCHOR] header")
-            if a_anchor is None and b_anchor is not None and expected_anchor is None:
-                _fail_anchor("Agent A missing [ID-ANCHOR] while Agent B provided one")
-
-            for who, anc in (("Agent A", a_anchor), ("Agent B", b_anchor)):
-                if anc is None:
-                    continue
-                if anc["round"] != k:
-                    _fail_anchor(f"{who} anchor round R{anc['round']} != current round R{k}")
-                if anc["stage"] != actual_stage:
-                    _fail_anchor(f"{who} anchor stage {anc['stage']!r} != actual stage {actual_stage!r}")
-                if trusted_task is not None and anc["task"] != trusted_task:
-                    _fail_anchor(f"{who} anchor task {anc['task']!r} != trusted task {trusted_task!r}")
-
-            if exp_anchor is not None and b_anchor is not None:
-                for field in ("task", "stage", "round", "digest"):
-                    if b_anchor.get(field) != exp_anchor.get(field):
-                        _fail_anchor(
-                            f"field '{field}' mismatch (expected {exp_anchor.get(field)!r}, got {b_anchor.get(field)!r})"
-                        )
-                        break
+        anchor_check, anchor_anoms = validate_round_identity_anchor(
+            exchange_dir=exchange_dir, k=k, task_text=task_text,
+            a_text=a_text, b_text=b_text, expected_anchor=expected_anchor,
+            is_new_protocol_r2=is_new_protocol_r2,
+        )
+        anomalies.extend(anchor_anoms)
 
         if k == 1:
             from _audit_state import card_render
@@ -756,6 +654,164 @@ def inspect_exchange_status(
         "single_b_denied": single_b_denied,
         "single_b_block_reasons": single_b_block_reasons,
     }
+
+
+def _is_final_plan_clean(
+    directory: pathlib.Path,
+    task_text: str,
+    *,
+    parent_new_protocol: bool = False,
+) -> bool:
+    """Single-source-of-truth finality gate reusing inspect_exchange_status and check_ledger."""
+    fp = directory / "final-plan.md"
+    try:
+        if not fp.is_file() or not fp.read_text(encoding="utf-8-sig").strip():
+            return False
+    except (OSError, UnicodeDecodeError):
+        return False
+    snap = build_dir_snapshot(directory)
+    if not snap.is_dir or snap.error is not None:
+        return False
+    has_round_files = any(ent.is_file and ROUND_FILE_RE.fullmatch(ent.name) for ent in snap.entries)
+    if not has_round_files and not _is_new_protocol_task(task_text) and not parent_new_protocol:
+        return True
+    shared_cache: dict[pathlib.Path, Optional[str]] = {}
+    st_info = inspect_exchange_status(directory, file_cache=shared_cache, dir_snapshot=snap)
+    if (
+        st_info.get("anomalies")
+        or st_info.get("decision") != "FINAL_PLAN_EXISTS"
+        or st_info.get("single_b_denied")
+        or st_info.get("verify_budget_exhausted")
+    ):
+        return False
+    led = check_ledger(directory, file_cache=shared_cache, dir_snapshot=snap)
+    if not (led.get("ok") and not led.get("single_b_denied")):
+        return False
+    hist_dec = (st_info.get("b_analysis") or {}).get("historical_decision")
+    if st_info.get("is_verify_dir"):
+        return hist_dec in ("VERIFY_PASS", "VERIFY_PASS_NO_FIX_NEEDED")
+    return hist_dec not in ("WAIT_B", "R1_INCOMPLETE_REVIEW", "VERIFY_PENDING", "VERIFY_BLOCKED")
+
+
+def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) -> list[pathlib.Path]:
+    """Find active exchange dirs, letting verify-vN inherit parent target identity and outrank parent mtime."""
+    if not root.is_dir():
+        return []
+    want = _normalize_path_key(str(target_project.resolve()))
+    # Records: (session_key, is_verify, ver_num, mt, candidate)
+    raw_matches: list[tuple[pathlib.Path, int, int, float, pathlib.Path]] = []
+
+    def _matches_target(candidate: pathlib.Path, text: str, parent_session: Optional[pathlib.Path]) -> bool:
+        found_raw = _extract_target_from_dir(candidate, task_text=text)
+        if not found_raw and parent_session is not None:
+            found_raw = _extract_target_from_dir(parent_session)
+        if not found_raw:
+            return False
+        try:
+            found_resolved = str(pathlib.Path(found_raw).resolve())
+        except OSError:
+            found_resolved = found_raw
+        return _normalize_path_key(found_resolved) == want
+
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.startswith("_"):
+            continue
+        child_task_file = child / "00-task.md"
+        child_text = ""
+        has_child_task = child_task_file.is_file()
+        if has_child_task:
+            try:
+                child_text = child_task_file.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                has_child_task = False
+        child_new_proto = _is_new_protocol_task(child_text) if has_child_task else False
+        parent_pending_publish = _has_pending_publish(child_text) if has_child_task else False
+        parent_pending_impl = _has_pending_impl_stage(child_text) if has_child_task else False
+
+        try:
+            sub_children = sorted(child.iterdir())
+        except OSError:
+            sub_children = []
+        verify_subs = [
+            s for s in sub_children
+            if not s.name.startswith("_") and s.is_dir() and VERIFY_SUBDIR_RE.match(s.name)
+        ]
+
+        clean_verify_cache: dict[pathlib.Path, bool] = {}
+        max_clean_verify_ver = 0
+        for sub in verify_subs:
+            if not (sub / "final-plan.md").is_file():
+                continue
+            sub_tf = sub / "00-task.md"
+            sub_txt = ""
+            if sub_tf.is_file():
+                try:
+                    sub_txt = sub_tf.read_text(encoding="utf-8-sig", errors="replace")
+                except OSError:
+                    sub_txt = ""
+            is_clean = (
+                not _has_pending_impl_stage(sub_txt)
+                and not _has_pending_publish(sub_txt)
+                and _is_final_plan_clean(sub, sub_txt, parent_new_protocol=child_new_proto)
+            )
+            clean_verify_cache[sub] = is_clean
+            if is_clean:
+                vm = _VERIFY_VER_RE.fullmatch(sub.name)
+                if vm:
+                    max_clean_verify_ver = max(max_clean_verify_ver, int(vm.group(1)))
+
+        if has_child_task and _matches_target(child, child_text, None):
+            child_excluded = False
+            if (child / "final-plan.md").exists():
+                if not (parent_pending_impl or parent_pending_publish):
+                    child_excluded = _is_final_plan_clean(child, child_text)
+                elif not parent_pending_publish:
+                    child_excluded = max_clean_verify_ver > 0
+            if not child_excluded:
+                try:
+                    mt = child.stat().st_mtime
+                except OSError:
+                    mt = 0.0
+                raw_matches.append((child, 0, 0, mt, child))
+
+        for sub in verify_subs:
+            sub_tf = sub / "00-task.md"
+            if not sub_tf.is_file():
+                continue
+            try:
+                sub_txt = sub_tf.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            if not _matches_target(sub, sub_txt, child):
+                continue
+            vm = _VERIFY_VER_RE.fullmatch(sub.name)
+            v_num = int(vm.group(1)) if vm else 0
+            if v_num > 0 and v_num < max_clean_verify_ver:
+                continue
+            sub_pending_impl = _has_pending_impl_stage(sub_txt)
+            sub_pending_publish = _has_pending_publish(sub_txt)
+            if (sub / "final-plan.md").exists() and not (sub_pending_impl or sub_pending_publish):
+                is_clean = clean_verify_cache.get(sub)
+                if is_clean is None:
+                    is_clean = _is_final_plan_clean(sub, sub_txt, parent_new_protocol=child_new_proto)
+                if is_clean:
+                    continue
+            try:
+                mt = sub.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            raw_matches.append((child, 1 if vm else 0, v_num, mt, sub))
+
+    session_max_mt: dict[pathlib.Path, float] = {}
+    for sess_dir, _is_v, _v_num, mt, _cand in raw_matches:
+        if mt > session_max_mt.get(sess_dir, -1.0):
+            session_max_mt[sess_dir] = mt
+
+    raw_matches.sort(
+        key=lambda item: (session_max_mt[item[0]], item[1], item[2], item[3]),
+        reverse=True,
+    )
+    return [item[4] for item in raw_matches]
 
 
 def cmd_check_round(args: argparse.Namespace) -> int:

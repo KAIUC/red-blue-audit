@@ -1,4 +1,4 @@
-"""Active exchange directory discovery (with verify-vN parent inheritance) and final-plan integrity checks."""
+"""Pure lower-layer helpers for exchange metadata, anchor checks, and final-plan anomaly validation."""
 
 from __future__ import annotations
 
@@ -7,12 +7,12 @@ import pathlib
 import re
 from typing import Any, Optional
 
-from _audit_state.common import VERIFY_SUBDIR_RE, _normalize_path_key
+from _audit_state.common import TASK_SLUG_FIELD_RE, VERIFY_SUBDIR_RE
 from _audit_state.round_parse import (
-    ROUND_FILE_RE, _extract_ids_in_order, _is_new_protocol_task, _is_single_agent_task,
-    _parse_verify_verdict, _task_meta_area,
+    _A_STATE_TOKEN_RE, _DISPOSITION_MAP, _extract_ids_in_order, _parse_verify_verdict,
+    _task_meta_area, parse_id_anchor,
 )
-from _audit_state.round_ledger import check_ledger, parse_final_plan_dispositions
+from _audit_state.round_ledger import parse_final_plan_dispositions
 
 _STAGE_PENDING_IMPL_RE = re.compile(
     r"stage[*_`\s]*[=：:][\s*_`]*pending_impl(?![A-Za-z0-9_])", re.IGNORECASE
@@ -28,6 +28,9 @@ TASK_TARGET_RE = re.compile(
 )
 TASK_PATH_DECOR_STRIP = "*：: \t`"
 _VERIFY_VER_RE = re.compile(r"^verify-v([1-9]\d*)$")
+# F-02: line-scan token boundary for A-state lines ('A-01 高 FROZEN 驳回') --
+# token-split then exact map hits only (never substring-matches unknown words).
+_DISP_LINE_TOKEN_RE = re.compile(r"[^0-9A-Za-z_\u4e00-\u9fff]+")
 
 
 def _has_pending_impl_stage(task_text: str) -> bool:
@@ -66,121 +69,119 @@ def _extract_target_from_dir(directory: pathlib.Path, task_text: Optional[str] =
     return ""
 
 
-def _is_final_plan_clean(directory: pathlib.Path, task_text: str) -> bool:
-    """Only allow final-plan.md to exclude a session when ledger, round files, and rba-cards are all clean."""
-    fp = directory / "final-plan.md"
-    try:
-        if not fp.is_file() or not fp.read_text(encoding="utf-8-sig").strip():
-            return False
-    except (OSError, UnicodeDecodeError):
-        return False
-    from _audit_state import card_parse
-    single_agent = _is_single_agent_task(task_text)
-    a_rounds, b_rounds = [], []
-    try:
-        entries = list(directory.iterdir())
-    except OSError:
-        return False
-    for ent in entries:
-        m = ROUND_FILE_RE.fullmatch(ent.name) if ent.is_file() else None
-        if not m:
+def _extract_dispositions_in_line(line: str) -> set[str]:
+    """F-02: token-split A-state line and collect exact _DISPOSITION_MAP hits only."""
+    found: set[str] = set()
+    for tok in _DISP_LINE_TOKEN_RE.split(line):
+        if not tok:
             continue
-        rnum, agent = int(m.group(1)), m.group(2).lower()
-        (a_rounds if agent == "a" else b_rounds).append(rnum)
-        try:
-            txt = ent.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError):
-            return False
-        if not txt.strip() or (
-            "json:rba-card" in txt and not card_parse.extract_rba_card(txt, expected_round=rnum)["valid"]
-        ):
-            return False
-    if not a_rounds and not b_rounds and not _is_new_protocol_task(task_text):
-        return True
-    if not single_agent and (max(a_rounds) if a_rounds else 0) > (max(b_rounds) if b_rounds else 0):
-        return False
-    led = check_ledger(directory)
-    return bool(led.get("ok") and not led.get("single_b_denied"))
+        if tok in _DISPOSITION_MAP:
+            found.add(_DISPOSITION_MAP[tok])
+            continue
+        low = tok.lower()
+        if low in _DISPOSITION_MAP:
+            found.add(_DISPOSITION_MAP[low])
+    return found
 
 
-def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) -> list[pathlib.Path]:
-    """Find active exchange dirs, letting verify-vN inherit parent target identity and outrank parent mtime."""
-    if not root.is_dir():
+def _frozen_ids_actionable_in_a(a_text: str, frozen_ids: set[str]) -> list[str]:
+    """Return FROZEN IDs in a_text whose disposition is not unambiguously REJECT/DEFER."""
+    if not frozen_ids:
         return []
-    want = _normalize_path_key(str(target_project.resolve()))
-    # Records: (session_key, is_verify, ver_num, mt, candidate)
-    raw_matches: list[tuple[pathlib.Path, int, int, float, pathlib.Path]] = []
-
-    def _check_dir(candidate: pathlib.Path, *, parent_session: Optional[pathlib.Path] = None) -> None:
-        task_file = candidate / "00-task.md"
-        if not task_file.is_file():
-            return
-        try:
-            text = task_file.read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            return
-        found_raw = _extract_target_from_dir(candidate, task_text=text)
-        if not found_raw and parent_session is not None:
-            found_raw = _extract_target_from_dir(parent_session)
-        if not found_raw:
-            return
-        try:
-            found_resolved = str(pathlib.Path(found_raw).resolve())
-        except OSError:
-            found_resolved = found_raw
-        if _normalize_path_key(found_resolved) != want:
-            return
-        pending_impl = _has_pending_impl_stage(text)
-        pending_publish = _has_pending_publish(text)
-        if (candidate / "final-plan.md").exists():
-            if not (pending_impl or pending_publish):
-                if _is_final_plan_clean(candidate, text):
-                    return
-            elif not pending_publish:
-                try:
-                    for sub in candidate.iterdir():
-                        if sub.is_dir() and VERIFY_SUBDIR_RE.match(sub.name) and (sub / "final-plan.md").is_file():
-                            sub_task = sub / "00-task.md"
-                            sub_txt = sub_task.read_text(encoding="utf-8-sig", errors="replace") if sub_task.is_file() else ""
-                            if _is_final_plan_clean(sub, sub_txt):
-                                return
-                except OSError:
-                    pass
-        try:
-            mt = candidate.stat().st_mtime
-        except OSError:
-            mt = 0.0
-        vm = _VERIFY_VER_RE.fullmatch(candidate.name) if parent_session is not None else None
-        is_v = 1 if vm else 0
-        v_num = int(vm.group(1)) if vm else 0
-        sess_dir = parent_session if parent_session is not None else candidate
-        raw_matches.append((sess_dir, is_v, v_num, mt, candidate))
-
-    for child in root.iterdir():
-        if not child.is_dir() or child.name.startswith("_"):
+    id_disps: dict[str, set[str]] = {nid: set() for nid in frozen_ids}
+    for ln in a_text.splitlines():
+        if not _A_STATE_TOKEN_RE.search(ln):
             continue
-        _check_dir(child)
-        try:
-            sub_children = sorted(child.iterdir())
-        except OSError:
+        ids = _extract_ids_in_order(ln, ref_only=True)
+        matched = [nid for nid in ids if nid in id_disps]
+        if not matched:
             continue
-        for sub in sub_children:
-            if sub.name.startswith("_"):
+        disps = _extract_dispositions_in_line(ln)
+        for nid in matched:
+            id_disps[nid].update(disps)
+    actionable: list[str] = []
+    for nid in sorted(frozen_ids):
+        disps = id_disps[nid]
+        if not disps or any(d not in ("REJECT", "DEFER") for d in disps):
+            actionable.append(nid)
+    return actionable
+
+
+def validate_round_identity_anchor(
+    *,
+    exchange_dir: pathlib.Path,
+    k: int,
+    task_text: str,
+    a_text: str,
+    b_text: str,
+    expected_anchor: Optional[str],
+    is_new_protocol_r2: bool,
+) -> tuple[dict[str, Any], list[str]]:
+    """F-09/B-06: context-bound identity anchor validation (stage, round k, trusted task & A/B equality)."""
+    actual_stage = exchange_dir.name if VERIFY_SUBDIR_RE.match(exchange_dir.name) else "design"
+    trusted_task: Optional[str] = None
+    task_anchor = parse_id_anchor(task_text)
+    if task_anchor is not None:
+        trusted_task = task_anchor["task"]
+    else:
+        for tln in task_text.splitlines():
+            tm = TASK_SLUG_FIELD_RE.search(tln)
+            if tm:
+                cand_t = tm.group(1).strip().strip("`*_ ")
+                if cand_t and not (cand_t.startswith("<") and cand_t.endswith(">")):
+                    trusted_task = cand_t
+                    break
+
+    a_anchor = parse_id_anchor(a_text)
+    b_anchor = parse_id_anchor(b_text)
+    exp_anchor = parse_id_anchor(expected_anchor) if expected_anchor else a_anchor
+    anchor_check: dict[str, Any] = {
+        "expected_stage": actual_stage,
+        "expected_round": k,
+        "trusted_task": trusted_task,
+        "expected": exp_anchor,
+        "a_actual": a_anchor,
+        "actual": b_anchor,
+        "matched": True,
+        "mismatch_reason": None,
+    }
+    anchor_anomalies: list[str] = []
+
+    def _fail_anchor(reason: str) -> None:
+        if anchor_check["matched"]:
+            anchor_check["matched"] = False
+            anchor_check["mismatch_reason"] = reason
+        anchor_anomalies.append(f"Identity anchor mismatch: {reason}")
+
+    any_anchor_present = (a_anchor is not None) or (b_anchor is not None) or (expected_anchor is not None)
+    if is_new_protocol_r2 or any_anchor_present:
+        if expected_anchor is not None and exp_anchor is None:
+            _fail_anchor("provided --expected-anchor is malformed")
+        if is_new_protocol_r2 and a_anchor is None and exp_anchor is None:
+            _fail_anchor("Agent A missing required [ID-ANCHOR] header for structured R2+ round")
+        if b_anchor is None and (is_new_protocol_r2 or a_anchor is not None or exp_anchor is not None):
+            _fail_anchor("Agent B reply missing required [ID-ANCHOR] header")
+        if a_anchor is None and b_anchor is not None and expected_anchor is None:
+            _fail_anchor("Agent A missing [ID-ANCHOR] while Agent B provided one")
+
+        for who, anc in (("Agent A", a_anchor), ("Agent B", b_anchor)):
+            if anc is None:
                 continue
-            if sub.is_dir() and VERIFY_SUBDIR_RE.match(sub.name):
-                _check_dir(sub, parent_session=child)
+            if anc["round"] != k:
+                _fail_anchor(f"{who} anchor round R{anc['round']} != current round R{k}")
+            if anc["stage"] != actual_stage:
+                _fail_anchor(f"{who} anchor stage {anc['stage']!r} != actual stage {actual_stage!r}")
+            if trusted_task is not None and anc["task"] != trusted_task:
+                _fail_anchor(f"{who} anchor task {anc['task']!r} != trusted task {trusted_task!r}")
 
-    session_max_mt: dict[pathlib.Path, float] = {}
-    for sess_dir, _is_v, _v_num, mt, _cand in raw_matches:
-        prev_mt = session_max_mt.get(sess_dir, -1.0)
-        if mt > prev_mt:
-            session_max_mt[sess_dir] = mt
-
-    raw_matches.sort(
-        key=lambda item: (session_max_mt[item[0]], item[1], item[2], item[3]),
-        reverse=True,
-    )
-    return [item[4] for item in raw_matches]
+        if exp_anchor is not None and b_anchor is not None:
+            for field in ("task", "stage", "round", "digest"):
+                if b_anchor.get(field) != exp_anchor.get(field):
+                    _fail_anchor(
+                        f"field '{field}' mismatch (expected {exp_anchor.get(field)!r}, got {b_anchor.get(field)!r})"
+                    )
+                    break
+    return anchor_check, anchor_anomalies
 
 
 def validate_final_plan_anomalies(

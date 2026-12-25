@@ -34,10 +34,10 @@ import wait_signals as ws  # noqa: E402
 import audit_state as st  # noqa: E402
 from _audit_state import (  # noqa: E402
     baseline,
+    baseline_helpers,
     diff_helpers,
     dir_snapshot,
     round_status,
-    status_helpers,
 )
 
 
@@ -327,7 +327,7 @@ class TestRound1ReviewHardeningRegressions(unittest.TestCase):
             _write_lf(ex_clean / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
             _write_lf(ex_clean / "final-plan.md", "# Final clean plan\n")
 
-            found = {p.resolve() for p in status_helpers.find_active_exchange_dirs(root, target)}
+            found = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target)}
             self.assertIn(ex_miss_b.resolve(), found)
             self.assertIn(ex_bad_card.resolve(), found)
             self.assertIn(ex_bad_ledger.resolve(), found)
@@ -481,6 +481,278 @@ class TestRound1ReviewHardeningRegressions(unittest.TestCase):
             self.assertTrue(info["overwrite_guards"]["current_b_exists"])
             self.assertFalse(info["overwrite_guards"]["next_a_exists"])
             self.assertFalse(info["overwrite_guards"]["final_plan_exists"])
+
+
+class TestRound2AttackPremiseRegressions(unittest.TestCase):
+    """Offline regressions for Round 2 Attack-the-Premise fixes (items 1, 3, 4, 5)."""
+
+    def test_find_active_reuses_full_status_and_retains_pending_or_blocked_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "exchange"
+            target = pathlib.Path(td) / "proj"
+            target.mkdir()
+            parent_hdr = (
+                f"protocol=v2\n审查端数：2\nstage=pending_impl\n"
+                f"- **目标项目绝对路径**：`{target}`\n"
+            )
+
+            # Case 1: verify-v1 has both A/B reports + final-plan.md, but verdict is PENDING -> stays active!
+            sess_pend = root / "2026-12-25-verify-pending"
+            v1_pend = sess_pend / "verify-v1"
+            _write_lf(sess_pend / "00-task.md", parent_hdr)
+            _write_lf(sess_pend / "r1-agent-a.md", "无发现\n")
+            _write_lf(sess_pend / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+            _write_lf(sess_pend / "final-plan.md", "# Design Final\n")
+            _write_lf(v1_pend / "00-task.md", "protocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\n")
+            _write_lf(v1_pend / "r1-agent-a.md", "改后复验待核实（需补运行证据）\n")
+            _write_lf(v1_pend / "r1-agent-b.md", "盲审自证：独立读取。\n改后复验待核实（需补运行证据）\n")
+            _write_lf(v1_pend / "final-plan.md", "# Premature verify final\n")
+
+            # Case 2: verify-v1 verdict is HOLD / unclosed (non-PASS) + final-plan.md -> stays active!
+            sess_hold = root / "2026-12-25-verify-hold"
+            v1_hold = sess_hold / "verify-v1"
+            _write_lf(sess_hold / "00-task.md", parent_hdr)
+            _write_lf(sess_hold / "r1-agent-a.md", "无发现\n")
+            _write_lf(sess_hold / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+            _write_lf(sess_hold / "final-plan.md", "# Design Final\n")
+            _write_lf(v1_hold / "00-task.md", "protocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\n")
+            _write_lf(v1_hold / "r1-agent-a.md", "HOLD: waiting for manual check\n")
+            _write_lf(v1_hold / "r1-agent-b.md", "盲审自证：独立读取。\nHOLD: waiting for manual check\n")
+            _write_lf(v1_hold / "final-plan.md", "# Hold final\n")
+
+            # Case 3: verify-v1 is VERIFY_BLOCKED with fix-plan final-plan.md -> NOT closed yet, stays active!
+            sess_blk = root / "2026-12-25-verify-blocked"
+            v1_blk = sess_blk / "verify-v1"
+            _write_lf(sess_blk / "00-task.md", parent_hdr)
+            _write_lf(sess_blk / "r1-agent-a.md", "无发现\n")
+            _write_lf(sess_blk / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+            _write_lf(sess_blk / "final-plan.md", "# Design Final\n")
+            _write_lf(v1_blk / "00-task.md", "protocol=v2\n审查端数：2\n阶段：verify-v1\nreview_tier=standard\n")
+            _write_lf(v1_blk / "r1-agent-a.md", "改后复验不通过（发现 1 项 P0 阻断）\n### P0 阻断清单\n- [P0] A-01 崩溃\n")
+            _write_lf(v1_blk / "r1-agent-b.md", "盲审自证：独立读取。\n改后复验不通过（发现 1 项 P0 阻断）\n### P0 阻断清单\n- [P0] B-01 崩溃\n")
+            _write_lf(v1_blk / "final-plan.md", (
+                "# Fix Plan\n| 历史 ID | 实际处置 | 依据 |\n| --- | --- | --- |\n"
+                "| A-01 | 采纳 | 修复 |\n| B-01 | 采纳 | 修复 |\n"
+            ))
+
+            # Case 4: Design R2 missing [ID-ANCHOR] despite ledger-valid final-plan.md -> stays active!
+            sess_bad_anchor = root / "2026-12-25-bad-anchor"
+            _write_lf(sess_bad_anchor / "00-task.md", f"protocol=v2\n审查端数：2\n- **目标项目绝对路径**：`{target}`\n")
+            _write_lf(sess_bad_anchor / "r1-agent-a.md", "A-01 high\n")
+            _write_lf(sess_bad_anchor / "r1-agent-b.md", "盲审自证：独立读取。\n无新增\n")
+            _write_lf(sess_bad_anchor / "r2-agent-a.md", "| A-01 | 高 | PENDING_B |\n")
+            _write_lf(sess_bad_anchor / "r2-agent-b.md", (
+                "全面达成一致（零剩余纷争）\n"
+                "| 编号 | 表态枚举 | 独立依据 | 最终处置建议 |\n"
+                "| --- | --- | --- |\n"
+                "| A-01 | 同意 | app.py:1 | 采纳 |\n"
+            ))
+            _write_lf(sess_bad_anchor / "final-plan.md", (
+                "# Final\n| 历史 ID | 实际处置 | 依据 |\n| --- | --- | --- |\n"
+                "| A-01 | 采纳 | ok |\n"
+            ))
+
+            found = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target)}
+            self.assertIn(v1_pend.resolve(), found)
+            self.assertIn(sess_pend.resolve(), found)
+            self.assertIn(v1_hold.resolve(), found)
+            self.assertIn(sess_hold.resolve(), found)
+            self.assertIn(v1_blk.resolve(), found)
+            self.assertIn(sess_blk.resolve(), found)
+            self.assertIn(sess_bad_anchor.resolve(), found)
+
+            # Once verify-v2 genuinely passes with clean final-plan.md, sess_blk + v1_blk + v2_blk all close!
+            v2_blk = sess_blk / "verify-v2"
+            _write_lf(v2_blk / "00-task.md", "protocol=v2\n审查端数：2\n阶段：verify-v2\nreview_tier=standard\n")
+            _write_lf(v2_blk / "r1-agent-a.md", "改后复验通过\n")
+            _write_lf(v2_blk / "r1-agent-b.md", "盲审自证：独立读取。\n改后复验通过\n")
+            _write_lf(v2_blk / "final-plan.md", "改后复验通过\n")
+
+            found_after = {p.resolve() for p in round_status.find_active_exchange_dirs(root, target)}
+            self.assertNotIn(sess_blk.resolve(), found_after)
+            self.assertNotIn(v1_blk.resolve(), found_after)
+            self.assertNotIn(v2_blk.resolve(), found_after)
+            self.assertIn(v1_pend.resolve(), found_after)
+
+    def _make_dirty_submodule_repo(self, td: pathlib.Path, env: dict[str, str]) -> pathlib.Path:
+        tpl = td / "empty_tpl"
+        tpl.mkdir()
+        sub_src = td / "sub_origin"
+        sub_src.mkdir()
+        subprocess.run(["git", "init", "-q", f"--template={tpl}"], cwd=sub_src, env=env, check=True)
+        _write_lf(sub_src / "lib.py", "V = 1\n")
+        subprocess.run(["git", "add", "."], cwd=sub_src, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "sub init"], cwd=sub_src, env=env, check=True)
+
+        super_repo = td / "super_repo"
+        super_repo.mkdir()
+        subprocess.run(["git", "init", "-q", f"--template={tpl}"], cwd=super_repo, env=env, check=True)
+        _write_lf(super_repo / "main.py", "print(1)\n")
+        subprocess.run(["git", "add", "."], cwd=super_repo, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "super init"], cwd=super_repo, env=env, check=True)
+
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "deps/sub"],
+            cwd=super_repo, env=env, check=True, capture_output=True, text=True,
+        )
+        subprocess.run(["git", "commit", "-q", "-m", "add submodule"], cwd=super_repo, env=env, check=True)
+        _write_lf(super_repo / "deps" / "sub" / "lib.py", "V = 2\n")
+        return super_repo
+
+    def test_submodule_diff_timeout_propagates_incomplete_and_blocks_downgrade(self) -> None:
+        env = _clean_git_env()
+        td = pathlib.Path(tempfile.mkdtemp(prefix="rba_sub_inc_"))
+        try:
+            super_repo = self._make_dirty_submodule_repo(td, env)
+            sess = td / "exchange" / "sess-sub-inc"
+            sess.mkdir(parents=True)
+            real_subproc_run = baseline_helpers.subprocess.run
+
+            def _timeout_on_sub_diff(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "diff" in cmd and "--binary" in cmd:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=8)
+                return real_subproc_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(baseline_helpers.subprocess, "run", side_effect=_timeout_on_sub_diff):
+                b1 = baseline.compute_baseline(super_repo)
+                _write_lf(super_repo / "deps" / "sub" / "lib.py", "V = 999\n")
+                b2 = baseline.compute_baseline(super_repo)
+
+            sm1 = b1["submodules"]["deps/sub"]
+            self.assertTrue(sm1["incomplete"])
+            self.assertTrue(any("TimeoutExpired" in r for r in sm1["incomplete_reasons"]))
+            self.assertTrue(b1["dirty_sha256"]["deps/sub"].endswith(":incomplete>"))
+            self.assertTrue(b1["incomplete"])
+            self.assertFalse(b1["usable_for_diff"])
+
+            # Two identical timeout errors must NEVER masquerade as clean/no-drift!
+            drifts = baseline.diff_baselines(b1, b2)
+            self.assertTrue(any("incomplete" in d for d in drifts), drifts)
+            changed, diff_ok, warns = baseline.compute_changed_files(b1, b2, target=super_repo)
+            self.assertFalse(diff_ok)
+            self.assertTrue(any("deps/sub" in w and "incomplete" in w for w in warns), warns)
+            self.assertTrue(any(c["path"] == "deps/sub" for c in changed), changed)
+
+            # End-to-end diff-baseline --preflight --write-verify-task must refuse downgrade to base_light/single_b
+            saved_path = sess / "baseline.json"
+            _write_lf(saved_path, json.dumps(b1, ensure_ascii=False, indent=2) + "\n")
+            v1_dir = sess / "verify-v1"
+            with mock.patch.object(baseline_helpers.subprocess, "run", side_effect=_timeout_on_sub_diff):
+                rc, out, err = _run_audit_main([
+                    "diff-baseline", str(super_repo), str(saved_path),
+                    "--preflight", "--write-verify-task", str(v1_dir),
+                    "--review-tier", "fast", "--verify-mode", "single_b",
+                ])
+            self.assertEqual(rc, 2, err + out)
+            payload = json.loads(out)
+            self.assertTrue(payload["baseline_incomplete"])
+            self.assertFalse(payload["diff_complete"])
+            self.assertIsNone(payload["drifted"])
+            self.assertTrue(any("deps/sub" in r for r in payload["incomplete"]), payload["incomplete"])
+            adv = payload["verify_routing_advice"]
+            self.assertNotEqual(adv["tier"], "base_light")
+            self.assertEqual(adv["recommended"]["family"], "heavy")
+            self.assertEqual(adv["recommended"]["verify_mode"], "dual")
+            vt = payload["verify_task"]
+            self.assertFalse(vt["written"])
+            self.assertEqual(vt["effective_verify_mode"], "dual")
+            self.assertFalse(vt["diff_complete"])
+        finally:
+            _rmtree_force(td)
+
+    def test_submodule_untracked_large_file_streams_full_sha256_past_16mb_and_flags_read_error(self) -> None:
+        env = _clean_git_env()
+        td = pathlib.Path(tempfile.mkdtemp(prefix="rba_sub_big_"))
+        try:
+            super_repo = self._make_dirty_submodule_repo(td, env)
+            big_file = super_repo / "deps" / "sub" / "over16mb.bin"
+            # 16 MiB + 4096 B: mutate ONLY the tail bytes while keeping exact size AND mtime_ns identical
+            prefix = b"A" * (16 * 1024 * 1024)
+            with big_file.open("wb") as fh:
+                fh.write(prefix)
+                fh.write(b"B" * 4080 + b"TAIL_VERSION_001")
+            st_before = big_file.stat()
+
+            b1 = baseline.compute_baseline(super_repo)
+            self.assertFalse(b1["submodules"]["deps/sub"]["incomplete"])
+            self.assertTrue(b1["usable_for_diff"])
+
+            with big_file.open("r+b") as fh:
+                fh.seek(len(prefix) + 4080)
+                fh.write(b"TAIL_VERSION_002")
+            os.utime(big_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            st_after = big_file.stat()
+            self.assertEqual(st_after.st_size, st_before.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_before.st_mtime_ns)
+
+            b2 = baseline.compute_baseline(super_repo)
+            self.assertFalse(b2["submodules"]["deps/sub"]["incomplete"])
+            self.assertNotEqual(
+                b1["submodules"]["deps/sub"]["content_sha256"],
+                b2["submodules"]["deps/sub"]["content_sha256"],
+            )
+            self.assertNotEqual(b1["dirty_sha256"]["deps/sub"], b2["dirty_sha256"]["deps/sub"])
+            self.assertTrue(baseline.diff_baselines(b1, b2))
+
+            # OSError while reading untracked file must mark submodule incomplete=True
+            with mock.patch.object(baseline_helpers, "sha256_file", side_effect=PermissionError("locked")):
+                b_err = baseline.compute_baseline(super_repo)
+            self.assertTrue(b_err["submodules"]["deps/sub"]["incomplete"])
+            self.assertTrue(any("PermissionError" in r for r in b_err["submodules"]["deps/sub"]["incomplete_reasons"]))
+            self.assertFalse(b_err["usable_for_diff"])
+        finally:
+            _rmtree_force(td)
+
+    def test_partition_subdir_copy_out_does_not_mark_removed_while_rename_does(self) -> None:
+        base = pathlib.Path("/mock/repo").resolve()
+        sub = (base / "packages" / "app").resolve()
+        raw = [
+            {
+                "status": "copied",
+                "old_path": "packages/app/auth.py",
+                "path": "packages/other/auth_copy.py",
+                "source": "commit",
+            },
+            {
+                "status": "C100",
+                "old_path": "packages/app/policy.py",
+                "path": "packages/other/policy_copy.py",
+                "source": "commit",
+            },
+            {
+                "status": "removed",
+                "old_path": "packages/app/keep.py",
+                "path": "packages/other/unrelated.py",
+                "source": "commit",
+            },
+            {
+                "status": "renamed",
+                "old_path": "packages/app/moved.py",
+                "path": "packages/other/moved.py",
+                "source": "commit",
+            },
+            {
+                "status": "R095",
+                "old_path": "packages/app/moved2.py",
+                "path": "packages/other/moved2.py",
+                "source": "commit",
+            },
+        ]
+        in_repo, target_rel, out_of_target = diff_helpers.partition_subdir_changed_files(raw, base, sub)
+        self.assertEqual([e["path"] for e in target_rel], ["moved.py", "moved2.py"])
+        self.assertEqual([e["status"] for e in target_rel], ["removed", "removed"])
+        self.assertEqual([e["moved_out_to"] for e in target_rel], ["packages/other/moved.py", "packages/other/moved2.py"])
+        self.assertEqual([e["path"] for e in in_repo], ["packages/other/moved.py", "packages/other/moved2.py"])
+        self.assertEqual(
+            [e["path"] for e in out_of_target],
+            [
+                "packages/other/auth_copy.py",
+                "packages/other/policy_copy.py",
+                "packages/other/unrelated.py",
+                "packages/other/moved.py",
+                "packages/other/moved2.py",
+            ],
+        )
 
 
 # Sync tool tests only register in the source repo (target global copy intentionally excludes tools/).
@@ -1018,6 +1290,56 @@ if SYNC_TOOL_PATH.is_file():
                 self.assertEqual(orphan.read_bytes(), before_orphan)
                 self.assertFalse((dst / "references" / "interrupt_dir" / "new_file.md").exists())
                 self.assertFalse((dst / "references" / "interrupt_dir").exists())
+                self.assertEqual(_find_tmp_files(dst), [])
+
+        def test_delete_orphan_wal_recovers_on_keyboard_interrupt_after_unlink_and_is_idempotent(self) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                src, dst = _create_mock_pair(root)
+                _write_lf(src / "scripts" / "audit_state.py", "VAL = 909\n")
+                orphan = dst / "scripts" / "_audit_state" / "wal_orphan.py"
+                _write_lf(orphan, "WAL_ORPHAN = 42\n")
+
+                before_audit = (dst / "scripts" / "audit_state.py").read_bytes()
+                before_orphan = orphan.read_bytes()
+                orphan_res = orphan.resolve()
+
+                # Case A: unlink() actually deletes the orphan on disk, then KeyboardInterrupt fires immediately!
+                orig_unlink = pathlib.Path.unlink
+
+                def _unlink_then_interrupt(self_p: pathlib.Path, *a, **kw) -> None:
+                    orig_unlink(self_p, *a, **kw)
+                    if self_p.resolve() == orphan_res:
+                        raise KeyboardInterrupt("interrupted right after orphan unlink")
+
+                with mock.patch.object(pathlib.Path, "unlink", _unlink_then_interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        _run_sync_main(
+                            ["--source", str(src), "--target", str(dst), "--apply"], cwd=root
+                        )
+
+                self.assertTrue(orphan.is_file(), "WAL rollback must restore orphan deleted before KeyboardInterrupt")
+                self.assertEqual(orphan.read_bytes(), before_orphan)
+                self.assertEqual((dst / "scripts" / "audit_state.py").read_bytes(), before_audit)
+                self.assertEqual(_find_tmp_files(dst), [])
+
+                # Case B: unlink() raises KeyboardInterrupt BEFORE removing disk file -> rollback skips rewrite idempotently
+                mtime_before = orphan.stat().st_mtime_ns
+
+                def _interrupt_before_unlink(self_p: pathlib.Path, *a, **kw) -> None:
+                    if self_p.resolve() == orphan_res:
+                        raise KeyboardInterrupt("interrupted before orphan unlink")
+                    orig_unlink(self_p, *a, **kw)
+
+                with mock.patch.object(pathlib.Path, "unlink", _interrupt_before_unlink):
+                    with self.assertRaises(KeyboardInterrupt):
+                        _run_sync_main(
+                            ["--source", str(src), "--target", str(dst), "--apply"], cwd=root
+                        )
+
+                self.assertTrue(orphan.is_file())
+                self.assertEqual(orphan.read_bytes(), before_orphan)
+                self.assertEqual(orphan.stat().st_mtime_ns, mtime_before)
                 self.assertEqual(_find_tmp_files(dst), [])
 
 

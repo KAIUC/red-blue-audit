@@ -640,7 +640,8 @@ def cmd_diff_baseline(args: argparse.Namespace) -> int:
     if incomplete_reasons:
         payload: dict[str, Any] = {
             "drifted": None, "drifts": [], "changed_files": [],
-            "diff_complete": False, "incomplete": incomplete_reasons,
+            "diff_complete": False, "baseline_incomplete": True,
+            "incomplete": incomplete_reasons,
         }
         advice_inc: Optional[dict[str, Any]] = None
         if run_preflight:

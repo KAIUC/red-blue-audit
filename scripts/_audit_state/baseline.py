@@ -53,6 +53,13 @@ def baseline_incomplete_reasons(data: dict[str, Any], label: str = "") -> list[s
         n_file_err = sum(1 for finfo in files.values() if isinstance(finfo, dict) and "error" in finfo)
         if n_file_err:
             reasons.append(f"{prefix}{n_file_err} file-level error entries")
+    subs = data.get("submodules")
+    if isinstance(subs, dict):
+        for sm_rel, sm_info in sorted(subs.items()):
+            if isinstance(sm_info, dict) and sm_info.get("incomplete"):
+                sm_rs = sm_info.get("incomplete_reasons")
+                detail = "; ".join(str(r) for r in sm_rs) if isinstance(sm_rs, list) and sm_rs else "inspection failed"
+                reasons.append(f"{prefix}submodule {sm_rel} incomplete ({detail})")
     return reasons
 
 
@@ -205,7 +212,13 @@ def compute_baseline(
                 git_errors.append(f"git rev-parse HEAD --abbrev-ref HEAD failed: {exc.__class__.__name__}")
 
         status_lines, dirty_records = _parse_porcelain_z(status_raw)
-        submodules = inspect_git_submodules(git_top, dirty_records)
+        submod_errors: list[str] = []
+        submodules = inspect_git_submodules(git_top, dirty_records, errors_out=submod_errors)
+        git_errors.extend(submod_errors)
+        for sm_rel, sm_info in sorted(submodules.items()):
+            if sm_info.get("incomplete"):
+                sm_rs = sm_info.get("incomplete_reasons") or ["inspection failed"]
+                git_errors.append(f"submodule {sm_rel} incomplete: {'; '.join(str(r) for r in sm_rs)}")
 
         git_top_resolved = git_top
         try:
@@ -419,6 +432,14 @@ def diff_baselines(saved: dict[str, Any], current: dict[str, Any]) -> list[str]:
             drifts.append("working tree dirty file hashes changed")
         if (saved.get("submodules") or {}) != (current.get("submodules") or {}):
             drifts.append("git submodules state changed")
+        inc_subs = sorted({
+            sm for mp in (saved.get("submodules"), current.get("submodules"))
+            if isinstance(mp, dict)
+            for sm, info in mp.items()
+            if isinstance(info, dict) and info.get("incomplete")
+        })
+        if inc_subs:
+            drifts.append(f"git submodule inspection incomplete: {', '.join(inc_subs)}")
         return drifts
 
     old_files = saved.get("files", {})
@@ -524,6 +545,9 @@ def compute_changed_files(
             if "R" in xy and old_p:
                 wt_entry["status"] = "renamed"
                 wt_entry["old_path"] = old_p
+            elif "C" in xy and old_p:
+                wt_entry["status"] = "copied"
+                wt_entry["old_path"] = old_p
             elif "D" in xy or new_hash.get(p) == "<deleted>":
                 wt_entry["status"] = "removed"
             elif "?" in xy or "A" in xy:
@@ -545,7 +569,18 @@ def compute_changed_files(
     old_subs = saved.get("submodules") or {}
     new_subs = current.get("submodules") or {}
     for sm in sorted(set(old_subs) | set(new_subs)):
-        if old_subs.get(sm) != new_subs.get(sm) and sm not in by_path:
+        old_info = old_subs.get(sm)
+        new_info = new_subs.get(sm)
+        sm_incomplete = bool(
+            (isinstance(old_info, dict) and old_info.get("incomplete"))
+            or (isinstance(new_info, dict) and new_info.get("incomplete"))
+        )
+        if sm_incomplete:
+            diff_complete = False
+            warnings.append(f"submodule {sm} inspection incomplete; changed_files is incomplete.")
+            if sm not in by_path:
+                by_path[sm] = {"path": sm, "status": "incomplete", "source": "submodule"}
+        elif old_info != new_info and sm not in by_path:
             by_path[sm] = {"path": sm, "status": "modified", "source": "submodule"}
 
     changed_list = [by_path[k] for k in sorted(by_path)]

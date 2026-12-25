@@ -8,6 +8,16 @@ from typing import Any, Optional
 from _audit_state.common import _is_within_root
 
 
+def _is_rename_status(status: Any) -> bool:
+    """Return True strictly for git rename statuses ('renamed', 'R', 'R100'), never copies or removals."""
+    if not isinstance(status, str):
+        return False
+    low = status.strip().lower()
+    if not low or low == "copied" or (low.startswith("c") and (len(low) == 1 or low[1:].isdigit())):
+        return False
+    return low == "renamed" or (low.startswith("r") and (len(low) == 1 or low[1:].isdigit()))
+
+
 def partition_subdir_changed_files(
     raw_changed: list[dict[str, Any]],
     base_root: pathlib.Path,
@@ -44,7 +54,7 @@ def partition_subdir_changed_files(
                 else:
                     rel_entry["old_path_repo"] = rel_entry.pop("old_path")
             target_rel.append(rel_entry)
-        elif old_rel is not None:
+        elif old_rel is not None and _is_rename_status(entry.get("status")):
             # File moved out of target subdir into another repo directory:
             # record target-relative removal/move-out by old path while keeping out_of_target tracking.
             in_target_repo.append(dict(entry))
