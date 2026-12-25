@@ -125,6 +125,51 @@ def _has_dirty_dir(git_top: pathlib.Path, dirty_records: list[tuple[str, str]]) 
     return False
 
 
+_SUBMODULE_UNTRACKED_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _hash_submodule_dirty_content(
+    sub_dir: pathlib.Path, raw_status: str, c_env: dict[str, str]
+) -> str:
+    """Hash tracked diff (binary-safe) + untracked file contents inside a dirty submodule."""
+    h = hashlib.sha256(b"status\0" + raw_status.encode("utf-8", errors="surrogateescape"))
+    try:
+        p_diff = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(sub_dir), "-c", "core.quotepath=false",
+             "diff", "--binary", "--no-ext-diff", "HEAD"],
+            capture_output=True, timeout=8, check=False, env=c_env,
+        )
+        h.update(f"\0diff:{p_diff.returncode}\0".encode("ascii"))
+        if p_diff.stdout:
+            h.update(p_diff.stdout)
+    except Exception as exc:
+        h.update(f"\0diff-err:{exc.__class__.__name__}\0".encode("ascii"))
+
+    for _xy, urel in sorted((xy, rel) for xy, rel in parse_porcelain_z(raw_status)[1] if xy == "??"):
+        h.update(b"\0untracked\0" + urel.encode("utf-8", errors="surrogateescape") + b"\0")
+        fp = sub_dir / urel
+        try:
+            lst = os.lstat(fp)
+            if stat.S_ISLNK(lst.st_mode):
+                h.update(symlink_entry_digest(fp)["sha256"].encode("ascii"))
+            elif stat.S_ISREG(lst.st_mode):
+                fh_sha, rem = hashlib.sha256(), _SUBMODULE_UNTRACKED_MAX_BYTES
+                with fp.open("rb") as fh:
+                    while rem > 0:
+                        chunk = fh.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        fh_sha.update(chunk)
+                        rem -= len(chunk)
+                tail = f":{lst.st_mtime_ns}" if lst.st_size > _SUBMODULE_UNTRACKED_MAX_BYTES else ""
+                h.update(f"file:{lst.st_size}:{fh_sha.hexdigest()}{tail}".encode("ascii"))
+            else:
+                h.update(f"mode:{lst.st_mode}".encode("ascii"))
+        except OSError as exc:
+            h.update(f"err:{exc.__class__.__name__}".encode("ascii"))
+    return h.hexdigest()
+
+
 def inspect_git_submodules(
     git_top: pathlib.Path,
     dirty_records: list[tuple[str, str]],
@@ -159,10 +204,7 @@ def inspect_git_submodules(
     for rel in sorted(gitlinks):
         idx_sha = gitlinks[rel]
         sub_dir = git_top / rel
-        initialized = False
-        head_sha = ""
-        dirty = False
-        status_sha = ""
+        initialized, head_sha, dirty, status_sha, content_sha = False, "", False, "", ""
         if sub_dir.is_dir() and (sub_dir / ".git").exists():
             initialized = True
             try:
@@ -183,15 +225,14 @@ def inspect_git_submodules(
                 if p_st.returncode == 0:
                     raw_st = p_st.stdout or ""
                     dirty = bool(raw_st)
-                    status_sha = hashlib.sha256(raw_st.encode("utf-8", errors="replace")).hexdigest() if raw_st else ""
+                    if dirty:
+                        status_sha = hashlib.sha256(raw_st.encode("utf-8", errors="replace")).hexdigest()
+                        content_sha = _hash_submodule_dirty_content(sub_dir, raw_st, c_env)
             except Exception:
                 pass
         submodules[rel] = {
-            "index_commit": idx_sha,
-            "head": head_sha,
-            "initialized": initialized,
-            "dirty": dirty,
-            "status_sha256": status_sha,
+            "index_commit": idx_sha, "head": head_sha, "initialized": initialized,
+            "dirty": dirty, "status_sha256": status_sha, "content_sha256": content_sha,
         }
     return submodules
 
@@ -200,5 +241,5 @@ def submodule_dirty_token(info: dict[str, Any]) -> str:
     """Deterministic digest token for dirty_sha256 representing a submodule's state."""
     commit = info.get("head") or info.get("index_commit") or "unknown"
     state = "dirty" if info.get("dirty") else ("clean" if info.get("initialized") else "uninit")
-    st_hash = str(info.get("status_sha256") or "")[:16]
+    st_hash = str(info.get("content_sha256") or info.get("status_sha256") or "")[:16]
     return f"<submodule:{commit[:12]}:{state}:{st_hash}>"

@@ -382,8 +382,9 @@ class TestPrefsUtf16ClearAndZeroBytecode(unittest.TestCase):
 
     def test_utf16_prefs_file_degrades_gracefully_without_crash(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            prefs_path = pathlib.Path(td) / "utf16.user.json"
-            prefs_path.write_bytes('{"default_mode": "ask"}\n'.encode("utf-16"))
+            prefs_path = pathlib.Path(td) / "utf16_corrupt.user.json"
+            # Truncated / unpaired-surrogate UTF-16 BOM bytes must degrade gracefully with UnicodeDecodeError
+            prefs_path.write_bytes(b"\xff\xfe\x7b\x00\xd8")
             with mock.patch.object(st, "USER_PREFS_PATH", prefs_path):
                 rc_show, out_show, err_show = _run_main(["prefs", "show"])
                 self.assertEqual(rc_show, 2, out_show + err_show)
@@ -400,6 +401,29 @@ class TestPrefsUtf16ClearAndZeroBytecode(unittest.TestCase):
                 rc_probe, out_probe, err_probe = _run_main(["prefs", "probe"])
                 self.assertEqual(rc_probe, 0, err_probe)
                 self.assertTrue(json.loads(out_probe)["corrupt"])
+
+    def test_valid_utf16_bom_prefs_files_load_cleanly(self) -> None:
+        payload_text = '{"default_mode": "ask", "review_tier": "heavy"}\n'
+        for label, raw in (
+            ("utf-16-le-bom", b"\xff\xfe" + payload_text.encode("utf-16-le")),
+            ("utf-16-be-bom", b"\xfe\xff" + payload_text.encode("utf-16-be")),
+        ):
+            with self.subTest(encoding=label):
+                with tempfile.TemporaryDirectory() as td:
+                    prefs_path = pathlib.Path(td) / f"{label}.user.json"
+                    prefs_path.write_bytes(raw)
+                    with mock.patch.object(st, "USER_PREFS_PATH", prefs_path):
+                        rc_show, out_show, err_show = _run_main(["prefs", "show"])
+                        self.assertEqual(rc_show, 0, out_show + err_show)
+                        data = json.loads(out_show)
+                        self.assertFalse(data["corrupt"])
+                        self.assertIsNone(data["error"])
+                        self.assertEqual(data["effective"]["default_mode"], "ask")
+                        self.assertEqual(data["effective"]["review_tier"], "heavy")
+
+                        rc_probe, out_probe, err_probe = _run_main(["prefs", "probe"])
+                        self.assertEqual(rc_probe, 0, err_probe)
+                        self.assertFalse(json.loads(out_probe)["corrupt"])
 
     def test_prefs_set_clear_unset_and_legacy_empty_string(self) -> None:
         with tempfile.TemporaryDirectory() as td:

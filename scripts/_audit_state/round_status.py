@@ -117,12 +117,12 @@ def inspect_exchange_status(
     n_a = max(a_rounds) if a_rounds else 0
     n_b = max(b_rounds) if b_rounds else 0
     k = max(n_a, n_b)
-    has_final = (exchange_dir / "final-plan.md").is_file()
+    has_final = snap.has_file("final-plan.md")
     task_path = exchange_dir / "00-task.md"
-    has_task = task_path.is_file()
+    has_task = snap.has_file("00-task.md")
 
     task_text = ""
-    if has_task or task_path.is_symlink():
+    if has_task or snap.exists_or_symlink("00-task.md"):
         t_cached = _read_cached(task_path, cache)
         if t_cached is not None:
             task_text = t_cached
@@ -225,24 +225,20 @@ def inspect_exchange_status(
     if expected_round is not None and expected_round != k:
         anomalies.append(f"Expected round R{expected_round} but current k={k}; round coverage mismatch")
 
-    # F-09: anchor overwrite guards to expected_round (when supplied) so checking
-    # r{expected_round+1}-agent-a.md can genuinely detect an existing next-round A file.
+    # F-09: anchor overwrite guards to expected_round (when supplied) using the immutable snapshot.
     guard_base = expected_round if expected_round is not None else k
-    b_file = exchange_dir / f"r{guard_base}-agent-b.md" if guard_base > 0 else None
-    next_a_file = exchange_dir / f"r{guard_base + 1}-agent-a.md" if guard_base > 0 else None
     overwrite_guards = {
         "base_round": guard_base,
-        "current_b_exists": bool(b_file and b_file.is_file()),
-        "next_a_exists": bool(next_a_file and next_a_file.is_file()),
+        "current_b_exists": bool(guard_base > 0 and snap.has_file(f"r{guard_base}-agent-b.md")),
+        "next_a_exists": bool(guard_base > 0 and snap.has_file(f"r{guard_base + 1}-agent-a.md")),
         "final_plan_exists": has_final,
     }
 
     b_analysis: dict[str, Any] = {}
     recommendation = "WAIT_OR_INIT"
     decision = "WAIT_B"
-    cur_b_file = exchange_dir / f"r{k}-agent-b.md" if k > 0 else None
 
-    if k > 0 and cur_b_file is not None and cur_b_file.is_file():
+    if k > 0 and snap.has_file(f"r{k}-agent-b.md"):
         a_text = round_texts.get((k, "a"), "")
         b_text = round_texts.get((k, "b"), "")
         b_lines = b_text.split("\n")

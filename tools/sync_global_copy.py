@@ -784,7 +784,7 @@ def _run_sync(
                 )
             if fp_errors:
                 raise SyncError("; ".join(fp_errors))
-        except Exception:
+        except BaseException:
             if owned_txn:
                 txn.rollback()
             raise
@@ -1201,6 +1201,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 result["rollback_errors"] = rb_errors
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1
+    except BaseException:
+        if txn is not None:
+            txn.rollback()
+        raise
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

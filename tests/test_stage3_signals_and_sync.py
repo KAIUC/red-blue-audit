@@ -31,6 +31,14 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import wait_signals as ws  # noqa: E402
+import audit_state as st  # noqa: E402
+from _audit_state import (  # noqa: E402
+    baseline,
+    diff_helpers,
+    dir_snapshot,
+    round_status,
+    status_helpers,
+)
 
 
 def _write_lf(path: pathlib.Path, content: str) -> None:
@@ -219,6 +227,260 @@ class TestBridgeDocsStage3Contract(unittest.TestCase):
             (REPO_ROOT / "references" / "ux-menu-and-config.md").read_bytes()
         ).hexdigest()[:16]
         self.assertEqual(ux_sha16, "78a7e17c8b4f841d")
+
+
+def _clean_git_env() -> dict[str, str]:
+    env = _clean_env()
+    env.update({
+        "LC_ALL": "C",
+        "LANG": "C",
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    })
+    return env
+
+
+def _run_audit_main(argv: list[str]) -> tuple[int, str, str]:
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    iso_env = _clean_env()
+    iso_env.pop("RED_BLUE_AUDIT_READONLY_CHECK", None)
+    with mock.patch.dict(os.environ, iso_env, clear=True):
+        try:
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = st.main(argv)
+        except SystemExit as exc:
+            code = exc.code
+            rc = code if isinstance(code, int) else (0 if code is None else 2)
+    return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+def _rmtree_force(path: pathlib.Path) -> None:
+    if not path.exists():
+        return
+
+    def _onerr(func, p, _exc) -> None:
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(p)
+
+    shutil.rmtree(path, onerror=_onerr)
+
+
+class TestRound1ReviewHardeningRegressions(unittest.TestCase):
+    """Offline regressions for Round 1 cross-family review fixes (items 1, 3, 4, 5)."""
+
+    def test_find_active_retains_sessions_with_unclean_final_plan_and_excludes_clean_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "exchange"
+            target = pathlib.Path(td) / "proj"
+            target.mkdir()
+            task_hdr = f"protocol=v2\n审查端数：2\n- **目标项目绝对路径**：`{target}`\n"
+
+            # 1) Missing Agent B reply for R2 despite final-plan.md -> MUST stay active
+            ex_miss_b = root / "2026-12-25-miss-b"
+            _write_lf(ex_miss_b / "00-task.md", task_hdr)
+            _write_lf(ex_miss_b / "r1-agent-a.md", "A-01 high\n")
+            _write_lf(ex_miss_b / "r1-agent-b.md", "盲审自证：独立读取。\nB-01 high\n")
+            _write_lf(ex_miss_b / "r2-agent-a.md", "| A-01 | 高 | PENDING_B |\n")
+            _write_lf(ex_miss_b / "final-plan.md", (
+                "# Final\n| 历史 ID | 实际处置 | 依据 |\n| --- | --- | --- |\n"
+                "| A-01 | 采纳 | ok |\n| B-01 | 采纳 | ok |\n"
+            ))
+
+            # 2) Corrupt json:rba-card in R1 despite final-plan.md -> MUST stay active
+            ex_bad_card = root / "2026-12-25-bad-card"
+            _write_lf(ex_bad_card / "00-task.md", task_hdr)
+            _write_lf(ex_bad_card / "r1-agent-a.md", "无发现\n")
+            _write_lf(
+                ex_bad_card / "r1-agent-b.md",
+                "盲审自证：独立读取。\n```json:rba-card\n{\"schema_version\":1,\"round\":1,\"agent\":\"b\",\"verdict\":\"blocked\",\"findings\":[{\"id\":\"B-01a\",\"severity\":\"high\",\"file_line\":\"a.py:1\",\"claim\":\"bad\"}]}\n```\n",
+            )
+            _write_lf(ex_bad_card / "final-plan.md", "# Final\n")
+
+            # 3) Ledger drops historical ID despite final-plan.md -> MUST stay active
+            ex_bad_ledger = root / "2026-12-25-bad-ledger"
+            _write_lf(ex_bad_ledger / "00-task.md", task_hdr)
+            _write_lf(ex_bad_ledger / "r1-agent-a.md", "A-01 high\nA-02 high\n")
+            _write_lf(ex_bad_ledger / "r1-agent-b.md", "盲审自证：独立读取。\n无新增\n")
+            _write_lf(ex_bad_ledger / "final-plan.md", (
+                "# Final\n| 历史 ID | 实际处置 | 依据 |\n| --- | --- | --- |\n"
+                "| A-01 | 采纳 | ok |\n"
+            ))
+
+            # 4) Empty final-plan.md -> MUST stay active
+            ex_empty_fp = root / "2026-12-25-empty-fp"
+            _write_lf(ex_empty_fp / "00-task.md", task_hdr)
+            _write_lf(ex_empty_fp / "r1-agent-a.md", "无发现\n")
+            _write_lf(ex_empty_fp / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+            _write_lf(ex_empty_fp / "final-plan.md", "   \n")
+
+            # 5) Completely clean finalized session -> MUST be excluded
+            ex_clean = root / "2026-12-25-clean-done"
+            _write_lf(ex_clean / "00-task.md", task_hdr)
+            _write_lf(ex_clean / "r1-agent-a.md", "无发现\n")
+            _write_lf(ex_clean / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+            _write_lf(ex_clean / "final-plan.md", "# Final clean plan\n")
+
+            found = {p.resolve() for p in status_helpers.find_active_exchange_dirs(root, target)}
+            self.assertIn(ex_miss_b.resolve(), found)
+            self.assertIn(ex_bad_card.resolve(), found)
+            self.assertIn(ex_bad_ledger.resolve(), found)
+            self.assertIn(ex_empty_fp.resolve(), found)
+            self.assertNotIn(ex_clean.resolve(), found)
+
+    def test_dirty_submodule_second_edit_to_same_tracked_and_untracked_file_triggers_drift(self) -> None:
+        env = _clean_git_env()
+        td = pathlib.Path(tempfile.mkdtemp(prefix="rba_submod_r1_"))
+        try:
+            tpl = td / "empty_tpl"
+            tpl.mkdir()
+            sub_src = td / "sub_origin"
+            sub_src.mkdir()
+            subprocess.run(["git", "init", "-q", f"--template={tpl}"], cwd=sub_src, env=env, check=True)
+            _write_lf(sub_src / "lib.py", "V = 1\n")
+            subprocess.run(["git", "add", "."], cwd=sub_src, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "sub init"], cwd=sub_src, env=env, check=True)
+
+            super_repo = td / "super_repo"
+            super_repo.mkdir()
+            subprocess.run(["git", "init", "-q", f"--template={tpl}"], cwd=super_repo, env=env, check=True)
+            _write_lf(super_repo / "main.py", "print(1)\n")
+            subprocess.run(["git", "add", "."], cwd=super_repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "super init"], cwd=super_repo, env=env, check=True)
+
+            subprocess.run(
+                ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_src), "deps/sub"],
+                cwd=super_repo, env=env, check=True, capture_output=True, text=True,
+            )
+            subprocess.run(["git", "commit", "-q", "-m", "add submodule"], cwd=super_repo, env=env, check=True)
+
+            # 1) Edit already-dirty tracked file a second time (porcelain status line identical!)
+            _write_lf(super_repo / "deps" / "sub" / "lib.py", "V = 2\n")
+            b1 = baseline.compute_baseline(super_repo)
+            _write_lf(super_repo / "deps" / "sub" / "lib.py", "V = 999\n")
+            b2 = baseline.compute_baseline(super_repo)
+
+            self.assertEqual(
+                b1["submodules"]["deps/sub"]["status_sha256"],
+                b2["submodules"]["deps/sub"]["status_sha256"],
+            )
+            self.assertNotEqual(
+                b1["submodules"]["deps/sub"]["content_sha256"],
+                b2["submodules"]["deps/sub"]["content_sha256"],
+            )
+            self.assertNotEqual(b1["dirty_sha256"]["deps/sub"], b2["dirty_sha256"]["deps/sub"])
+            self.assertTrue(baseline.diff_baselines(b1, b2))
+
+            # 2) Edit same untracked binary file a second time (porcelain status line identical!)
+            _write_bytes(super_repo / "deps" / "sub" / "blob.bin", b"\x00\x01\x02A")
+            b3 = baseline.compute_baseline(super_repo)
+            _write_bytes(super_repo / "deps" / "sub" / "blob.bin", b"\x00\x01\x02B")
+            b4 = baseline.compute_baseline(super_repo)
+
+            self.assertEqual(
+                b3["submodules"]["deps/sub"]["status_sha256"],
+                b4["submodules"]["deps/sub"]["status_sha256"],
+            )
+            self.assertNotEqual(
+                b3["submodules"]["deps/sub"]["content_sha256"],
+                b4["submodules"]["deps/sub"]["content_sha256"],
+            )
+            self.assertTrue(baseline.diff_baselines(b3, b4))
+        finally:
+            _rmtree_force(td)
+
+    def test_git_subdir_rename_out_of_target_records_old_path_for_risk_assessment(self) -> None:
+        # Part A: pure unit check on partition_subdir_changed_files
+        base = pathlib.Path("/mock/repo").resolve()
+        sub = (base / "packages" / "app").resolve()
+        raw = [{
+            "status": "renamed",
+            "old_path": "packages/app/auth.py",
+            "path": "packages/other/auth.py",
+            "source": "commit",
+        }]
+        in_repo, target_rel, out_of_target = diff_helpers.partition_subdir_changed_files(raw, base, sub)
+        self.assertEqual(len(in_repo), 1)
+        self.assertEqual(len(target_rel), 1)
+        self.assertEqual(target_rel[0]["path"], "auth.py")
+        self.assertEqual(target_rel[0]["status"], "removed")
+        self.assertEqual(target_rel[0]["moved_out_to"], "packages/other/auth.py")
+        self.assertEqual(len(out_of_target), 1)
+        self.assertEqual(out_of_target[0]["path"], "packages/other/auth.py")
+
+        # Part B: real Git subdir rename-out end-to-end diff-baseline --preflight
+        env = _clean_git_env()
+        td = pathlib.Path(tempfile.mkdtemp(prefix="rba_mvout_"))
+        try:
+            tpl = td / "empty_tpl"
+            tpl.mkdir()
+            repo = td / "monorepo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", f"--template={tpl}"], cwd=repo, env=env, check=True)
+            _write_lf(repo / "packages" / "app" / "auth.py", "def verify_password(a, b):\n    return a == b\n")
+            _write_lf(repo / "packages" / "other" / "keep.py", "X = 1\n")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=env, check=True)
+
+            sub_target = repo / "packages" / "app"
+            sess = td / "exchange" / "sess-mv"
+            rc_i, out_i, err_i = _run_audit_main([
+                "init-info", "--target", str(sub_target), "--project", "app", "--task", "mv", "--write-dir", str(sess),
+            ])
+            self.assertEqual(rc_i, 0, err_i + out_i)
+
+            subprocess.run(
+                ["git", "mv", "packages/app/auth.py", "packages/other/auth.py"],
+                cwd=repo, env=env, check=True,
+            )
+            subprocess.run(["git", "commit", "-q", "-m", "move auth out"], cwd=repo, env=env, check=True)
+
+            rc_d, out_d, err_d = _run_audit_main([
+                "diff-baseline", str(sub_target), str(sess / "baseline.json"), "--preflight",
+            ])
+            self.assertEqual(rc_d, 1, err_d + out_d)
+            data = json.loads(out_d)
+            self.assertEqual([c["path"] for c in data["changed_files"]], ["auth.py"])
+            self.assertEqual(data["changed_files"][0]["status"], "removed")
+            self.assertEqual([c["path"] for c in data["out_of_target_changed_files"]], ["packages/other/auth.py"])
+            self.assertIn("auth_secret", data["verify_routing_advice"]["signals"]["matched_hard"])
+        finally:
+            _rmtree_force(td)
+
+    def test_inspect_exchange_status_consumes_dir_snapshot_consistently_under_concurrent_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ex = pathlib.Path(td) / "ex"
+            _write_lf(ex / "00-task.md", "protocol=v2\n审查端数：2\n")
+            _write_lf(ex / "r1-agent-a.md", "无发现\n")
+            _write_lf(ex / "r1-agent-b.md", "盲审自证：独立读取。\n无发现\n")
+
+            snap = dir_snapshot.build_dir_snapshot(ex)
+            preloaded_cache = {
+                ex / "00-task.md": (ex / "00-task.md").read_text(encoding="utf-8"),
+                ex / "r1-agent-a.md": (ex / "r1-agent-a.md").read_text(encoding="utf-8"),
+                ex / "r1-agent-b.md": (ex / "r1-agent-b.md").read_text(encoding="utf-8"),
+            }
+            # Simulate concurrent mutations on disk AFTER snapshot was captured
+            (ex / "r1-agent-b.md").unlink()
+            _write_lf(ex / "r2-agent-a.md", "A-01 high\n")
+            _write_lf(ex / "final-plan.md", "# late file\n")
+
+            info = round_status.inspect_exchange_status(
+                ex,
+                expected_round=1,
+                file_cache=preloaded_cache,
+                dir_snapshot=snap,
+            )
+            self.assertEqual(info["decision"], "R1_FAST_CLOSE_ELIGIBLE")
+            self.assertTrue(info["overwrite_guards"]["current_b_exists"])
+            self.assertFalse(info["overwrite_guards"]["next_a_exists"])
+            self.assertFalse(info["overwrite_guards"]["final_plan_exists"])
 
 
 # Sync tool tests only register in the source repo (target global copy intentionally excludes tools/).
@@ -728,6 +990,35 @@ if SYNC_TOOL_PATH.is_file():
                 rep = sync_tool._run_verify(src, dst)
                 self.assertFalse(rep["skip_policy_consistent"])
                 self.assertFalse(rep["ok"])
+
+        def test_transaction_rollback_on_keyboard_interrupt_base_exception(self) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                src, dst = _create_mock_pair(root)
+                _write_lf(src / "SKILL.md", _make_source_skill(extra="中断前更新。\n\n"))
+                _write_lf(src / "scripts" / "audit_state.py", "VAL = 888\n")
+                _write_lf(src / "references" / "interrupt_dir" / "new_file.md", "# new\n")
+                orphan = dst / "scripts" / "_audit_state" / "orphan_ki.py"
+                _write_lf(orphan, "ORPHAN_KI = 1\n")
+
+                before_skill = (dst / "SKILL.md").read_bytes()
+                before_audit = (dst / "scripts" / "audit_state.py").read_bytes()
+                before_orphan = orphan.read_bytes()
+
+                # Inject KeyboardInterrupt during --verify (after writes & orphan delete already succeeded)
+                with mock.patch.object(sync_tool, "_run_verify", side_effect=KeyboardInterrupt("ctrl-c")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        _run_sync_main(
+                            ["--source", str(src), "--target", str(dst), "--apply", "--verify"], cwd=root
+                        )
+
+                # Entire batch must be cleanly rolled back before re-raising KeyboardInterrupt
+                self.assertEqual((dst / "SKILL.md").read_bytes(), before_skill)
+                self.assertEqual((dst / "scripts" / "audit_state.py").read_bytes(), before_audit)
+                self.assertEqual(orphan.read_bytes(), before_orphan)
+                self.assertFalse((dst / "references" / "interrupt_dir" / "new_file.md").exists())
+                self.assertFalse((dst / "references" / "interrupt_dir").exists())
+                self.assertEqual(_find_tmp_files(dst), [])
 
 
 if __name__ == "__main__":

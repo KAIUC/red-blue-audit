@@ -45,8 +45,15 @@ def partition_subdir_changed_files(
                     rel_entry["old_path_repo"] = rel_entry.pop("old_path")
             target_rel.append(rel_entry)
         elif old_rel is not None:
-            # File moved out of target subdir into another repo directory
+            # File moved out of target subdir into another repo directory:
+            # record target-relative removal/move-out by old path while keeping out_of_target tracking.
             in_target_repo.append(dict(entry))
+            rel_entry = dict(entry)
+            rel_entry["path"] = old_rel
+            rel_entry["status"] = "removed"
+            rel_entry["moved_out_to"] = entry.get("path")
+            rel_entry.pop("old_path", None)
+            target_rel.append(rel_entry)
             out_of_target.append(dict(entry))
         else:
             out_of_target.append(dict(entry))

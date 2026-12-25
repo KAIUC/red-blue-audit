@@ -8,8 +8,11 @@ import re
 from typing import Any, Optional
 
 from _audit_state.common import VERIFY_SUBDIR_RE, _normalize_path_key
-from _audit_state.round_parse import _extract_ids_in_order, _parse_verify_verdict, _task_meta_area
-from _audit_state.round_ledger import parse_final_plan_dispositions
+from _audit_state.round_parse import (
+    ROUND_FILE_RE, _extract_ids_in_order, _is_new_protocol_task, _is_single_agent_task,
+    _parse_verify_verdict, _task_meta_area,
+)
+from _audit_state.round_ledger import check_ledger, parse_final_plan_dispositions
 
 _STAGE_PENDING_IMPL_RE = re.compile(
     r"stage[*_`\s]*[=：:][\s*_`]*pending_impl(?![A-Za-z0-9_])", re.IGNORECASE
@@ -63,6 +66,43 @@ def _extract_target_from_dir(directory: pathlib.Path, task_text: Optional[str] =
     return ""
 
 
+def _is_final_plan_clean(directory: pathlib.Path, task_text: str) -> bool:
+    """Only allow final-plan.md to exclude a session when ledger, round files, and rba-cards are all clean."""
+    fp = directory / "final-plan.md"
+    try:
+        if not fp.is_file() or not fp.read_text(encoding="utf-8-sig").strip():
+            return False
+    except (OSError, UnicodeDecodeError):
+        return False
+    from _audit_state import card_parse
+    single_agent = _is_single_agent_task(task_text)
+    a_rounds, b_rounds = [], []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return False
+    for ent in entries:
+        m = ROUND_FILE_RE.fullmatch(ent.name) if ent.is_file() else None
+        if not m:
+            continue
+        rnum, agent = int(m.group(1)), m.group(2).lower()
+        (a_rounds if agent == "a" else b_rounds).append(rnum)
+        try:
+            txt = ent.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            return False
+        if not txt.strip() or (
+            "json:rba-card" in txt and not card_parse.extract_rba_card(txt, expected_round=rnum)["valid"]
+        ):
+            return False
+    if not a_rounds and not b_rounds and not _is_new_protocol_task(task_text):
+        return True
+    if not single_agent and (max(a_rounds) if a_rounds else 0) > (max(b_rounds) if b_rounds else 0):
+        return False
+    led = check_ledger(directory)
+    return bool(led.get("ok") and not led.get("single_b_denied"))
+
+
 def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) -> list[pathlib.Path]:
     """Find active exchange dirs, letting verify-vN inherit parent target identity and outrank parent mtime."""
     if not root.is_dir():
@@ -79,23 +119,6 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
             text = task_file.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return
-        pending_impl = _has_pending_impl_stage(text)
-        pending_publish = _has_pending_publish(text)
-        if (candidate / "final-plan.md").exists():
-            if not (pending_impl or pending_publish):
-                return
-            if not pending_publish:
-                try:
-                    for sub in candidate.iterdir():
-                        if (
-                            sub.is_dir()
-                            and VERIFY_SUBDIR_RE.match(sub.name)
-                            and (sub / "final-plan.md").is_file()
-                        ):
-                            return
-                except OSError:
-                    pass
-
         found_raw = _extract_target_from_dir(candidate, task_text=text)
         if not found_raw and parent_session is not None:
             found_raw = _extract_target_from_dir(parent_session)
@@ -107,6 +130,22 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
             found_resolved = found_raw
         if _normalize_path_key(found_resolved) != want:
             return
+        pending_impl = _has_pending_impl_stage(text)
+        pending_publish = _has_pending_publish(text)
+        if (candidate / "final-plan.md").exists():
+            if not (pending_impl or pending_publish):
+                if _is_final_plan_clean(candidate, text):
+                    return
+            elif not pending_publish:
+                try:
+                    for sub in candidate.iterdir():
+                        if sub.is_dir() and VERIFY_SUBDIR_RE.match(sub.name) and (sub / "final-plan.md").is_file():
+                            sub_task = sub / "00-task.md"
+                            sub_txt = sub_task.read_text(encoding="utf-8-sig", errors="replace") if sub_task.is_file() else ""
+                            if _is_final_plan_clean(sub, sub_txt):
+                                return
+                except OSError:
+                    pass
         try:
             mt = candidate.stat().st_mtime
         except OSError:
@@ -145,15 +184,8 @@ def find_active_exchange_dirs(root: pathlib.Path, target_project: pathlib.Path) 
 
 
 def validate_final_plan_anomalies(
-    *,
-    k: int,
-    n_a: int,
-    n_b: int,
-    single_agent: bool,
-    is_verify_dir: bool,
-    raw_decision: str,
-    b_analysis: dict[str, Any],
-    final_plan_text: Optional[str],
+    *, k: int, n_a: int, n_b: int, single_agent: bool, is_verify_dir: bool,
+    raw_decision: str, b_analysis: dict[str, Any], final_plan_text: Optional[str],
     round_texts: dict[tuple[int, str], str],
 ) -> list[str]:
     """Ensure final-plan.md never short-circuits missing B replies, corrupt R1/R2 cards, or unconverged disputes."""
@@ -183,16 +215,13 @@ def validate_final_plan_anomalies(
         extra.append("final-plan.md exists while verify R1 verdict is pending/unresolved")
     elif k >= 2 and raw_decision in ("CONTINUE_DISPUTE", "USER_DECIDE", "VERIFY_BLOCKED"):
         st_info = b_analysis.get("structured_signoff") if isinstance(b_analysis.get("structured_signoff"), dict) else {}
-        structural_bad = bool(
-            st_info.get("missing_table")
-            or st_info.get("missing_pending_ids")
-            or st_info.get("duplicate_ids")
-            or st_info.get("invalid_stance_ids")
-            or st_info.get("invalid_disposition_ids")
-            or st_info.get("missing_evidence_ids")
-            or st_info.get("unclassified_ids")
+        structural_bad = (
+            any(st_info.get(k_) for k_ in (
+                "missing_table", "missing_pending_ids", "duplicate_ids", "invalid_stance_ids",
+                "invalid_disposition_ids", "missing_evidence_ids", "unclassified_ids",
+            ))
             or not b_analysis.get("has_substantive_body", True)
-            or b_analysis.get("new_unfrozen_b_ids")
+            or bool(b_analysis.get("new_unfrozen_b_ids"))
         )
         if structural_bad:
             extra.append(f"final-plan.md exists with invalid/incomplete R{k} sign-off structure")

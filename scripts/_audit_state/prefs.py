@@ -127,7 +127,11 @@ def _load_prefs_file() -> tuple[Optional[dict[str, Any]], Optional[str]]:
     if not prefs_path.is_file():
         return None, None
     try:
-        raw = prefs_path.read_text(encoding="utf-8")
+        raw_bytes = prefs_path.read_bytes()
+        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            raw = raw_bytes.decode("utf-16")
+        else:
+            raw = raw_bytes.decode("utf-8-sig")
         data = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"prefs file corrupt or unreadable ({prefs_path}): {exc.__class__.__name__}"
